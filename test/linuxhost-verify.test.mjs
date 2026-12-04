@@ -1,0 +1,123 @@
+// relay/linuxhost-verify.mjs, a Linux host's attach evidence "linux-tpm-host/v1" (docs/design/linux-shield-host.md), on
+// SYNTHETIC worlds (test/fixtures/vbs-synthetic.mjs: our own TPM CA, EK and AK): the full transcript, possession, and
+// every refusal of the boot policy. The format is not admitted by any relay; a real session against the NucBox's TPM
+// is run by hand with linux/host/lab-attach.mjs and is recorded in the design note, not here.
+//   run: node --test test/linuxhost-verify.test.mjs
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes, createHash, sign as cryptoSign } from "node:crypto";
+import { verifyLinuxHostEvidence, linuxHostBinding, LINUXHOST_FORMAT, LINUXHOST_BIND_DOMAIN, LINUXHOST_QUOTE_PCRS, LINUXHOST_OMISSIONS } from "../relay/linuxhost-verify.mjs";
+import { hvNodeBinding } from "../relay/hvnode-verify.mjs";
+import { haveOpenssl, tmpdir, makeVbsWorld, buildQuote } from "./fixtures/vbs-synthetic.mjs";
+import { linuxHostBinding as nodeBinding, parseToolOutput, LINUX_HOST_FORMAT, LINUX_HOST_BIND_DOMAIN } from "../linux/host/linuxhost-evidence.mjs";
+
+const sha = (...p) => { const h = createHash("sha256"); for (const x of p) h.update(x); return h.digest(); };
+const b64 = (b) => Buffer.from(b).toString("base64");
+const u32le = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; };
+const u64le = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const EFI_GLOBAL = Buffer.from("61dfe48bca93d211aa0d00e098032b8c", "hex");
+const EV_ACTION = 0x80000007, EV_APP = 0x80000003, EV_VAR = 0x80000001, EV_SEP = 4, EV_IPL = 0xd, EV_TAG = 6;
+const IMAGE = sha("a synthetic unified kernel image");
+const fails = (r, re) => r.checks.some((c) => re.test(c.name) && !c.ok);
+
+// A firmware log as a direct boot of one unified image leaves it. `extra` appends events; `secureBoot` and `apps` bend it.
+function linuxLog({ secureBoot = 1, apps = [IMAGE], extra = [], kernelRecords = true } = {}) {
+  const events = [];
+  const ev = (pcr, type, data, digest = sha(data)) => events.push({ pcr, type, data, digest });
+  ev(0, 8, Buffer.from("synthetic firmware"));
+  ev(7, EV_VAR, Buffer.concat([EFI_GLOBAL, u64le(10), u64le(1), Buffer.from("SecureBoot", "utf16le"), Buffer.from([secureBoot])]));
+  ev(4, EV_ACTION, Buffer.from("Calling EFI Application from Boot Option"));
+  for (const p of [0, 4, 7]) ev(p, EV_SEP, Buffer.alloc(4, 0));
+  for (const a of apps) ev(4, EV_APP, Buffer.from("device path"), a);
+  // the kernel's own EFI stub: the initrd and the command line it was handed (digests are of the measured bytes, not of this record)
+  if (kernelRecords) { ev(9, EV_TAG, Buffer.from("Linux initrd"), sha("initrd bytes")); ev(9, EV_TAG, Buffer.from("LOADED_IMAGE::LoadOptions"), sha("command line")); }
+  for (const x of extra) ev(x.pcr, x.type, x.data || Buffer.from("x"), x.digest || sha(x.data || Buffer.from("x")));
+  const hdr = Buffer.concat([Buffer.from("Spec ID Event03\0", "latin1"), u32le(0), Buffer.from([0, 2, 0, 2]), u32le(1), Buffer.from([0x0b, 0, 32, 0]), Buffer.from([0])]);
+  const parts = [Buffer.concat([u32le(0), u32le(3), Buffer.alloc(20, 0), u32le(hdr.length), hdr])];
+  const pcrs = new Map();
+  for (const x of events) {
+    parts.push(Buffer.concat([u32le(x.pcr), u32le(x.type), u32le(1), Buffer.from([0x0b, 0]), x.digest, u32le(x.data.length)]), x.data);
+    pcrs.set(x.pcr, sha(pcrs.get(x.pcr) || Buffer.alloc(32, 0), x.digest));
+  }
+  return { log: Buffer.concat(parts), pcrs };
+}
+
+const world = haveOpenssl ? makeVbsWorld(tmpdir("linuxhost-")) : null;
+// One attach as an honest host would send it; hooks bend one input each.
+function attach(w, { log = {}, quote = {}, statement = Buffer.from(JSON.stringify({ stated: true })), policy = {}, mutate = null, quotePcrs = null } = {}) {
+  const nonce = randomBytes(32), credential = randomBytes(32);
+  const bound = linuxHostBinding(w.transport.spki, nonce, statement);
+  const L = linuxLog(log);
+  const Q = buildQuote({ aikPriv: w.aik.privateKey, aikName: w.aik.name, pcrs: quotePcrs || L.pcrs, pcr0: w.pcr0, extraData: sha(bound), select: [...LINUXHOST_QUOTE_PCRS], ...quote });
+  const evidence = { statement: b64(statement), signature: b64(cryptoSign(null, bound, w.transport.privateKey)), log: b64(L.log),
+                     quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential),
+                     ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: w.pcr0.toString("hex") };
+  const input = { evidence, nonce, transportKeySpki: w.transport.spki, expectedCredential: credential, mintedFor: { ekCert: w.ek.cert, aikName: w.aik.name } };
+  if (mutate) mutate(input, { bound, L });
+  return verifyLinuxHostEvidence(input, { ekRoots: w.ca.bundlePem, images: [IMAGE.toString("hex")], ...policy });
+}
+
+test("the node and the relay build the same transcript, under a domain of their own", () => {
+  assert.equal(LINUX_HOST_FORMAT, LINUXHOST_FORMAT); assert.equal(LINUX_HOST_BIND_DOMAIN, LINUXHOST_BIND_DOMAIN);
+  const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), randomBytes(32)]), nonce = randomBytes(32), st = Buffer.from("{}");
+  assert.deepEqual(nodeBinding(spki, nonce, st), linuxHostBinding(spki, nonce, st));
+  assert.notDeepEqual(linuxHostBinding(spki, nonce, st), hvNodeBinding(spki, nonce, st), "a Linux host's quote never verifies as a Windows node's");
+  assert.deepEqual(parseToolOutput("ek-cert 00ff\naik-name 000b\nnoise\n"), { "ek-cert": "00ff", "aik-name": "000b" });
+});
+
+test("a direct boot of a listed image, Secure Boot on: admissible, and says what it is not", { skip: !haveOpenssl }, () => {
+  const r = attach(world);
+  assert.equal(r.ok, true, r.reasons.join("; ")); assert.equal(r.admissible, true);
+  assert.equal(r.format, LINUXHOST_FORMAT); assert.equal(r.tier, "linux-host"); assert.equal(r.hostExcluded, false); assert.equal(r.teeCpu, null); assert.equal(r.measurement, null);
+  assert.deepEqual(r.omissions, [...LINUXHOST_OMISSIONS]); assert.match(r.scope, /host attach only/);
+  assert.equal(r.boot.image, IMAGE.toString("hex")); assert.equal(r.boot.secureBoot, 1);
+  assert.equal(r.boot.pcrs[8], "0".repeat(64)); assert.equal(r.hostStatement.json.stated, true);
+});
+
+test("the image list is the whole policy: empty refuses, an unlisted image refuses", { skip: !haveOpenssl }, () => {
+  for (const images of [[], undefined, ["not hex"], [sha("another image").toString("hex")]]) {
+    const r = attach(world, { policy: { images } });
+    assert.equal(r.admissible, false); assert.ok(fails(r, /listed image/)); assert.equal(r.tier, null); assert.equal(r.boot, null);
+  }
+});
+
+test("Secure Boot off refuses", { skip: !haveOpenssl }, () => {
+  const r = attach(world, { log: { secureBoot: 0 } });
+  assert.equal(r.admissible, false); assert.ok(fails(r, /Secure Boot on/));
+});
+
+test("anything between firmware and the image refuses: a shim, a boot loader, command line or initrd additions", { skip: !haveOpenssl }, () => {
+  const shim = attach(world, { log: { apps: [sha("shim"), IMAGE] } });
+  assert.ok(fails(shim, /exactly one boot application/), "a listed image started by a shim is still refused");
+  assert.ok(fails(attach(world, { log: { apps: [] } }), /exactly one boot application/));
+  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 4, type: EV_IPL }] } }), /exactly one boot application/), "an unexpected kind of PCR 4 event");
+  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 8, type: EV_IPL, data: Buffer.from("grub_cmd: linux /vmlinuz") }] } }), /PCR 8/));
+  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 9, type: EV_IPL, data: Buffer.from("(hd0,gpt2)/boot/grub/grub.cfg") }] } }), /PCR 9/));
+  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 14, type: EV_IPL, data: Buffer.from("MokList") }] } }), /PCR 14/));
+  for (const pcr of [12, 13]) assert.ok(fails(attach(world, { log: { extra: [{ pcr, type: EV_IPL }] } }), new RegExp(`PCR ${pcr}`)));
+  assert.equal(attach(world, { log: { kernelRecords: false } }).admissible, true, "the kernel's own PCR 9 records are tolerated, not required");
+});
+
+test("a log that is not what the TPM measured refuses: an event left out, a PCR extended behind the log", { skip: !haveOpenssl }, () => {
+  // the TPM saw a boot loader on PCR 8; the host sends a log without it
+  const dirty = linuxLog({ extra: [{ pcr: 8, type: EV_IPL }] });
+  const r = attach(world, { quotePcrs: dirty.pcrs });
+  assert.equal(r.admissible, false); assert.ok(fails(r, /PCR digest/));
+  // a PCR 7 variable event whose data was edited after measurement
+  const edited = attach(world, { mutate: (i) => { const log = Buffer.from(i.evidence.log, "base64"); const at = log.indexOf(Buffer.from("SecureBoot", "utf16le")); log[at + 20] ^= 1; i.evidence.log = b64(log); } });
+  assert.equal(edited.admissible, false);
+  // a quote over another PCR selection (the Windows node's)
+  assert.ok(fails(attach(world, { quote: { select: [0, 7, 12, 13, 14] } }), /PCR selection/));
+});
+
+test("the TPM, the credential and possession: each refuses alone", { skip: !haveOpenssl }, () => {
+  assert.ok(fails(attach(world, { policy: { ekRoots: "" } }), /pinned TPM root/), "no roots: fail closed");
+  assert.ok(fails(attach(world, { mutate: (i) => { i.expectedCredential = randomBytes(32); } }), /credential/));
+  assert.ok(fails(attach(world, { mutate: (i) => { i.mintedFor = null; } }), /minted for/));
+  assert.ok(fails(attach(world, { mutate: (i) => { i.nonce = randomBytes(32); } }), /extraData == challenge/), "a replayed frame");
+  assert.ok(fails(attach(world, { mutate: (i) => { i.evidence.signature = b64(randomBytes(64)); } }), /possession/));
+  assert.ok(fails(attach(world, { mutate: (i) => { i.evidence.statement = b64(Buffer.from("{\"stated\":false}")); } }), /extraData == challenge/), "the statement is bound");
+  const other = makeVbsWorld(tmpdir("linuxhost-b-"));
+  assert.ok(fails(attach(world, { mutate: (i) => { i.transportKeySpki = other.transport.spki; } }), /extraData == challenge|possession/), "another key cannot ride this quote");
+  for (const junk of [null, {}, { evidence: "x" }]) assert.equal(verifyLinuxHostEvidence(junk || undefined, { images: [IMAGE.toString("hex")] }).admissible, false);
+});

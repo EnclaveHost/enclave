@@ -1,0 +1,109 @@
+# A Linux host without a confidential processor
+
+Status (2026-12-04): **design, with stage 1 built as lab code. Nothing here is deployed. No relay admits the format,
+and no machine is listed through it.** Asked for by Steven on 2026-12-04 so that the NucBox, which now boots Ubuntu,
+can be listed as a host again.
+
+## The problem
+
+A machine is listed only on proof checked at attach. Today three kinds of proof exist: a confidential-VM report
+(a server processor), an Android protected VM, and the Windows Shield host's TPM evidence, which reads Windows boot
+records. A Linux machine with a consumer processor can produce none of them, so it cannot be listed
+(`README.md`: "there is no ordinary-Linux host backend"; `isolation/DESIGN.md` calls the missing piece T0+).
+
+Running the tenant's VM under an ordinary Linux install is not an answer: root on that install reads every guest's
+memory, and the product has no plain tier (`PRODUCT.md`).
+
+## The shape
+
+The same shape as the Windows Shield host, with Linux parts:
+
+| | Windows Shield host | Linux host (this design) |
+|---|---|---|
+| Layer the hardware enforces | the type-1 hypervisor under Windows | a small Linux/KVM **host image** that is the only thing the firmware boots |
+| The owner's own system | Windows, the root partition | a guest VM of the host image, with the owner's disks, cards and USB passed through |
+| A tenant's app | a partition per app | a KVM guest per app |
+| How the relay knows the layer | TPM quote over Windows boot records | TPM quote over the firmware's boot log: Secure Boot on, firmware starts one listed image and nothing else |
+| What the attach proves | a host-attested boot state, host not excluded by the attach itself | the same |
+
+The host image is a unified kernel image: kernel, initrd and command line are sections of one signed file, and the
+command line carries the hash of a read-only, verified root filesystem. Firmware measures that whole file into
+PCR 4 before running it, so one digest names everything the host layer runs. The image has no login, no shell on
+any console, no SSH, no debug interface and no way to load a module that is not in the verified root. The owner
+gets their machine back as a guest: the NucBox's Ubuntu, with its five cards on the PCIe switch, becomes a VM that
+owns those devices, and it can no more read a tenant's memory than a tenant can read its.
+
+What this does not give, stated once so no page overstates it: no memory encryption, so an attacker with the
+machine open on a bench is not stopped; the firmware and option ROMs are trusted as measured, not pinned; and the
+host image is in every tenant's trust base, so its build must be reproducible and its digest published the way a
+confidential image's measurement is.
+
+## The attach format: `linux-tpm-host/v1`
+
+The exchange is the Windows node's (keys, a credential the relay mints for the endorsement key and quoting key,
+then the frame), with a domain of its own so neither format's quote verifies as the other.
+
+    bound = "enclave-linux-host-bind-v1\n" || spki(44, Ed25519) || nonce(32) || sha256(statement)(32)
+    quote = TPM2_Quote(qualifying data sha256(bound), SHA-256 PCRs {0, 4, 7, 8, 9, 12, 13, 14})
+
+The relay's checks (`relay/linuxhost-verify.mjs`), every one fail-closed, with no development tier:
+
+1. The endorsement certificate chains to a pinned AMD or Intel root and names an on-die TPM.
+2. The quoting key is a restricted signing key, and the credential round trip shows it lives in that TPM.
+3. The quote is signed by that key, carries this exchange's challenge, and selects exactly those PCRs.
+4. The firmware's boot log replays to the quoted PCRs. A PCR the log never extends must be zero in the quote, so
+   anything measured behind the log's back refuses.
+5. The log shows Secure Boot on.
+6. PCR 4 holds exactly one boot application, and its digest is on the relay's list of images. An empty list
+   refuses. A shim or boot loader in front of a listed image refuses.
+7. Nothing is measured into PCR 8 (a boot loader's commands), 12 and 13 (command line, credential and extension
+   additions) or 14 (shim's key list), and PCR 9 holds only the kernel's own records of the initrd and command
+   line it was handed.
+8. The transport key signed the transcript.
+
+A pass says what the Windows node's pass says: technology `linux-tpm-host`, host not excluded, no TEE claim, scope
+"host attach only". It is not yet a tier a tenant can buy; that needs stages 2 to 4.
+
+Provisional points, to settle when the image exists: whether systemd-stub writes a PCR 12 record for an embedded
+command line on the versions we ship (if it does, rule 7 learns that one record, as it learned the kernel's PCR 9
+records from the NucBox's real log); and PCR 11, which is left out because the firmware log cannot replay the
+extensions made after boot and PCR 4 already fixes the file.
+
+## What was built and run (stage 1)
+
+- `relay/linuxhost-verify.mjs`: the verifier. `test/linuxhost-verify.test.mjs`: 7 tests on synthetic TPM worlds
+  (a pass, and each refusal alone).
+- `linux/host/tpm-evidence.sh`: the TPM side with tpm2-tools. `linux/host/linuxhost-evidence.mjs`: the frame.
+- `linux/host/lab-attach.mjs`: one whole exchange against a real TPM, with the script playing the relay.
+
+Run against the NucBox (AMD Ryzen 9 8945HS, firmware TPM, Ubuntu 24.04, 2026-12-04):
+
+- All 19 TPM checks passed under Linux: the endorsement certificate (fetched from AMD's service; this TPM keeps
+  none in its own storage) chains to the pinned AMD root through the bundled intermediate, the credential came
+  back, the quote verified, and the firmware log replayed exactly to the quoted PCRs, including the boot loader's.
+- The boot policy refused the machine as it stands, on five checks: Secure Boot is off, no image is listed, and the
+  log shows shim (PCR 14), GRUB's commands (PCR 8) and GRUB's files (PCR 9) between firmware and kernel.
+
+So the hardware can carry the proof, and the verifier tells an ordinary Ubuntu boot from the boot it wants.
+
+## Stages
+
+1. **Attach evidence and verifier.** Done as lab code (above).
+2. **The host image.** A reproducible build of the unified image and its verified root: KVM, QEMU, the node agent,
+   the TPM tool, nothing else. Signed with a key enrolled in the machine's Secure Boot database. The owner's
+   system starts as a guest with its devices passed through (the NucBox needs the PCIe switch and all five cards
+   to pass through as one group, and the kernel fix its Ubuntu already carries for laying out that switch). Gate:
+   the image boots the NucBox, the lab attach passes with the image's digest and no other, and the owner's Ubuntu
+   runs its GPU work as a guest.
+3. **Per-app evidence.** Each tenant guest needs a report a verifier can check, signed by a key the host image
+   makes at boot and binds into the attach (the role the Windows hypervisor's identity key plays). Gate: a tenant
+   VM's report verifies under the attached host's key and under no other boot's.
+4. **Admission.** The format in `relay/tunnel.js` behind its own switch, off by default; a published image list;
+   the market policy and the site's badge; an independent review of stages 2 and 3, including a test that the
+   owner's guest cannot read a tenant guest. Only then is a Linux host listed.
+
+## What happens to the NucBox meanwhile
+
+It is not a host. The relay and storage VMs run on its Ubuntu under KVM (`relay/kvm/`), which keeps
+`api.enclave.host` up; that is the control plane and makes no claim about the machine. Booting its Windows install
+(with Secure Boot turned back on) remains the only way to list it today.

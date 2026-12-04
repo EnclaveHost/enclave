@@ -1,0 +1,40 @@
+// linux/host/lab-attach.mjs - one "linux-tpm-host/v1" attach exchange against a real TPM, with this process playing the
+// relay: it draws the nonce, mints the credential, and judges the frame with relay/linuxhost-verify.mjs. LAB ONLY: it
+// talks to no relay and admits nothing. The TPM tool runs on the host named by --ssh (as root, through sudo), or here.
+//   node linux/host/lab-attach.mjs [--ssh HOST] [--tool PATH_ON_HOST] [--image SHA256]... [--save FRAME.json]
+// Prints every check and exits 0 only when the evidence is admissible under the given image list.
+import { execFileSync } from "node:child_process";
+import { randomBytes, generateKeyPairSync } from "node:crypto";
+import fs from "node:fs";
+import { makeCredential, ekPublicFrom } from "../../relay/vbs-credential.mjs";
+import { tpmNameOf } from "../../relay/vbs-verify.mjs";
+import { VBS_DEFAULT_EK_ROOTS } from "../../relay/vbs-policy.mjs";
+import { verifyLinuxHostEvidence } from "../../relay/linuxhost-verify.mjs";
+import { linuxHostKeys, buildLinuxHostFrame, parseToolOutput } from "./linuxhost-evidence.mjs";
+
+const args = process.argv.slice(2);
+const opt = (k, d = null) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
+const all = (k) => args.flatMap((a, i) => (a === k ? [args[i + 1]] : []));
+const ssh = opt("--ssh"), tool = opt("--tool", "/usr/local/lib/enclave/tpm-evidence.sh");
+const run = (argv) => execFileSync(ssh ? "ssh" : argv[0], ssh ? ["-oBatchMode=yes", ssh, argv.join(" ")] : argv.slice(1), { maxBuffer: 16 << 20 });
+const tpm = async (cmd) => { if (!/^[a-z]+( [0-9a-f]+)*$/.test(cmd)) throw new Error("bad TPM command"); return parseToolOutput(run(["sudo", "-n", "sh", tool, ...cmd.split(" ")]).toString("utf8")); };
+const readLog = (p) => { if (!/^\/sys\/kernel\/security\/[a-z0-9/_]+$/.test(p)) throw new Error("unexpected log path"); return run(["sudo", "-n", "cat", p]); };
+
+const transport = generateKeyPairSync("ed25519");
+const spki = transport.publicKey.export({ type: "spki", format: "der" });
+const nonce = randomBytes(32);
+// round 1: the keys, and a credential only that TPM can recover
+const keys = await linuxHostKeys(tpm);
+const ekCert = Buffer.from(keys.ek, "base64"), aikName = tpmNameOf(Buffer.from(keys.aikPub, "base64"));
+if (!aikName.equals(Buffer.from(keys.aikName, "base64"))) throw new Error("aikName is not 0x000B || sha256(aikPub)");
+const credential = randomBytes(32);
+const { credentialBlob, secret } = makeCredential(ekPublicFrom(ekCert), aikName, credential);
+// round 2: the frame, judged as the relay would
+const frame = await buildLinuxHostFrame({ nonce, credentialBlob, secret, spki, privateKey: transport.privateKey, tpm, readLog, statement: { stated: true, lab: true } });
+if (opt("--save")) fs.writeFileSync(opt("--save"), JSON.stringify({ frame, nonce: nonce.toString("hex"), credential: credential.toString("hex"), aikName: aikName.toString("hex") }));
+const res = verifyLinuxHostEvidence({ evidence: JSON.parse(Buffer.from(frame.rad.body, "base64").toString("utf8")), nonce, transportKeySpki: spki, expectedCredential: credential, mintedFor: { ekCert, aikName } },
+                                    { ekRoots: fs.readFileSync(VBS_DEFAULT_EK_ROOTS, "utf8"), images: all("--image") });
+for (const c of res.checks) console.log(`${c.ok ? "pass  " : c.skipped ? "skip  " : "REFUSE"} ${c.name}${c.detail ? `  [${c.detail}]` : ""}`);
+for (const w of res.warnings) console.log(`warn   ${w}`);
+console.log(res.admissible ? `ADMISSIBLE as ${res.tier} (${res.scope})` : `NOT ADMISSIBLE: ${res.reasons.length} check(s) refused`);
+process.exit(res.admissible ? 0 : 1);
