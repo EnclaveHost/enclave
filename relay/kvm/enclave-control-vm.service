@@ -1,0 +1,24 @@
+[Unit]
+Description=Enclave control VM (relay, api.enclave.host) under KVM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=claude
+Group=kvm
+WorkingDirectory=/var/lib/enclave/vm
+ExecStart=/usr/bin/qemu-system-x86_64 -name enclave-control -machine q35,accel=kvm -cpu host -smp 8 -m 8192 \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,file=/var/lib/enclave/vm/enclave-control.vars.fd \
+  -drive if=virtio,format=qcow2,file=/var/lib/enclave/vm/enclave-control.qcow2,discard=unmap,cache=none,aio=native \
+  -drive if=none,id=seed,format=raw,readonly=on,file=/var/lib/enclave/vm/enclave-control.seed.iso -device ide-cd,drive=seed \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:32422-:22 -device virtio-net-pci,netdev=n0,mac=GUEST_MAC \
+  -device virtio-rng-pci -display none -serial file:/var/lib/enclave/vm/enclave-control.console.log \
+  -monitor unix:/var/lib/enclave/vm/enclave-control.mon,server,nowait
+ExecStop=/bin/sh -c 'echo system_powerdown | /usr/bin/socat - UNIX-CONNECT:/var/lib/enclave/vm/enclave-control.mon; for i in $(seq 1 90); do kill -0 $MAINPID 2>/dev/null || exit 0; sleep 1; done'
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
