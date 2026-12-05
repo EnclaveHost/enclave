@@ -313,6 +313,10 @@ only when all of these exist:
    and `windows/node/host.mjs` for the Shield host; neither knows this host type.
 3. The image: fetch by manifest (`rpc/snp/image-fetch.mjs` reads the same artifact names the Linux host wrapper
    writes), check the launch digest against the version's `linuxHost.launch`, start it through the host service.
+   Written and tested as `network/linuxhost-app-runner.mjs` (`runLinuxHostApp`): nothing is fetched by a boot that
+   cannot prove itself, nothing starts for a launch the version does not list, the host service's own digest must
+   be the one checked, and a guest whose report is refused or that stays silent is stopped. Not yet in the host
+   image, and not yet run against a real fetch.
 4. Admission: `network/guest-probe.mjs` now takes `linuxHostVm` (the host's own attach session and policy) and
    admits the guest on its Linux host document alone. Tested.
 5. The data path: the Enclave network agent (`network/privacy-agent.mjs`) on the host, with a route signed by the
