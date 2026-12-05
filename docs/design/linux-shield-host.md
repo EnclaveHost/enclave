@@ -237,6 +237,13 @@ probe fetched a fresh document over TLS, and `lab-guest-proof.mjs` judged attach
 the attached host's key, the version's listed launch at its SVN, the named deployment, the connection's own key and
 the nonce; refused for another deployment, nonce, connection key or boot key. That rehearsal's TPM was software.
 
+**On the NucBox itself (2026-12-05, host image `1672c133...`, Secure Boot on, wireless uplink):** the same app
+image (root `5c6b054b...`, launch `7ecd7882...` at SVN 1) started on the real host, its front chose `linux-host`
+and served, and the chain judged from the box's records with a nonce, a front nonce and a deployment drawn before
+that boot: attach admissible on 25 of 25, the document signed by the host key that attach names, the version's
+listed launch, the deployment, the connection's key and the nonce, the same through the agent's whole check
+(`verifyLinuxHostVmProof`), and refused for another deployment, nonce, connection key or boot key.
+
 Not built yet: the host agent that takes a lease and fetches a tenant's image from the network (the lab reads it
 from the boot partition); a tenant's own network policy (the lab guest shares the host's uplink through QEMU's
 address translation); QEMU for tenants run unprivileged and confined; the model volume; and the review stage 4
