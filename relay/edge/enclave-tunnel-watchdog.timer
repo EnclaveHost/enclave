@@ -1,0 +1,10 @@
+[Unit]
+Description=Check reverse-tunnel sessions every 15 seconds
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=15
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

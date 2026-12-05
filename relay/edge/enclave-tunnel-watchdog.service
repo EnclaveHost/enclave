@@ -1,0 +1,6 @@
+[Unit]
+Description=End reverse-tunnel sessions whose client has gone silent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/enclave-tunnel-watchdog

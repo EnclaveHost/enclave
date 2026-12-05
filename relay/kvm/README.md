@@ -21,3 +21,5 @@ What the units assume:
 The Windows copies of the disks are not touched and go stale from the day the KVM copies start. Do not start both
 copies of a VM at once: they hold the same keys and the same edge tunnels. Before going back to Windows, stop these
 units and carry the disks back, or accept the older state.
+
+The edges' side of these tunnels, and the watchdog that frees a dead session's ports, is in `relay/edge/`.
