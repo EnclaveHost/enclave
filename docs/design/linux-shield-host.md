@@ -327,6 +327,12 @@ only when all of these exist:
    admits the guest on its Linux host document alone. Tested.
 5. The data path: the Enclave network agent (`network/privacy-agent.mjs`) on the host, with a route signed by the
    operator, and the app zone certificate for the guest's front.
+   The agent now has this host type: `linuxHost: {policyFile, tpmTool, tpmDir}` in its configuration makes it
+   prove its boot to itself (`LinuxHostProof`), route whole-VM apps to the loopback port their expectation names,
+   and admit each on its Linux host report; it serves nothing else there. Its existing suites pass; the branch
+   itself has no test of its own yet and has never run on a host. Still open: writing the agent's app entries
+   from the lease loop's route files, the WireGuard binary and the agent in the host image, the certificate, and
+   the relay, which today withholds routes and certificates from a host that is not tenant capacity.
 6. The market's say: which deployments may run on a host that is attested but not excluded. Enclave Shield
    requires the deployment to ask for its backend; this tier needs the same kind of opt-in, and a catalog version
    that lists a Linux host launch. Both are the owner's to publish.

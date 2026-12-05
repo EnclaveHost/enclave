@@ -22,6 +22,9 @@ import {hostServicesPolicyConfig,hostServicesGateAuthority} from './host-policy-
 import {hostPolicyCarrierGate} from './host-policy-carrier-gate.mjs';
 import {createPaidNetwork} from './paid-network.mjs';
 import {ShieldHostProof} from './shield-host-proof.mjs';
+import {LinuxHostProof} from './linuxhost-host-proof.mjs';
+import {parseToolOutput} from '../linux/host/linuxhost-evidence.mjs';
+import {execFile} from 'node:child_process';
 import {RoutePublisher} from './route-publisher.mjs';
 import {EgressMap} from './egress-map.mjs';
 import {LocalAppRouter} from './local-app-router.mjs';
@@ -249,7 +252,7 @@ export async function runPrivacy(configFile){
   for(const item of cfg.apps)apps.push(await loadApp(item));
   let verifySnp;
   if(cfg.verifierModule){if(!path.isAbsolute(cfg.verifierModule))throw new Error('local verifier module required');verifySnp=(await import(pathToFileURL(cfg.verifierModule).href)).judge;}
-  const windows=process.platform==='win32';let linux,shield,hostProof,pvm;
+  const windows=process.platform==='win32';let linux,shield,hostProof,pvm,linuxHost,linuxHostProof;
   if(cfg.pvm){
     // a pVM host (a phone's protected VM): the relay's own pins for the tier, and the loopback port of the VM's TLS app port
     const hex=(xs,re)=>Array.isArray(xs)&&xs.length&&xs.every(x=>re.test(x));
@@ -260,6 +263,18 @@ export async function runPrivacy(configFile){
   }else if(windows){
     if(!cfg.shield?.policyFile||!cfg.shield?.tpmBinary||!cfg.shield?.tpmSha256)throw new Error('independent Shield platform and TPM pins required');
     shield=await readJSON(cfg.shield.policyFile);hostProof=new ShieldHostProof({binary:cfg.shield.tpmBinary,sha256:cfg.shield.tpmSha256,policy:shield});
+  }else if(cfg.linuxHost){
+    // a Linux host without a confidential processor (docs/design/linux-shield-host.md; LAB): it serves whole-VM apps only,
+    // each admitted on a report under the key of this boot, which the host proves to itself through its own TPM
+    const lh=cfg.linuxHost;
+    if(process.platform!=='linux'||!path.isAbsolute(lh.policyFile||'')||!path.isAbsolute(lh.tpmTool||'')||!path.isAbsolute(lh.tpmDir||''))throw new Error('a Linux host needs its policy file, TPM tool and TPM directory');
+    if(cfg.linux||cfg.guestd||cfg.upstream||cfg.shield)throw new Error('a Linux host takes no SNP, guest manager, upstream or Shield configuration');
+    linuxHost=await readJSON(lh.policyFile);
+    let busy=Promise.resolve();   // one TPM command at a time
+    const tpm=cmd=>(busy=busy.catch(()=>{}).then(()=>new Promise((res,rej)=>execFile('/bin/sh',[lh.tpmTool,...cmd.split(' ')],{maxBuffer:16<<20,timeout:60000,env:{...process.env,ENCLAVE_TPM_DIR:lh.tpmDir}},
+      (e,out,err)=>e?rej(new Error('tpm '+cmd.split(' ')[0]+': '+String(err||e.message).trim().slice(0,300))):res(parseToolOutput(out))))));
+    const readLog=p=>{if(!/^\/sys\/kernel\/security\/[a-z0-9/_]+$/.test(p))throw new Error('unexpected log path');return fs_sync.readFileSync(p);};
+    linuxHostProof=new LinuxHostProof({tpm,readLog,policy:linuxHost});
   }else{
     if(process.platform!=='linux'||!cfg.linux)throw new Error('supported measured host configuration required');
     linux={...cfg.linux,runtime:await readJSON(cfg.linux.runtimeFile),minTcb:await readJSON(cfg.linux.minTcbFile),vcek:await fs.readFile(cfg.linux.vcekFile),kds:false};
@@ -277,7 +292,7 @@ export async function runPrivacy(configFile){
   const guestd=cfg.guestd?new GuestdIngress({...cfg.guestd,expected:id=>apps.find(a=>a.deploymentId===id)?.expected}):
     cfg.shield?.ingress?new ShieldIngress({...cfg.shield.ingress,expected:id=>apps.find(a=>a.deploymentId===id)?.expected,key:id=>agent?.admission.proofs.get(id)?.spkiSha256}):null;
   // a whole-VM app (snp-vm-app.mjs) is its own SEV-SNP VM on this host: routed to the loopback port its expectation names
-  const snpVm=linux?new SnpVmIngress({expected:id=>apps.find(a=>a.deploymentId===id)?.expected}):null;
+  const snpVm=(linux||linuxHost)?new SnpVmIngress({expected:id=>apps.find(a=>a.deploymentId===id)?.expected}):null;
   const scheduleProbe=createProbeScheduler();
   // the node agent's host-wallet allows (enclaveNetwork.walletAdmission.file, written by windows/node/host.mjs): an app is
   // admitted only while its entry is current; a block that is not exactly {file: an absolute path} refuses to start
@@ -396,7 +411,7 @@ export async function runPrivacy(configFile){
     // owner-name routing pins the key of the CURRENT attested local proof (enclave-network-host.mjs direct.ownerNames)
     attestedKey:id=>!agent?.closed&&agent?.admission.allows(id)?agent.admission.proofs.get(id)?.spkiSha256||null:null,
     forward:wholeVmForward(snpVm,nativeAppForward({starting,expected:id=>apps.find(a=>a.deploymentId===id)?.expected,proof:id=>agent?.admission.proofs.get(id),
-      authorize:id=>!agent?.closed&&!!agent?.admission.allows(id),normal:pvm?pvmForwarder(pvm.appPort):guestd?guestd.forward:localAppForwarder(cfg.upstream)}))});
+      authorize:id=>!agent?.closed&&!!agent?.admission.allows(id),normal:pvm?pvmForwarder(pvm.appPort):guestd?guestd.forward:linuxHost?async socket=>{socket.destroy();}:localAppForwarder(cfg.upstream)}))});
   networkHost=network;
   // a stop that arrived while the host was being created, or a step below that fails, must not leave its listeners open
   if(stopping)throw new StartupCancelled();
@@ -459,9 +474,10 @@ export async function runPrivacy(configFile){
     // guest report); the local proof itself always asks for a fresh report.
     probe:async(id,expected,circuit)=>scheduleProbe(id,!!circuit,async()=>{
       if(circuit&&!agent?.admission.allows(id))throw new Error('no current local guest proof');
+      if(linuxHost&&!snpVm.handles(id))throw new Error('a Linux host serves whole-VM apps only');
       return guestProbeFor(expected)({deploymentId:id,hostname:apps.find(a=>a.deploymentId===id).names[0],expected,
       ...(circuit&&agent?.admission.allows(id)?{pinnedSpkiSha256:agent.admission.proofs.get(id).spkiSha256}:{}),
-      ...(!circuit&&pvm?{pvm}:!circuit&&windows?{shield,hostSession:await hostProof.get()}:!circuit&&snpVm?.handles(id)?{snpVm:{minTcb:linux.minTcb,vcek:linux.vcek}}:!circuit?{linux:{...linux,measurement:expected.measurement,release:expected.release},verifySnp}:{}),
+      ...(!circuit&&pvm?{pvm}:!circuit&&windows?{shield,hostSession:await hostProof.get()}:!circuit&&linuxHost?{linuxHostVm:{policy:linuxHost,hostSession:await linuxHostProof.get()}}:!circuit&&snpVm?.handles(id)?{snpVm:{minTcb:linux.minTcb,vcek:linux.vcek}}:!circuit?{linux:{...linux,measurement:expected.measurement,release:expected.release},verifySnp}:{}),
       ...(circuit?routeProbeTransport(circuit,apps.find(a=>a.deploymentId===id)?.startupEgress===true):apps.find(a=>a.deploymentId===id)?.startupEgress===true?{openApp:starting,startupEgress:true}:snpVm?.handles(id)?{openApp:id=>snpVm.open(id)}:guestd?{openApp:id=>guestd.open(id)}:pvm?{openApp:()=>openPvmApp(pvm.appPort)}:{localUpstream:cfg.upstream})});
     })});
   await agent.start();
