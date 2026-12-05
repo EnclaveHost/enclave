@@ -90,11 +90,17 @@ start() {
   # when the guest opened it a few seconds later (NucBox, 2026-12-05: "error getting device from group").
   modprobe vfio-pci disable_idle_d3=1 || { say "FAILED: no vfio-pci"; exit 1; }
   select_and_bind
+  # give a cabled port a few seconds to get its address, so the first log can say what the host's network is
+  i=0; while [ $i -lt 12 ] && ! ip -4 -br addr 2>/dev/null | grep -v '^lo ' | grep -q '[0-9]\.[0-9]'; do sleep 1; i=$((i + 1)); done
   # a first copy of the log while the boot disk is still the host's: if the guest never comes up and the machine is
   # switched off by hand, this is what is left
   if esp_mount "$F" rw 2>/dev/null; then
     mkdir -p "$ESP_MNT/EFI/enclave/lab"
-    { cat "$R/host.log"; echo "== kernel: devices and IOMMU (before the guest starts)"; journalctl -b -k --no-pager 2>/dev/null | grep -iE "pci |pci[_:]|vfio|iommu|AMD-Vi|DMAR|BAR|bridge window|kvm|Command line" | cut -c1-200 | head -n 2500; } > "$ESP_MNT/EFI/enclave/lab/host-log-start.txt" 2>/dev/null
+    { cat "$R/host.log"; echo "== the host's network"; ip -br addr 2>/dev/null | grep -v '^lo '; ip route 2>/dev/null | head -n 4
+      echo "dns: $(resolvectl dns 2>/dev/null | grep -v ': *$' | tr '\n' ' ')"; echo "clock synchronised: $(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
+      echo "relay reachable: $(curl -s -o /dev/null -m 8 -w '%{http_code}' https://api.enclave.host/enclaves 2>/dev/null)"
+      echo "listening: $(ss -Hltn 2>/dev/null | awk '{ print $4 }' | tr '\n' ' ')"
+      echo "== kernel: devices and IOMMU (before the guest starts)"; journalctl -b -k --no-pager 2>/dev/null | grep -iE "pci |pci[_:]|vfio|iommu|AMD-Vi|DMAR|BAR|bridge window|kvm|Command line" | cut -c1-200 | head -n 2500; } > "$ESP_MNT/EFI/enclave/lab/host-log-start.txt" 2>/dev/null
     sync; umount "$ESP_MNT"
   fi
   LAST=1; select_and_bind; LAST=
