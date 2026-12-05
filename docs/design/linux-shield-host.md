@@ -225,6 +225,22 @@ no network driver yet; QEMU for tenants run unprivileged and confined; and the r
 is not excluded: with no memory encryption, what a report proves is which image a measured host started, not that
 the host cannot read it.
 
+## The host's own network (2026-12-05)
+
+A host must reach a relay and, later, fetch tenant images; the first images had no driver for the NucBox's wired
+ports. The image now installs the distribution's full driver set and prunes what a host never uses (graphics,
+sound, media, wireless, most firmware), gets its address by DHCP on any wired port, keeps its clock with
+systemd-timesyncd, and runs a firewall that drops everything inbound except replies, the address machinery and
+the lab agent's attach port, and forwards nothing. Its first log states addresses, routes, resolver and clock.
+
+On the NucBox (image `8e855868...`): with a cable in a built-in port the host took an address, synchronised its
+clock, and answered a **live** attach over the network, reached from the box's own Ubuntu guest on the same LAN:
+admissible on 25 of 25 checks with a nonce drawn at that moment, and refused with another image listed. Every
+earlier real-hardware verdict was a replay of a record made at boot.
+
+Open: wireless-only hosts (the image has no wireless, and a network secret cannot live in a measured image), the
+attach port is a lab agent with no relay behind it, and tenant guests have no network path yet.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

@@ -98,7 +98,8 @@ start() {
     mkdir -p "$ESP_MNT/EFI/enclave/lab"
     { cat "$R/host.log"; echo "== the host's network"; ip -br addr 2>/dev/null | grep -v '^lo '; ip route 2>/dev/null | head -n 4
       echo "dns: $(resolvectl dns 2>/dev/null | grep -v ': *$' | tr '\n' ' ')"; echo "clock synchronised: $(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
-      echo "relay reachable: $(curl -s -o /dev/null -m 8 -w '%{http_code}' https://api.enclave.host/enclaves 2>/dev/null)"
+      # (not "does the relay answer": on a machine whose own guest runs the relay it cannot, before that guest starts)
+      echo "names resolve: $(getent hosts api.enclave.host >/dev/null 2>&1 && echo yes || echo no)"
       echo "listening: $(ss -Hltn 2>/dev/null | awk '{ print $4 }' | tr '\n' ' ')"
       echo "== kernel: devices and IOMMU (before the guest starts)"; journalctl -b -k --no-pager 2>/dev/null | grep -iE "pci |pci[_:]|vfio|iommu|AMD-Vi|DMAR|BAR|bridge window|kvm|Command line" | cut -c1-200 | head -n 2500; } > "$ESP_MNT/EFI/enclave/lab/host-log-start.txt" 2>/dev/null
     sync; umount "$ESP_MNT"
