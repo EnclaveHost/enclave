@@ -13,7 +13,11 @@
 //   rpc=https://HOST/...[,...]          chain RPCs for the network agent (default: one public Base RPC)
 // With checkers it also keeps the network agent (enclave-network-agent.service: network/privacy-agent.mjs, bundled)
 // told which apps run here, and gets each guest's own key a certificate for its name (network/linuxhost-app-serve.mjs).
-// It registers nothing: the host must already be on the registry under this operator, as https://RELAY/t/NAME.
+//   cpu-price-per-sec6=N                what this host asks per second for the whole machine (default 12)
+// The operator key is this host's own (made at boot when apps.conf first appears) and holds no funds. A host the
+// registry does not know registers itself through the relay's paymaster route (windows/node/sponsor.mjs, as the
+// Shield host on Windows does): once per TPM, for the key its attach named. It never sends a registration it would
+// have to pay for, and it never takes over an endpoint registered to another key.
 // App images and leases live in memory (this host has no disk of its own), so a restart of the machine fetches again.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -26,6 +30,10 @@ import { parseToolOutput } from "./linuxhost-evidence.mjs";
 import { certifyLinuxHostApp, linuxHostAgentConfig, appNameFor } from "../../network/linuxhost-app-serve.mjs";
 import { snpVmExpectation } from "../../network/snp-vm-app.mjs";
 import { privateKeyToAccount } from "viem/accounts";
+import { createPublicClient, http } from "viem";
+import { base } from "viem/chains";
+import { createPrivateKey } from "node:crypto";
+import { sponsoredRegister } from "../../windows/node/sponsor.mjs";
 
 const RUN = process.env.ENCLAVE_RUN || "/run/enclave", BOOT = `${RUN}/boot`, LIB = process.env.ENCLAVE_LIB || "/usr/lib/enclave";
 const log = (m) => console.log(`[enclave leases] ${m}`);
@@ -34,7 +42,7 @@ export function parseAppsConf(text) {
   const pick = (re, d) => { const m = re.exec(text); return m ? m[1] : d; }, int = (k, d, lo, hi) => Math.min(Math.max(Number(pick(new RegExp(`^${k}=([0-9]{1,6})$`, "m"), d)), lo), hi);
   const gateways = pick(/^gateways=(\S{1,2000})$/m, "").split(",").filter((g) => /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?\/(?:[A-Za-z0-9._-]+\/)*$/.test(g));
   const list = (k, re) => pick(new RegExp(`^${k}=(\\S{1,2000})$`, "m"), "").split(",").filter((x) => re.test(x));
-  return { gateways, checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots: int("slots", 1, 1, 16),
+  return { cpuPricePerSec6: int("cpu-price-per-sec6", 12, 1, 1000000), gateways, checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots: int("slots", 1, 1, 16),
     maxBytes: int("max-image-mib", 2048, 16, 65536) * 1048576, memoryMiB: int("memory-mib", 1024, 256, 65536), cpus: int("cpus", 2, 1, 64) };
 }
 
@@ -71,16 +79,26 @@ async function main() {
   fs.mkdirSync(`${RUN}/leases`, { recursive: true, mode: 0o700 });
   chain.setLeaseJournal(`${RUN}/leases/releases.json`);
   const address = String(operator?.address || operator || "").toLowerCase();
-  // registered, and to this key: otherwise every claim would revert, after the gas for it
-  for (;;) {
+  await hostProof.get();   // a boot this operator does not admit registers and takes nothing
+  // registered, and to this key: otherwise every claim would revert. Nobody's yet: ask the paymaster route, once the
+  // tunnel agent has attached with this key's signature (the relay sponsors only the key the attach named).
+  const rpcs = conf.rpc.length ? conf.rpc : ["https://base-rpc.publicnode.com"], client = createPublicClient({ chain: base, transport: http(rpcs[0]) });
+  for (let wait = 60_000; ; wait = Math.min(wait * 2, 1800_000)) {
     try {
-      const e = await chain.readEnclave(enclaveId);
-      if (String(e.operator || "").toLowerCase() === address && e.active !== false) break;
-      log(`${endpoint} is not registered to ${address} (the registry says ${/^0x0+$/.test(String(e.operator)) ? "nobody" : e.operator}); waiting`);
-    } catch (e) { log(`the registry could not be read: ${String(e.shortMessage || e.message).slice(0, 160)}`); }
-    await new Promise((r) => setTimeout(r, 300_000));
+      const e = await chain.readEnclave(enclaveId), holder = String(e.operator || "").toLowerCase();
+      if (holder === address && e.active !== false) break;
+      if (!/^0x0+$/.test(holder)) log(`${endpoint} is registered to ${holder}, not to this host's key ${address}; waiting`);
+      else {
+        const transportKey = createPrivateKey(fs.readFileSync(`${RUN}/transport.key`));
+        const proof = chain.proofAddress ? chain.proofAddress() : null;
+        const r = await sponsoredRegister({ relayBase: `https://${relay}`, name, transportKey, operator: chain.operatorAccount(), client, registry: chain.addresses.registry, log,
+          args: { endpoint, repo: "EnclaveHost/enclave", measurement: "0x" + String(hostProof.current.image).slice(0, 64), cpuPricePerSec6: conf.cpuPricePerSec6, gpuPricePerSec6: 0, proofKey: proof || "0x0000000000000000000000000000000000000000" } });
+        log(`registered ${endpoint} to ${address} through the paymaster (${String(r.tx || "").slice(0, 18)}…)`);
+        continue;
+      }
+    } catch (e) { log(`not registered yet: ${String(e.shortMessage || e.message).slice(0, 240)}`); }
+    await new Promise((r) => setTimeout(r, wait));
   }
-  await hostProof.get();   // a boot this operator does not admit takes nothing
   // ---- serving: the network agent's view of what runs here, and each guest's certificate
   const NET = `${RUN}/network`, AGENT_UNIT = "enclave-network-agent.service", relayBase = `https://${relay}`;
   const routed = conf.checkers.length > 0;

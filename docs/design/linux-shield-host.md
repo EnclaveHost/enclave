@@ -309,6 +309,12 @@ and whole-VM apps are reached at their own HTTPS origin over the Enclave network
 only when all of these exist:
 
 1. An operator key on the host (the owner's, from the boot partition), a registry entry and gas: the owner's.
+   Corrected 2026-12-05 (the owner: funds are held by contracts, not by a host's key). In the image's source
+   now: the owner turns hosting on by leaving `EFI/enclave/apps.conf`; on the first such boot the host makes its
+   own operator key and keeps it on the boot partition; it holds no funds. The lease service registers an
+   endpoint the registry does not know through the relay's paymaster route, signed by the transport key of this
+   boot's attach, and never sends a registration it would pay for. Leases are app-funded when the owner's
+   `leased.env` carries the lease gas settings the other hosts use. None of this has run against the relay.
 2. The lease loop: scan the ledger, claim, renew, release, prove. Today that is `supervisor.js` for Linux hosts
    and `windows/node/host.mjs` for the Shield host; neither knows this host type.
    Written and tested as `network/linuxhost-lease-loop.mjs` (`LinuxHostLeases`) over `windows/node/chain.mjs`,

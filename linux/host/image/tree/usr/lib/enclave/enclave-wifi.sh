@@ -19,7 +19,18 @@ for o in host.conf lab/ek.crt; do
 done
 # hosting, only when the owner asks for it: the operator's key (and the proof key), the host images this operator
 # admits, and where app images come from. Root's alone here; on the boot partition they are the owner's to guard.
-for o in operator.key proof.key apps.conf lab/images; do
+# The owner turns hosting on by leaving apps.conf. The operator key is then this host's own: made here on the first
+# such boot, kept on the boot partition beside the owner's settings, and never funded: a paymaster contract pays the
+# registration and leases are paid for by the apps (leased.env carries those settings when the owner has them).
+if [ -f "$ESP_MNT/EFI/enclave/apps.conf" ] && [ ! -s "$ESP_MNT/EFI/enclave/operator.key" ]; then
+  K=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  if [ "${#K}" -eq 64 ] && mount -o remount,rw "$ESP_MNT" 2>/dev/null; then
+    ( umask 077; printf '0x%s\n' "$K" > "$ESP_MNT/EFI/enclave/operator.key" ); sync
+    mount -o remount,ro "$ESP_MNT" 2>/dev/null; say "made this host's operator key"
+  fi
+  K=
+fi
+for o in operator.key proof.key apps.conf leased.env lab/images; do
   [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && install -m 600 "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
 done
 [ -f /run/enclave/boot/host.conf ] && cp /run/enclave/boot/host.conf /run/enclave/host.conf

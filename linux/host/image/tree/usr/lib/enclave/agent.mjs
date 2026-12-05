@@ -33,6 +33,9 @@ const readLog = (p) => { if (!/^\/sys\/kernel\/security\/[a-z0-9/_]+$/.test(p)) 
 
 const transport = generateKeyPairSync("ed25519");
 const spki = transport.publicKey.export({ type: "spki", format: "der" }), keyFp = sha256(spki).toString("hex");
+// the lease service signs its sponsored-registration requests with this boot's transport key, the one the relay
+// verified at attach: root's alone, in memory-backed /run, gone with the boot
+try { fs.writeFileSync(`${RUN}/transport.key`, transport.privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 }); } catch {}
 let keys = null, name = null, state = { attached: false, since: null, relay: RELAY, last: "starting" };
 
 const OPERATOR_KEY = `${RUN}/boot/operator.key`, SIGNER = "/usr/lib/enclave/operator-sign.mjs";

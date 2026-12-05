@@ -91,7 +91,7 @@ test("one slot holds one guest", async () => {
 
 test("the owner's hosting settings: only https gateways, owner-only unless the market is named, bounded numbers", async () => {
   const { parseAppsConf } = await import("../linux/host/leased.mjs");
-  assert.deepEqual(parseAppsConf(""), { gateways: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
+  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 12, gateways: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
   const c = parseAppsConf("gateways=https://gw.example/ipfs/,http://plain.example/ipfs/,https://other.example:8443/\nscope=market\nslots=99\nmemory-mib=4096\n");
   assert.deepEqual(c.gateways, ["https://gw.example/ipfs/", "https://other.example:8443/"]);
   assert.equal(c.scope, "market"); assert.equal(c.slots, 16); assert.equal(c.memoryMiB, 4096);

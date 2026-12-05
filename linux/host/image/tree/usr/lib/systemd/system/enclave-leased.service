@@ -4,6 +4,7 @@ After=basic.target enclave-wifi.service enclave-hostd.service enclave-agent.serv
 ConditionPathExists=/run/enclave/boot/operator.key
 
 [Service]
+EnvironmentFile=-/run/enclave/boot/leased.env
 ExecStart=/usr/bin/node /usr/lib/enclave/leased.bundle.mjs
 Restart=on-failure
 RestartSec=30
