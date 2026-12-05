@@ -98,6 +98,12 @@ So the hardware can carry the proof, and the verifier tells an ordinary Ubuntu b
 - **One source builds to one digest.** Two builds on the NucBox gave the same digest once the build-varying files
   were dropped (`mkosi.finalize`) and mkosi stopped signing: its signatures carry the signing time inside the
   measured bytes, while the one signature `build.sh` adds is outside them.
+- **No signing key is kept.** What the relay trusts is the digest, never the signer; the signature only lets the
+  firmware start the file, and whoever holds a key the firmware trusts can start other files on that machine (which
+  would measure differently and be refused at attach). So the lab image is signed by `sign-once.sh` with a key made
+  in memory, used for that one signature and destroyed: its certificate trusts one file. The first lab keys, which
+  sat on the NucBox's disk, were destroyed on 2026-12-05. For released images the choice is open: a single-use
+  signer per release, or an Enclave release authority whose key lives in a hardware token.
 - `linux/host/lab-agent.mjs`: the attach exchange served from inside the image over the network.
 - `lab-selftest.sh` in the image: the same exchange judged on the machine itself at boot, with no network, shown on
   the screen and recorded on the boot partition in `EFI/enclave/lab` (it does nothing unless that folder exists).

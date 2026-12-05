@@ -1,10 +1,10 @@
 #!/bin/sh
-# linux/host/image/build.sh OUT_DIR KEY.pem CERT.pem - builds the host image with mkosi (20.x), as root.
+# linux/host/image/build.sh OUT_DIR [KEY.pem CERT.pem] - builds the host image with mkosi (20.x), as root.
 # The Secure Boot key signs the unified kernel image; the machine's firmware must trust CERT. Prints the image digest
 # the relay would list: the SHA-256 Authenticode hash of EFI/BOOT/BOOTX64.EFI, which is what firmware extends PCR 4 with.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT=$1; KEY=$2; CERT=$3
+OUT=$1; KEY=${2-}; CERT=${3-}
 mkdir -p "$OUT"
 WORK=$(mktemp -d "$OUT/.build.XXXXXX"); trap 'rm -rf "$WORK"' EXIT
 cp -a "$HERE/mkosi.conf" "$HERE/mkosi.postinst" "$HERE/mkosi.finalize" "$WORK/"
@@ -27,7 +27,11 @@ with open(sys.argv[1], "r+b") as f:
     f.seek(0x3c); pe = struct.unpack("<I", f.read(4))[0]
     f.seek(pe + 8); f.write(struct.pack("<I", int(os.environ["SOURCE_DATE_EPOCH"])))
 PY
-sbsign --key "$KEY" --cert "$CERT" --output "$OUT/enclave-host.efi.signed" "$OUT/enclave-host.efi" 2>/dev/null
-mv "$OUT/enclave-host.efi.signed" "$OUT/enclave-host.efi"
-sbverify --cert "$CERT" "$OUT/enclave-host.efi" >/dev/null
+if [ -n "$KEY" ]; then   # a signer the caller holds (a release key in a hardware token, through sbsign's engine)
+  sbsign --key "$KEY" --cert "$CERT" --output "$OUT/enclave-host.efi.signed" "$OUT/enclave-host.efi" 2>/dev/null
+  mv "$OUT/enclave-host.efi.signed" "$OUT/enclave-host.efi"
+  sbverify --cert "$CERT" "$OUT/enclave-host.efi" >/dev/null
+else                     # no key to keep: a single-use signer, its certificate left in OUT/signer.pem
+  sh "$HERE/sign-once.sh" "$OUT/enclave-host.efi" "$OUT/signer.pem"
+fi
 echo "image digest (PCR 4 boot application): $(python3 -I "$HERE/image-digest.py" "$OUT/enclave-host.efi")"
