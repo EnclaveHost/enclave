@@ -210,6 +210,13 @@ the image's host service recorded its key, started a small test guest (`linux/ho
 kernel, and `lab-guest-proof.mjs` judged the saved attach record, took the host key from it, verified the guest's
 report and matched its launch digest to the three files handed over. That rehearsal's TPM was software.
 
+**On the NucBox itself (2026-12-05, image `9d0060a7...`, Secure Boot on):** the attach judged admissible on 25 of 25
+checks with the host key as PCR 15's one extension, the host service started the test guest, and
+`lab-guest-proof.mjs` judged the whole chain from the box's records with a nonce, a deployment and 64 bytes drawn
+before that boot: the report is signed by the host key the attach names, its launch digest is the kernel, initrd
+and command line handed over, and the same report under another key is refused. So the gate holds on a real
+firmware TPM, for a test guest.
+
 Not built yet, and each is needed before a tenant can use this: the app image's own front asking for the report
 (`isolation/vmboot/front`, a third report source beside `sev-snp` and `shield`) and a boot wrapper for this
 platform; the catalog version format listing a Linux host launch (the verifier takes the list as an argument
@@ -230,7 +237,8 @@ the host cannot read it.
 3. **Per-app evidence.** Each tenant guest needs a report a verifier can check, signed by a key the host image
    makes at boot and binds into the attach (the role the Windows hypervisor's identity key plays). Gate: a tenant
    VM's report verifies under the attached host's key and under no other boot's. Started (above): the gate holds
-   in tests and a VM rehearsal; the app image's front, the catalog format and real tenant launch are not built.
+   in tests, in a VM rehearsal and on the NucBox's own TPM for a test guest; the app image's front, the catalog
+   format and real tenant launch are not built.
 4. **Admission.** The format in `relay/tunnel.js` behind its own switch, off by default; a published image list;
    the market policy and the site's badge; an independent review of stages 2 and 3, including a test that the
    owner's guest cannot read a tenant guest. Only then is a Linux host listed.
