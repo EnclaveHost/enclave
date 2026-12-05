@@ -24,6 +24,7 @@ import { verifyPvmAppAbi2 } from "./pvm-app-attest.mjs";
 import { AVF_PAD_FORMAT, avfPadBinding } from "./avf-binding.mjs";
 import { tpmNameOf, VBS_MAX_CERT_BYTES, VBS_MAX_CHAIN_CERTS, VBS_MAX_TPMT_PUBLIC_BYTES } from "./vbs-verify.mjs";
 import { HVNODE_FORMAT, HVNODE_TIER, verifyHvNodeEvidence, retiredFormat } from "./hvnode-verify.mjs";
+import { LINUXHOST_FORMAT, LINUXHOST_TIER, verifyLinuxHostEvidence } from "./linuxhost-verify.mjs";
 import { ekPublicFrom, makeCredential } from "./vbs-credential.mjs";
 import { boxOrigin } from "./boxhost.js";
 import { verifyDelegation, attachMessageV2, MAX_DELEGATIONS, MAX_DELEGATION_BYTES } from "./host-delegation.mjs";
@@ -91,6 +92,13 @@ export { selfRoutedUrl };
 //   host is not excluded, no measurement, never tenant capacity. Its mode and
 //   tier are "hv-node". OFF unless the relay's RELAY_HVNODE_ATTACH is set.
 //           hvNode: { ekRoots: PEM }
+//   A LINUX HOST WITHOUT A CONFIDENTIAL PROCESSOR ("linux-tpm-host/v1", relay/linuxhost-verify.mjs,
+//   docs/design/linux-shield-host.md): the same two rounds as the hv-node (the credential round uses the same
+//   frames), judged by its own verifier: Secure Boot on, firmware started one LISTED host image and nothing else,
+//   and the image's key for this boot is PCR 15's one extension. Like the hv-node it proves a host-attested boot
+//   state: no TEE claim, the host is not excluded, never tenant capacity by this attach. Its mode and tier are
+//   "linux-host". OFF unless the relay's RELAY_LINUXHOST_ATTACH is set AND at least one image is listed.
+//           linuxHost: { ekRoots: PEM, images: ["IMAGE[:KERNEL]", ...] }
 //   The Windows VBS-ENCLAVE attach ("windows-vbs-enclave/v1", mode "vbs") is
 //   RETIRED (Steven, 2026-09-25: the custom type-1 path is the only NucBox
 //   target): the format is refused at attest whatever the relay's policy says,
@@ -207,7 +215,9 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
   const avfOn = !!(attest && attest.avf && ((attest.avf.codeHashes && attest.avf.codeHashes.length)
                                             || (attest.avf.padCodeHashes && attest.avf.padCodeHashes.length)
                                             || (attest.pvmCpu && attest.pvmCpu.codeHashes && attest.pvmCpu.codeHashes.size)));
-  const attestOn = !!(attest && ((attest.allowedMeasurements && attest.allowedMeasurements.length) || avfOn || hvOn));
+  // a Linux host's attach (mode linux-host): only with pinned TPM EK roots AND a non-empty list of host images
+  const lhOn = !!(attest && attest.linuxHost && attest.linuxHost.ekRoots && Array.isArray(attest.linuxHost.images) && attest.linuxHost.images.length);
+  const attestOn = !!(attest && ((attest.allowedMeasurements && attest.allowedMeasurements.length) || avfOn || hvOn || lhOn));
   const wss = new WebSocketServer({ noServer: true });
   const tunnels = new Map();                                  // name -> { ws, pending, lastSeen, mode, publicUrl, keyFp }
 
@@ -385,6 +395,10 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
                 hvNode: meta.hvNode || null,
                 // Private authenticated context: never exported in info/origins.
                 hvAppSession: meta.hvAppSession || null,
+                // mode "linux-host": the boot this attach proved (the host image, the boot's host key a guest's report
+                // must verify under) and the session a per-app check re-judges it from; null for every other mode
+                linuxHost: meta.linuxHost || null,
+                lhSession: meta.lhSession || null,
                 // mode "hv-node", owner-only serving (enclave-87's (B)): the name's on-chain operator, set ONLY when it signed
                 // the v2 attach message (this transport key, this EK) and is a trusted operator of this relay; the owners it
                 // may serve (the operator + each VALID delegation's owner); and the raw delegations, re-verified as they age.
@@ -646,7 +660,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
           // which is what ties the quote (and so the log, and so the enclave
           // report) to the hardware whose EK certificate is checked at `attest`.
           if (f.t === "vbs-keys") {
-            if (!hvOn) return deny("hv-node attach is not enabled on this relay (the VBS-enclave attach is retired)");
+            if (!hvOn && !lhOn) return deny("hv-node attach is not enabled on this relay (the VBS-enclave attach is retired)");
             if (vbs) return deny("duplicate vbs-keys");
             verifying = true;
             try {
@@ -674,6 +688,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
             const isAvf = f.rad.format === "android-avf-pvm/v1" || f.rad.format === AVF_PAD_FORMAT;
             const avfV2 = f.rad.format === AVF_PAD_FORMAT;
             const isHv = f.rad.format === HVNODE_FORMAT;
+            const isLh = f.rad.format === LINUXHOST_FORMAT;
             // Validate the versioned transcript even in explicitly enabled
             // development mode. Production checks its certificate/signature.
             const avfBound = avfV2 ? avfPadBinding(spki, f.rad.padKey, nonce) : null;
@@ -682,7 +697,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
             // holder's chip): kept only from a VCEK-verified, VCEK-signed report with a non-zero CHIP_ID -- a
             // measurement-only attach never had its signature checked against the chip, so its CHIP_ID proves nothing
             let snpChip = null;
-            let hvAppSession = null;
+            let hvAppSession = null, lhSession = null;
             // DEVELOPMENT ONLY, double-gated (the hub's option AND the process
             // env): a phone whose VM cannot attest yet (vendor level below the
             // RKP admission) binds on its transport key alone so the rest of
@@ -729,8 +744,21 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
                                mintedFor: { ekCert: vbs.ekCert, aikName: vbs.aikName } };
               res = verifyHvNodeEvidence(hvAppSession, attest.hvNode);
               if (!res.ok || !res.admissible) return deny(res.reasons.join("; ") || "hv-node evidence invalid");
+            } else if (isLh) {
+              // A Linux host: the same body shape as the hv-node's, judged by its own verifier against this relay's
+              // list of host images. A verdict that is not fully admissible attaches nothing.
+              if (!lhOn) return deny("linux-host attach is not enabled on this relay");
+              if (!vbs) return deny("linux-host attest without the vbs-keys round");
+              if (!spki) return deny("linux-host attach must carry transportKey");
+              if (typeof f.rad.body !== "string" || f.rad.body.length > 12 * 1024 * 1024) return deny("linux-host body exceeds size limit");
+              let ev; try { ev = JSON.parse(Buffer.from(f.rad.body, "base64").toString("utf8")); } catch { return deny("linux-host body is not JSON"); }
+              lhSession = { evidence: ev, nonce, transportKeySpki: spki, expectedCredential: vbs.credential,
+                            mintedFor: { ekCert: vbs.ekCert, aikName: vbs.aikName } };
+              res = verifyLinuxHostEvidence(lhSession, attest.linuxHost);
+              if (!res.ok || !res.admissible || !res.boot || !res.boot.hostKey) return deny(res.reasons.join("; ") || "linux-host evidence invalid");
+              res.measurement = res.boot.image;   // the row's "measurement" is the host image firmware started
             } else {
-              if (!/sev-snp-guest/.test(f.rad.format || "")) return deny(`format ${f.rad.format} not SEV-SNP, AVF or hv-node`);
+              if (!/sev-snp-guest/.test(f.rad.format || "")) return deny(`format ${f.rad.format} not SEV-SNP, AVF, hv-node or linux-host`);
               const report = Buffer.from(f.rad.body, "base64");
               const aux = f.rad.certs ? Buffer.from(f.rad.certs, "base64") : null;
               res = await verifyQuote(report, { challenge: nonce, transportKeySpki: spki, auxblob: aux,
@@ -796,17 +824,21 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
             if (prev && (!prev.keyFp || prev.keyFp !== keyFp))
               return deny("that name is held by another enclave");
             clearTimeout(timer); settled = true; uncount();
-            try { ws.send(JSON.stringify({ t: "attest-result", ok: true, measurement: res.measurement, ...(isHv ? { tier: HVNODE_TIER, hostExcluded: false } : {}) })); } catch {}
+            try { ws.send(JSON.stringify({ t: "attest-result", ok: true, measurement: res.measurement, ...(isHv ? { tier: HVNODE_TIER, hostExcluded: false } : isLh ? { tier: LINUXHOST_TIER, hostExcluded: false } : {}) })); } catch {}
             // A v1 padKey was outside the attested message. Never retain it
             // for seed issuance or for the dealer's consumer enumeration.
             // ...and a v2 attach keeps its pad key only when the build is an admitted PAD build:
             // a pVM CPU build routed through on its own code hash is never a pad consumer.
             // an hv-node attach is a host, never a pad consumer
-            const padEligible = !isHv && (!isAvf || (avfV2 && padBuildsOf(attest).has(String(res.component?.codeHash || res.measurement || "").toLowerCase())));
+            const padEligible = !isHv && !isLh && (!isAvf || (avfV2 && padBuildsOf(attest).has(String(res.component?.codeHash || res.measurement || "").toLowerCase())));
             const padKey = padEligible && /^[0-9a-f]{64}$/.test(String(f.rad.padKey || "")) ? f.rad.padKey : "";
-            bind(name, ws, { via: isHv ? "attestation(hv-node)" : isAvf ? "attestation(avf)" : res.vcekVerified ? "attestation" : "attestation(measurement-only)",
-                             measurement: res.measurement, mode: isHv ? "hv-node" : isAvf ? "avf" : "snp", keyFp, tier: isHv ? HVNODE_TIER : "",
+            bind(name, ws, { via: isHv ? "attestation(hv-node)" : isLh ? "attestation(linux-host)" : isAvf ? "attestation(avf)" : res.vcekVerified ? "attestation" : "attestation(measurement-only)",
+                             measurement: res.measurement, mode: isHv ? "hv-node" : isLh ? "linux-host" : isAvf ? "avf" : "snp", keyFp, tier: isHv ? HVNODE_TIER : isLh ? LINUXHOST_TIER : "",
                              snpChip, hvAppSession, referral,
+                             // a Linux host: what the attach proved (the image, the boot's host key a guest's report
+                             // must verify under), and the session a per-app check re-judges it from
+                             linuxHost: isLh ? { boot: res.boot, omissions: res.omissions, hostStatement: res.hostStatement, verifiedAt: new Date().toISOString() } : null,
+                             lhSession,
                              hvNode: isHv ? { boot: res.boot, omissions: res.omissions, hostStatement: res.hostStatement, verifiedAt: new Date().toISOString() } : null,
                              ...(operator ? { operator, served: served.served, delegations } : {}),
                              ...(pvmOperator ? { pvmOperator } : {}),
@@ -1126,6 +1158,9 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
       // mode hv-node, owner-only serving: the operator and the owners it serves (public addresses); absent = serves nothing
       // owner-only only while not suspended (a failed owner read past the grace: the row serves nothing)
       ...(t.mode === "hv-node" && t.operator && t.served.length && !t.ownerSuspended ? { ownerOnly: true, operator: t.operator, served: t.served.map((e) => ({ ...e })) } : {}),
+      // mode linux-host: what the attach proved, stated as such (the host image and the boot's public host key)
+      ...(t.mode === "linux-host" && t.linuxHost ? { linuxHost: { hostExcluded: false, tee: null, omissions: t.linuxHost.omissions,
+          image: t.linuxHost.boot?.image ?? null, hostKey: t.linuxHost.boot?.hostKey ?? null, secureBoot: t.linuxHost.boot?.secureBoot === 1, verifiedAt: t.linuxHost.verifiedAt } } : {}),
       ...(t.mode === "hv-node" && t.hvNode ? { hvNode: { hostExcluded: false, tee: null, omissions: t.hvNode.omissions,
           bootCounter: t.hvNode.boot?.bootCounter ?? null, idksModulusSha256: t.hvNode.boot?.idksModulusSha256 ?? null, verifiedAt: t.hvNode.verifiedAt } } : {}),
     })),

@@ -192,6 +192,17 @@ const AVF_HUB_ATTEST = avfAttestWithPvmCpu(AVF_ATTEST, PVM_CPU_POLICY);
 // format is refused at attest, and any METAL_VBS_* still set is ignored, said once at startup.
 const HVNODE_ATTEST = /^(1|true|yes|on)$/i.test(String(process.env.RELAY_HVNODE_ATTACH || "").trim())
   ? { ekRoots: fs.readFileSync(process.env.RELAY_HVNODE_EK_ROOTS || VBS_DEFAULT_EK_ROOTS, "utf8") } : null;   // RELAY_HVNODE_EK_ROOTS: tests and labs only
+// A Linux host without a confidential processor (relay/linuxhost-verify.mjs, mode "linux-host";
+// docs/design/linux-shield-host.md): the same kind of proof as the hv-node, a host-attested boot state, for a
+// measured Linux host image. OFF unless RELAY_LINUXHOST_ATTACH is set AND RELAY_LINUXHOST_IMAGES lists at least one
+// image (comma or space separated, each IMAGE or IMAGE:KERNEL, 64 hex digits): a relay that lists none admits none.
+const LINUXHOST_IMAGES = String(process.env.RELAY_LINUXHOST_IMAGES || "").split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter((x) => /^[0-9a-f]{64}(:[0-9a-f]{64})?$/.test(x));
+const LINUXHOST_ATTEST = /^(1|true|yes|on)$/i.test(String(process.env.RELAY_LINUXHOST_ATTACH || "").trim()) && LINUXHOST_IMAGES.length
+  ? { ekRoots: fs.readFileSync(process.env.RELAY_LINUXHOST_EK_ROOTS || VBS_DEFAULT_EK_ROOTS, "utf8"), images: LINUXHOST_IMAGES } : null;   // RELAY_LINUXHOST_EK_ROOTS: tests and labs only
+if (/^(1|true|yes|on)$/i.test(String(process.env.RELAY_LINUXHOST_ATTACH || "").trim()) && !LINUXHOST_IMAGES.length)
+  console.warn("[relay] RELAY_LINUXHOST_ATTACH is set but RELAY_LINUXHOST_IMAGES lists no host image: the Linux host attach stays off");
+// modes whose attach proves a host's boot state and nothing more: never tenant capacity, never the control plane
+const isHostOnlyMode = (m) => m === "hv-node" || m === "linux-host";
 if (Object.keys(process.env).some((k) => k.startsWith("METAL_VBS_")))
   console.warn("[relay] METAL_VBS_* is set, but the Windows VBS-enclave attach is retired (2026-09-25): ignored");
 // pVM DEPLOYMENT serving (relay/pvm-serving.mjs; shielded/anchor/avf/RELAY-SERVING.md): PVM_SERVING, OFF unless set to
@@ -300,8 +311,8 @@ const referrals = createReferrals({ file: dataDir() ? dataFile(dataDir(), "refer
                                     adminToken: (process.env.REFERRAL_ADMIN_TOKEN || process.env.BILLING_ADMIN_TOKEN || "").trim(),
                                     ownerOf: async (n) => (await tunnelNameOwner(n)) || "",
                                     signerOf: async (message, signature) => (await import("viem")).recoverMessageAddress({ message, signature }) });
-const TUNNEL_ATTEST = METAL_ALLOWED_MEASUREMENTS.length || AVF_HUB_ATTEST || HVNODE_ATTEST
-  ? { allowedMeasurements: METAL_ALLOWED_MEASUREMENTS, requireVcek: METAL_REQUIRE_VCEK, ...(METAL_MIN_TCB !== undefined ? { minTcb: METAL_MIN_TCB } : {}), ...(AVF_HUB_ATTEST ? { avf: AVF_HUB_ATTEST } : {}), ...(PVM_CPU_POLICY ? { pvmCpu: PVM_CPU_POLICY } : {}), ...(PVM_SERVING.attestPvmApp ? { pvmApp: PVM_SERVING.attestPvmApp } : {}), ...(HVNODE_ATTEST ? { hvNode: HVNODE_ATTEST } : {}) }
+const TUNNEL_ATTEST = METAL_ALLOWED_MEASUREMENTS.length || AVF_HUB_ATTEST || HVNODE_ATTEST || LINUXHOST_ATTEST
+  ? { allowedMeasurements: METAL_ALLOWED_MEASUREMENTS, requireVcek: METAL_REQUIRE_VCEK, ...(METAL_MIN_TCB !== undefined ? { minTcb: METAL_MIN_TCB } : {}), ...(AVF_HUB_ATTEST ? { avf: AVF_HUB_ATTEST } : {}), ...(PVM_CPU_POLICY ? { pvmCpu: PVM_CPU_POLICY } : {}), ...(PVM_SERVING.attestPvmApp ? { pvmApp: PVM_SERVING.attestPvmApp } : {}), ...(HVNODE_ATTEST ? { hvNode: HVNODE_ATTEST } : {}), ...(LINUXHOST_ATTEST ? { linuxHost: LINUXHOST_ATTEST } : {}) }
   : null;
 // stated from the object the hub is GIVEN: the line says what the hub will admit, not what the env asked for
 if (PVM_SERVING.enabled) console.log(PVM_SERVING.missing.length
@@ -1126,7 +1137,7 @@ const gpuFreeOf = (a) => a.gpuShareFree ?? (a.gpu ? a.maxShare ?? 0 : 0);
 const cpuFreeOf = (a) => a.cpuShareFree ?? (a.gpu ? 0 : a.maxShare ?? 0);
 function pick(want = {}) {
   const { gpuShare = 0, cpuShare = 0 } = want;
-  const pool = servingEnclaves().filter(e => !want.legacy || e.mode !== "hv-node");   // only boxes that CLAIM can be routed to (a tunnel demo box has no dialable endpoint and takes no work)
+  const pool = servingEnclaves().filter(e => !want.legacy || !isHostOnlyMode(e.mode));   // only boxes that CLAIM can be routed to (a tunnel demo box has no dialable endpoint and takes no work)
   if (gpuShare > 0) {
     return pool
       .filter((e) => e.availability.gpu && gpuFreeOf(e.availability) >= gpuShare
@@ -1321,11 +1332,11 @@ const proxied = (p) => p.startsWith("/v1/") || p === "/availability" || p === "/
 // silence); hv-node boxes stay out whatever they publish. A box that just says fullService:false
 // is still never picked.
 const SUPERVISOR_ISOLATION = new Set(["snp-guest-per-app", "hyperv-partition-per-app"]);
-const servesControlPlane = (e) => e.mode !== "hv-node" && e.availability?.claimEnabled === true
+const servesControlPlane = (e) => !isHostOnlyMode(e.mode) && e.availability?.claimEnabled === true
   && (e.availability?.controlPlane === true || SUPERVISOR_ISOLATION.has(String(e.availability?.isolation || "")));
 const sticky = () => {
   const serving = servingEnclaves();
-  let s = serving.filter((e) => e.mode !== "hv-node" && e.availability?.fullService !== false);
+  let s = serving.filter((e) => !isHostOnlyMode(e.mode) && e.availability?.fullService !== false);
   if (!s.length) s = serving.filter(servesControlPlane);
   return s.filter((e) => e.availability?.gpu === true).sort((a, b) => a.endpoint.localeCompare(b.endpoint))[0]
       || s.slice().sort((a, b) => a.endpoint.localeCompare(b.endpoint))[0] || null;
@@ -1357,7 +1368,7 @@ const ownerCached = (id) => {
   const hit = OWNER.get(id);
   // U7: a cached owner is an answer about WHERE, never permission to route. It is used only while its row is live AND
   // eligible right now, so a host that loses eligibility stops receiving the cached tenant at once.
-  return (hit && Date.now() - hit.at < OWNER_TTL_MS && live.some((e) => e.endpoint === hit.endpoint && e.mode !== "hv-node" && computeEligible(e)))
+  return (hit && Date.now() - hit.at < OWNER_TTL_MS && live.some((e) => e.endpoint === hit.endpoint && !isHostOnlyMode(e.mode) && computeEligible(e)))
     ? hit.endpoint : null;
 };
 const ownerNegRecent = (id) => { const at = OWNER_NEG.get(id); return at != null && Date.now() - at < OWNER_NEG_TTL_MS; };
@@ -1427,7 +1438,7 @@ async function tenantRoute(id, { auth = null } = {}) {
   }
   // no ledger answer is possible for this id: the cache, then the probe, over ELIGIBLE rows only
   const hit = ownerCached(h); if (hit) return { endpoint: hit };
-  const pool = live.filter((e) => !e.relay && computeEligible(e) && e.mode !== "hv-node");
+  const pool = live.filter((e) => !e.relay && computeEligible(e) && !isHostOnlyMode(e.mode));
   if (!pool.length) return deny(503, "no_eligible_host", "No eligible host is serving tenant apps right now.");
   let ep = null;
   // A wallet session's header is SINGLE-USE per host (nonce) and signed for one URL: probing every host with it
@@ -1569,7 +1580,7 @@ function canonicalBoxPath(path) {
 function tunnelEligible(origin) { const row = live.find((x) => x.endpoint === origin); return !!(row && computeEligible(row)); }
 function tunnelTenantRefusal(origin, path, method = "GET") {
   const row = live.find((x) => x.endpoint === origin);
-  if (row && computeEligible(row) && row.mode !== "hv-node") return null;
+  if (row && computeEligible(row) && !isHostOnlyMode(row.mode)) return null;
   const raw = String(path || "/").toLowerCase(), canon = canonicalBoxPath(path);
   const unaltered = canon !== null && canon === raw;          // canonicalizing changed nothing but case
   if (unaltered && /^(?:GET|HEAD|OPTIONS)$/i.test(String(method || ""))
@@ -1702,6 +1713,7 @@ function ineligibleReason(e) {
   if (computeEligible(e)) return null;
   if (e.tunnel) {
     const m = String(e.mode || "");
+    if (m === "linux-host") return "host-attested boot state (TPM quote: Secure Boot on, one listed Linux host image); no memory encryption, the host is not excluded; this relay routes no tenant work to it";
     if (m === "hv-node") return "host-attested boot state (TPM quote: Secure Boot on, test signing off); no isolation evidence, the host is not excluded"
       + (isOwnerOnlyRow(e) ? `; it serves only deployments that require ${HVNODE_BACKEND}, of its own operator and of owners who delegated to it` : "");
     if (m === "vbs") return publishedIneligibleReason(e);
@@ -2186,7 +2198,7 @@ async function gateway(u, req, res) {
   // taking new work, since the box that hosts a signed-in owner's app may be full). A crafted link naming an ineligible
   // box falls back to sticky like an unknown name, so a platform sign-in never lands on a box that could not host.
   const pinned = pin && p.startsWith("/v1/auth/")
-    ? live.find((e) => !e.relay && computeEligible(e) && e.mode !== "hv-node" && (String(e.name || "").toLowerCase() === pin
+    ? live.find((e) => !e.relay && computeEligible(e) && !isHostOnlyMode(e.mode) && (String(e.name || "").toLowerCase() === pin
                     || String(e.endpoint || "").toLowerCase() === pin)) : null;
   const c = pinned || sticky();                              // auth, pricing, version, attestation, ...
   // Say so, rather than dereferencing null: with no serving enclave there is nowhere to ask.
@@ -2230,7 +2242,7 @@ async function listDeployments(u, req, res) {
   // no token = no enclave view (they'd all 401); the ledger alone answers
   // U7 (enclave-d1's review): the caller's SESSION rides this fan-out, so it goes to ELIGIBLE hosts only. An ineligible
   // live row (a token tunnel, a relay, an hv-node) never receives a session minted by a box that could be replayed there.
-  const rs = auth ? await Promise.all(live.filter((e) => !e.relay && computeEligible(e) && e.mode !== "hv-node").map((e) =>
+  const rs = auth ? await Promise.all(live.filter((e) => !e.relay && computeEligible(e) && !isHostOnlyMode(e.mode)).map((e) =>
     forward(e.endpoint, req, null).then((r) => ({ e, r })).catch(() => null))) : [];
   const answered = rs.filter(Boolean);
   const oks = answered.filter((x) => x.r.status === 200);
