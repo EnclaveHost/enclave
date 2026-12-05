@@ -50,8 +50,14 @@ HEX64 = re.compile('[0-9a-f]{64}')
 PLATFORM_MODULES = {'sev-snp': ['dm-verity', 'overlay', 'tsm', 'sev-guest'],
                     # Hyper-V's bus, its SCSI (the DVD drives the disks arrive on) and its sockets (how the host
                     # reaches the front); the paravisor TPM driver is a file of its own (spec.shield.tpmModule)
-                    'shield': ['dm-verity', 'overlay', 'hv_vmbus', 'hv_storvsc', 'hv_sock']}
-PLATFORM_CMDLINE = {'sev-snp': 'console=ttyS0 panic=-1', 'shield': 'console=ttyS0 loglevel=3 panic=-1'}
+                    'shield': ['dm-verity', 'overlay', 'hv_vmbus', 'hv_storvsc', 'hv_sock'],
+                    # a Linux host without a confidential processor: plain KVM, virtio disks, and the host's report
+                    # port (virtio serial, in the distribution kernel itself)
+                    'linux-host': ['dm-verity', 'overlay']}
+PLATFORM_CMDLINE = {'sev-snp': 'console=ttyS0 panic=-1', 'shield': 'console=ttyS0 loglevel=3 panic=-1',
+                    'linux-host': 'console=ttyS0 panic=-1'}
+# relay/linuxhost-report.mjs: what a Linux host's report calls the launch
+LINUX_HOST_LAUNCH_DOMAIN = b'enclave-linux-host-launch-v1\n'
 # The OpenHCL set the Shield hosts' admitted desktop image is built from (the non-debug recipe; the paravisor
 # initramfs carries the guest-only volatile report input patch). Anything else is an unreviewed paravisor.
 SHIELD_PINS = {'igvmfilegen': '81647f66a88559d68c4d7565dfdcc355305c00cc842b49403a3c5188c36e1a1c',
@@ -190,7 +196,7 @@ def main(specpath):
     platform = spec.get('platform')
     if platform not in PLATFORM_MODULES:
         raise ValueError('platform %r is not built here' % platform)
-    if set(spec) != FIELDS | ({'shield'} if platform == 'shield' else set()):
+    if set(spec) != FIELDS | ({'shield'} if platform == 'shield' else {'linuxHost'} if platform == 'linux-host' else set()):
         raise ValueError('unsupported build specification')
     shield = None
     if platform == 'shield':
@@ -258,7 +264,7 @@ def main(specpath):
              'modules': [Path(x).name for x in lines],
              'inputs': {'kernelRootSha256': spec['kernelRoot']['sha256'], 'kernelSha256': spec['kernel']['sha256'],
                         'sources': {n: sha(HERE/n) for n in ('vm-init.c', 'build_boot.py')}}}
-    if platform == 'sev-snp':
+    if platform in ('sev-snp', 'linux-host'):
         shutil.copyfile(vmlinuz, out/'vmlinuz')
         for name in ('root.img', 'root.verity'):
             try:
@@ -266,6 +272,15 @@ def main(specpath):
             except OSError:
                 shutil.copyfile(appdir/name, out/name)
         names = ('vmlinuz', 'initrd.img', 'root.img', 'root.verity')
+        if platform == 'linux-host':
+            # the host hashes the three things it boots and its report names this digest (relay/linuxhost-report.mjs)
+            svn = spec['linuxHost'].get('guestSvn') if set(spec['linuxHost']) == {'guestSvn'} else None
+            if type(svn) is not int or not 0 <= svn <= 0xffffffff:
+                raise ValueError('linuxHost is {"guestSvn": n}')
+            h = lambda b: hashlib.sha256(b).digest()
+            digest = hashlib.sha256(LINUX_HOST_LAUNCH_DOMAIN + h((out/'vmlinuz').read_bytes()) + h((out/'initrd.img').read_bytes())
+                                    + h(cmdline.encode())).hexdigest()
+            image['launchIdentity'] = {'launchDigest': digest, 'guestSvn': svn}
     else:
         elf_kernel(vmlinuz, work/'vmlinux.elf')
         # twice, from the same inputs: an image whose bytes or digest differ between runs has no identity to publish
@@ -288,7 +303,8 @@ def main(specpath):
     (out/'IMAGE.json').write_text(json.dumps(image, indent=1)+'\n')
     shutil.rmtree(work)
     print(json.dumps({'platform': platform, 'rootHash': app['rootHash'], 'cmdline': cmdline,
-                      **({'vbsBootDigest': image['launchIdentity']['vbsBootDigest']} if shield else {})}))
+                      **({'vbsBootDigest': image['launchIdentity']['vbsBootDigest']} if shield else {}),
+                      **({'launchDigest': image['launchIdentity']['launchDigest']} if platform == 'linux-host' else {})}))
 
 
 if __name__ == '__main__':

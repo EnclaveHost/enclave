@@ -351,7 +351,7 @@ func newProxy(upstream string) http.Handler {
 func main() {
 	listen := flag.String("listen", ":8443", "TCP address to serve TLS on")
 	vsockPort := flag.Uint("vsock", 0, "also serve TLS on this AF_VSOCK port (virtio or Hyper-V sockets); 0 = no")
-	report := flag.String("report", "auto", "where reports come from: auto, sev-snp or shield")
+	report := flag.String("report", "auto", "where reports come from: auto, sev-snp, shield or linux-host")
 	tpm := flag.String("tpm", "/dev/tpm0", "the paravisor's TPM on an Enclave Shield host")
 	deploymentFile := flag.String("deployment-file", "/run/enclave/deployment", "Shield: the deployment id the launcher named for this guest; absent = none")
 	upstream := flag.String("upstream", "127.0.0.1:8000", "the app's HTTP port on the guest loopback")
@@ -360,6 +360,7 @@ func main() {
 	zone := flag.String("zone", "app.enclave.host", "the app zone the deployment's name lives in; empty = never ask for a certificate")
 	caFile := flag.String("ca-file", "/etc/ssl/certs/ca-certificates.crt", "the roots a delivered chain must lead to")
 	tsm := flag.String("tsm", "/sys/kernel/config/tsm/report", "the kernel's report interface")
+	virtioPorts := flag.String("virtio-ports", "/sys/class/virtio-ports", "where the kernel lists virtio serial ports (a Linux host's report port is one)")
 	flag.Parse()
 	log.SetFlags(0)
 	_, portText, err := net.SplitHostPort(*upstream)
@@ -375,7 +376,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("vmfront: %v", err)
 	}
-	src, err := pickSource(*report, *tsm, *tpm, *deploymentFile)
+	src, err := pickSource(*report, *tsm, *tpm, *deploymentFile, *virtioPorts)
 	if err != nil {
 		log.Fatalf("vmfront: %v", err)
 	}

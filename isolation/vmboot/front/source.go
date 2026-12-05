@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,7 +19,7 @@ import (
 // shape are the same on every platform; the source supplies the report bytes, their format name and the deployment
 // the host launched this guest for.
 type source interface {
-	// Platform names the isolation the report attests: "sev-snp" or "shield".
+	// Platform names the isolation the report attests: "sev-snp", "shield" or "linux-host".
 	Platform() string
 	// Format is the name of the fresh document a verifier dispatches on.
 	Format() string
@@ -128,22 +129,95 @@ func (s *shieldSource) Bind() []byte {
 	return append(b, make([]byte, 32-len(b))...)
 }
 
+// linuxHostSource is a Linux host without a confidential processor (docs/design/linux-shield-host.md, stage 3): the
+// measured host image started this guest and vouches for it under the key of its boot. The guest asks through a
+// virtio serial port the host names "enclave.report": 64 bytes in, a 240-byte report out
+// (relay/linuxhost-report.mjs). The host sets the launch digest and the deployment itself, so Bind is zero, as on
+// SEV-SNP. One request at a time: the port is a single stream.
+type linuxHostSource struct {
+	open func() (io.ReadWriteCloser, error)
+	mu   sync.Mutex
+}
+
+const linuxHostReportLen = 240
+const linuxHostPortName = "enclave.report"
+
+var linuxHostMagic = []byte{'E', 'L', 'H', 'R', 1, 0, 0, 0}
+
+// linuxHostPort finds the device of the virtio port with that name: /sys/class/virtio-ports/vportNpM/name holds it.
+func linuxHostPort(sys string) (string, bool) {
+	names, _ := filepath.Glob(filepath.Join(sys, "*", "name"))
+	for _, n := range names {
+		if b, err := os.ReadFile(n); err == nil && strings.TrimSpace(string(b)) == linuxHostPortName {
+			return "/dev/" + filepath.Base(filepath.Dir(n)), true
+		}
+	}
+	return "", false
+}
+
+func (s *linuxHostSource) Platform() string { return "linux-host" }
+func (s *linuxHostSource) Format() string   { return "linux-host-vm-v1" }
+func (s *linuxHostSource) Report(reportData []byte) ([]byte, error) {
+	if len(reportData) != 64 {
+		return nil, errors.New("report data is 64 bytes")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	port, err := s.open()
+	if err != nil {
+		return nil, fmt.Errorf("the host's report port: %w", err)
+	}
+	defer port.Close()
+	if _, err := port.Write(reportData); err != nil {
+		return nil, err
+	}
+	rep := make([]byte, linuxHostReportLen)
+	if _, err := io.ReadFull(port, rep); err != nil {
+		return nil, fmt.Errorf("the host's report: %w", err)
+	}
+	if !bytes.Equal(rep[:8], linuxHostMagic) || !bytes.Equal(rep[72:136], reportData) {
+		return nil, errors.New("the host's report does not carry the requested report data")
+	}
+	return rep, nil
+}
+func (s *linuxHostSource) Measurement(rep []byte) string { return hex.EncodeToString(rep[8:40]) }
+func (s *linuxHostSource) Bind() []byte                  { return make([]byte, 32) }
+func (s *linuxHostSource) Deployment(rep []byte) string {
+	if d := hex.EncodeToString(rep[40:72]); strings.Trim(d, "0") != "" {
+		return d
+	}
+	return ""
+}
+
 // pickSource chooses by name, or for "auto" by what this boot offers: the SEV guest's report interface if the
-// platform's boot wrapper loaded it, else the paravisor's TPM. Neither is a refusal, never a front without reports.
-func pickSource(name, tsm, tpm, deploymentFile string) (source, error) {
+// platform's boot wrapper loaded it, else a Linux host's report port, else the paravisor's TPM. None is a refusal,
+// never a front without reports.
+func pickSource(name, tsm, tpm, deploymentFile, ports string) (source, error) {
+	linuxHost := func() (source, error) {
+		dev, ok := linuxHostPort(ports)
+		if !ok {
+			return nil, errors.New("this boot has no report port from a Linux host")
+		}
+		return &linuxHostSource{open: func() (io.ReadWriteCloser, error) { return os.OpenFile(dev, os.O_RDWR, 0) }}, nil
+	}
 	switch name {
 	case "sev-snp":
 		return &snpSource{root: tsm}, nil
 	case "shield":
 		return newShieldSource(tpm, deploymentFile)
+	case "linux-host":
+		return linuxHost()
 	case "auto":
 		if st, err := os.Stat(tsm); err == nil && st.IsDir() {
 			return &snpSource{root: tsm}, nil
 		}
+		if _, ok := linuxHostPort(ports); ok {
+			return linuxHost()
+		}
 		if _, err := os.Stat(tpm); err == nil {
 			return newShieldSource(tpm, deploymentFile)
 		}
-		return nil, errors.New("this boot offers neither an SEV-SNP report interface nor a paravisor TPM")
+		return nil, errors.New("this boot offers no SEV-SNP report interface, no Linux host report port and no paravisor TPM")
 	}
-	return nil, errors.New("-report must be auto, sev-snp or shield")
+	return nil, errors.New("-report must be auto, sev-snp, shield or linux-host")
 }

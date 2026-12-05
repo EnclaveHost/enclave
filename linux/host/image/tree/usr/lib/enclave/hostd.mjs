@@ -7,6 +7,10 @@
 //                for the attach. If PCR 15 is not all zeros first, or the extension fails, no key is offered at all: a
 //                host that cannot bind its key signs nothing. The service is never restarted (a second key could not
 //                be recorded), so a crash means no more reports until the machine restarts.
+//                Optional beside them: root.img and root.verity (the app image's disks, given to the guest read-only
+//                as virtio disks with the serials its init looks for, ROOT-DATA and ROOT-HASH), front-port (a
+//                loopback port of the HOST forwarded to the guest's front on 8443, with a network for the guest
+//                through QEMU's address translation), memory-mib and cpus.
 //   a guest      /run/enclave/guests/NAME/{kernel,initrd,cmdline,deployment[,svn]} put there by whoever asks for the
 //                launch. hostd hashes the three files itself, starts QEMU with exactly those files, and remembers the
 //                launch digest and deployment for that process. The guest reaches hostd through a virtio serial port
@@ -67,10 +71,19 @@ function launch(name) {
     c.on("error", () => {});
   });
   g.server.listen(f("report.sock"));
-  const mem = fs.existsSync(f("memory-mib")) ? Math.min(Math.max(Number(fs.readFileSync(f("memory-mib"), "utf8")) | 0, 256), 65536) : 1024;
-  g.child = spawn("qemu-system-x86_64", ["-name", `enclave-tenant-${name}`, "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2", "-m", `${mem}M`, "-nodefaults", "-display", "none", "-no-reboot",
+  const num = (n, lo, hi, dflt) => fs.existsSync(f(n)) ? Math.min(Math.max(Number(fs.readFileSync(f(n), "utf8")) | 0, lo), hi) : dflt;
+  const mem = num("memory-mib", 256, 65536, 1024), cpus = num("cpus", 1, 64, 2);
+  const extra = [];
+  // the app image's disks: read-only, and what is on them is the guest's to verify (dm-verity under a root hash that
+  // is part of the measured command line), not the host's word
+  if (fs.existsSync(f("root.img")) && fs.existsSync(f("root.verity")))
+    extra.push("-drive", `file=${f("root.img")},if=none,id=rootd,format=raw,readonly=on`, "-device", "virtio-blk-pci,drive=rootd,serial=ROOT-DATA",
+               "-drive", `file=${f("root.verity")},if=none,id=rooth,format=raw,readonly=on`, "-device", "virtio-blk-pci,drive=rooth,serial=ROOT-HASH");
+  const frontPort = num("front-port", 1024, 65535, 0);
+  if (frontPort) extra.push("-netdev", `user,id=n0,hostfwd=tcp:127.0.0.1:${frontPort}-:8443`, "-device", "virtio-net-pci,netdev=n0");
+  g.child = spawn("qemu-system-x86_64", ["-name", `enclave-tenant-${name}`, "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", String(cpus), "-m", `${mem}M`, "-nodefaults", "-display", "none", "-no-reboot",
     "-kernel", f("kernel.boot"), "-initrd", f("initrd.boot"), "-append", cmdline, "-serial", `file:${f("console.log")}`,
-    "-device", "virtio-serial-pci", "-chardev", `socket,id=rep,path=${f("report.sock")}`, "-device", "virtserialport,chardev=rep,name=enclave.report", "-device", "virtio-rng-pci"],
+    "-device", "virtio-serial-pci", "-chardev", `socket,id=rep,path=${f("report.sock")}`, "-device", "virtserialport,chardev=rep,name=enclave.report", "-device", "virtio-rng-pci", ...extra],
     { stdio: ["ignore", "inherit", "inherit"] });
   g.child.on("exit", (code) => { log(`guest ${name} ended (${code}) after ${g.reports} report(s)`); g.server.close(); guests.delete(name); });
   guests.set(name, g);

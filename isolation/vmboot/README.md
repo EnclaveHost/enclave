@@ -77,6 +77,16 @@ For the KVM Box image built here (`268b0332...`), `version_config.py` gives the 
 `13ec4f0b...` and the Shield launch `0bfa57ea...` at SVN 1, and the agent's reader accepts it. That image predates
 the front's deployment binding, so its root hash is not the one a rebuild gives.
 
+## A third platform: a Linux host without a confidential processor (lab)
+
+`docs/design/linux-shield-host.md`. The wrapper is `"platform": "linux-host"` with `"linuxHost": {"guestSvn": n}` in
+the spec: the SEV-SNP layout (kernel, `initrd.img`, the app's two disks as virtio disks with serials `ROOT-DATA`
+and `ROOT-HASH`) without that platform's modules, and `IMAGE.json` records
+`launchIdentity.launchDigest = sha256("enclave-linux-host-launch-v1\n" || sha256(kernel) || sha256(initrd) ||
+sha256(command line))`, which is what the host's report states for a boot of it. `version_config.py` lists it as
+`linuxHost.launch`, the front's `linux-host` source asks the host through the virtio port `enclave.report`, and
+`network/linuxhost-vm-app.mjs` judges the document. No host of this kind is admitted and no version lists one.
+
 ## What an app provides
 
 Its root must contain `/vm/start` (run as vm-init's child; when it ends the guest powers off) and no kernel

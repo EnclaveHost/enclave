@@ -138,6 +138,22 @@ class VersionConfig(unittest.TestCase):
                              'shield': {'launch': [{'bootDigest': 'ef'*32, 'guestSvn': 4}]}})
         self.assertEqual(version.config([self.shield, self.snp], **self.given), c)
 
+    def test_a_linux_host_launch_beside_the_others_or_alone(self):
+        linux = {'schema': 'enclave-vm-image/1', 'platform': 'linux-host', 'rootHash': 'ab'*32, 'app': self.app, 'appJsonSha256': 'cd'*32,
+                 'cmdline': 'console=ttyS0 panic=-1 enclave.roothash='+'ab'*32, 'launchIdentity': {'launchDigest': '77'*32, 'guestSvn': 2}}
+        want = {'launch': [{'launchDigest': '77'*32, 'guestSvn': 2}]}
+        self.assertEqual(version.config([linux]), {'runtime': 'sev-snp-vm', 'image': {'rootHash': 'ab'*32}, 'linuxHost': want})
+        three = version.config([self.snp, self.shield, linux], **self.given)
+        self.assertEqual(three['linuxHost'], want)
+        self.assertEqual({k: three[k] for k in ('image', 'snp', 'shield')},
+                         {k: version.config([self.snp, self.shield], **self.given)[k] for k in ('image', 'snp', 'shield')})
+        for bad in ({**linux, 'launchIdentity': {}}, {**linux, 'launchIdentity': {'launchDigest': '77'*32, 'guestSvn': -1}},
+                    {**linux, 'rootHash': '99'*32, 'app': {'rootHash': '99'*32}}):
+            with self.assertRaises(ValueError):
+                version.config([self.shield, bad])
+        with self.assertRaises(ValueError):
+            version.config([linux, linux])
+
     def test_one_platform_alone(self):
         self.assertEqual(version.config([self.shield]), {'runtime': 'sev-snp-vm', 'image': {'rootHash': 'ab'*32},
                                                          'shield': {'launch': [{'bootDigest': 'ef'*32, 'guestSvn': 4}]}})

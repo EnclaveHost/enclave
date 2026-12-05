@@ -15,15 +15,11 @@
 import { createHash } from 'node:crypto';
 import { verifyLinuxHostEvidence } from '../relay/linuxhost-verify.mjs';
 import { verifyLinuxHostReport, LINUXHOST_REPORT_BYTES } from '../relay/linuxhost-report.mjs';
+import { validLinuxHostLaunch, wholeVmRuntimeId } from './snp-vm-app.mjs';
+export { validLinuxHostLaunch };
 
 export const LINUXHOST_VM_FORMAT = 'linux-host-vm-v1';
-const DEPLOYMENT = /^0x[0-9a-f]{64}$/, HEX64 = /^[0-9a-f]{64}$/;
-
-// what a version lists for this platform: [{ launchDigest: hex64, guestSvn: u32 }], at least one, no duplicates
-export function validLinuxHostLaunch(launch) {
-  return Array.isArray(launch) && launch.length > 0 && launch.length <= 16 && new Set(launch.map((e) => e?.launchDigest)).size === launch.length &&
-    launch.every((e) => e && typeof e === 'object' && Object.keys(e).sort().join() === 'guestSvn,launchDigest' && HEX64.test(e.launchDigest) && Number.isInteger(e.guestSvn) && e.guestSvn >= 0 && e.guestSvn <= 0xffffffff);
-}
+const DEPLOYMENT = /^0x[0-9a-f]{64}$/;
 
 // the 64 bytes the guest asks its host to sign
 export function linuxHostVmUserData(spki, nonce) {
@@ -32,11 +28,17 @@ export function linuxHostVmUserData(spki, nonce) {
 
 // The report against the version's launch identities, under a host key the CALLER authenticated from a verified
 // host boot. -> { ok: true, measurement, guestSvn } | { ok: false, reason }
-export function judgeLinuxHostVmReport(doc, spki, nonce, { deploymentId, launch, hostKey } = {}) {
+// `expected` is the version's expectation (snpVmExpectation: its linuxHost list and the runtime id over every list);
+// `launch` alone is accepted for a caller that holds only the list.
+export function judgeLinuxHostVmReport(doc, spki, nonce, { deploymentId, expected, launch, hostKey } = {}) {
   const no = (reason) => ({ ok: false, reason });
   try {
     if (!Buffer.isBuffer(spki) || spki.length < 32 || spki.length > 4096 || !Buffer.isBuffer(nonce) || nonce.length !== 32) return no('actual TLS SPKI and fresh nonce required');
     if (!DEPLOYMENT.test(deploymentId || '') || /^0x0{64}$/.test(deploymentId)) return no('a whole-VM report is judged only against a named deployment');
+    if (expected !== undefined) {
+      if (!expected || !validLinuxHostLaunch(expected.linuxHost) || wholeVmRuntimeId(expected) !== expected.runtimeId) return no('the version publishes no Linux host launch identity, or it is not the expected runtime');
+      launch = expected.linuxHost;
+    }
     if (!validLinuxHostLaunch(launch)) return no('the version publishes no Linux host launch identity');
     if (doc?.format !== LINUXHOST_VM_FORMAT) return no('not a Linux host whole-VM document');
     if (typeof doc.report !== 'string' || doc.report.length > 400 || !/^[A-Za-z0-9+/]+={0,2}$/.test(doc.report)) return no('no report');
@@ -56,7 +58,7 @@ export function judgeLinuxHostVmReport(doc, spki, nonce, { deploymentId, launch,
 // The guest's answer judged against a host's complete authenticated attach: hostSession is what
 // verifyLinuxHostEvidence takes ({ evidence, nonce, transportKeySpki, expectedCredential, mintedFor }), policy the
 // operator's { ekRoots, images } (which host images are admitted; the launch list is the catalog version's).
-export function verifyLinuxHostVmProof(doc, spki, nonce, { deploymentId, launch, hostSession, policy } = {}) {
+export function verifyLinuxHostVmProof(doc, spki, nonce, { deploymentId, expected, launch, hostSession, policy } = {}) {
   const no = (reason) => ({ ok: false, reason });
   try {
     if (!policy || !Array.isArray(policy.images) || !policy.images.length || !policy.ekRoots) return no('explicit TPM roots and admitted host images are required');
@@ -64,6 +66,6 @@ export function verifyLinuxHostVmProof(doc, spki, nonce, { deploymentId, launch,
     const host = verifyLinuxHostEvidence(hostSession, { ekRoots: policy.ekRoots, ekRootPins: policy.ekRootPins, images: policy.images, now: policy.now });
     if (!host.ok || !host.admissible || !host.boot?.hostKey) return no('host boot verification failed: ' + host.reasons.join('; '));
     // the key comes only from the attach the TPM checks just authenticated
-    return judgeLinuxHostVmReport(doc, spki, nonce, { deploymentId, launch, hostKey: Buffer.from(host.boot.hostKey, 'hex') });
+    return judgeLinuxHostVmReport(doc, spki, nonce, { deploymentId, expected, launch, hostKey: Buffer.from(host.boot.hostKey, 'hex') });
   } catch (e) { return no(e.message); }
 }

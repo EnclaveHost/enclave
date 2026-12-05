@@ -11,13 +11,16 @@ root hash and the same APP.json, byte for byte. A platform appears once.
             with; build_boot.py does not compute it, the measurement depends on the host's firmware and vCPU model),
             the firmware it was computed for (--ovmf) and the vCPU model (--vcpu-type)
   shield    its launch identity is in IMAGE.json: the boot image's launch digest and guest SVN
+  linux-host  likewise: the launch digest of the kernel, initrd and command line, and the guest SVN (a Linux host
+            without a confidential processor, docs/design/linux-shield-host.md; lab)
 
 It prints the part of the version config that says what the image is on each platform:
 
   {"runtime": "sev-snp-vm",
    "image":  {"rootHash": ..., "ovmfSha256": ..., "cmdlineSha256": ...},     the last two are the SEV-SNP wrapper's
    "snp":    {"measurements": {"8": "..."}, "vcpuType": "..."},
-   "shield": {"launch": [{"bootDigest": ..., "guestSvn": n}]}}
+   "shield": {"launch": [{"bootDigest": ..., "guestSvn": n}]},
+   "linuxHost": {"launch": [{"launchDigest": ..., "guestSvn": n}]}}
 
 network/snp-vm-app.mjs reads it (snpVmExpectation), and a host of a platform takes the version only if its platform is
 listed. Nothing here publishes anything.
@@ -33,11 +36,11 @@ HEX64, HEX96 = re.compile('[0-9a-f]{64}'), re.compile('[0-9a-f]{96}')
 
 def config(images, snp=None, ovmf_sha256=None, vcpu_type=None):
     """images: IMAGE.json objects; snp: {vcpus: measurement}. -> the version config's image part."""
-    if not 1 <= len(images) <= 2:
-        raise ValueError('one IMAGE.json per platform, at most two')
+    if not 1 <= len(images) <= 3:
+        raise ValueError('one IMAGE.json per platform, at most three')
     by = {}
     for im in images:
-        if im.get('schema') != 'enclave-vm-image/1' or im.get('platform') not in ('sev-snp', 'shield'):
+        if im.get('schema') != 'enclave-vm-image/1' or im.get('platform') not in ('sev-snp', 'shield', 'linux-host'):
             raise ValueError('not a whole-VM image record')
         if im['platform'] in by:
             raise ValueError('two images for platform %s' % im['platform'])
@@ -66,6 +69,12 @@ def config(images, snp=None, ovmf_sha256=None, vcpu_type=None):
         if not HEX64.fullmatch(str(li.get('vbsBootDigest'))) or type(svn) is not int or not 0 <= svn <= 0xffffffff:
             raise ValueError('the Shield image records no launch identity')
         out['shield'] = {'launch': [{'bootDigest': li['vbsBootDigest'], 'guestSvn': svn}]}
+    if 'linux-host' in by:
+        li = by['linux-host'].get('launchIdentity') or {}
+        svn = li.get('guestSvn')
+        if not HEX64.fullmatch(str(li.get('launchDigest'))) or type(svn) is not int or not 0 <= svn <= 0xffffffff:
+            raise ValueError('the Linux host image records no launch identity')
+        out['linuxHost'] = {'launch': [{'launchDigest': li['launchDigest'], 'guestSvn': svn}]}
     return out
 
 

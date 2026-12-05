@@ -43,9 +43,27 @@ export function validShieldLaunch(launch){
     Number.isSafeInteger(e.guestSvn)&&e.guestSvn>=0&&e.guestSvn<=0xffffffff&&(e.identity===undefined||validImageIdentity(e.identity)))&&
     new Set(launch.map(e=>e.bootDigest)).size===launch.length;
 }
+// A version's launch identities on a Linux host without a confidential processor (docs/design/linux-shield-host.md):
+// 1 to 16, each launch digest once with a guest SVN, no field this reader does not know. LAB: no host of that kind is
+// admitted and no version lists one.
+export function validLinuxHostLaunch(launch){
+  return Array.isArray(launch)&&launch.length>=1&&launch.length<=16&&launch.every(e=>e&&typeof e==='object'&&!Array.isArray(e)&&
+    Object.keys(e).sort().join()==='guestSvn,launchDigest'&&typeof e.launchDigest==='string'&&HEX64.test(e.launchDigest)&&
+    Number.isSafeInteger(e.guestSvn)&&e.guestSvn>=0&&e.guestSvn<=0xffffffff)&&new Set(launch.map(e=>e.launchDigest)).size===launch.length;
+}
 // The runtime identity of a whole-VM app over every platform its version lists. With SEV-SNP alone it is
-// snpVmRuntimeId, so nothing a host or a client holds for today's versions changes.
-export function wholeVmRuntimeId({measurements=[],shield}={}){
+// snpVmRuntimeId, and with SEV-SNP and Shield it is the /2 value, so nothing a host or a client holds for today's
+// versions changes; a version that also lists a Linux host launch has a /3 value over all three lists.
+export function wholeVmRuntimeId({measurements=[],shield,linuxHost}={}){
+  if(linuxHost!==undefined){
+    if(!validLinuxHostLaunch(linuxHost))throw new Error('whole-VM Linux host launch identities required');
+    if(shield!==undefined&&!validShieldLaunch(shield))throw new Error('whole-VM Shield launch identities required');
+    if(!Array.isArray(measurements)||measurements.length>16||measurements.some(m=>typeof m!=='string'||!HEX96.test(m))||new Set(measurements).size!==measurements.length)
+      throw new Error('whole-VM launch measurements required');
+    const sl=e=>[e.bootDigest,e.guestSvn,...(e.identity?[e.identity.signer,e.identity.productId,e.identity.moduleId]:[])].join(':');
+    return createHash('sha256').update('enclave-vm-runtime/3\nsev-snp\n'+[...measurements].sort().join('\n')+'\nshield\n'+(shield||[]).map(sl).sort().join('\n')+
+      '\nlinux-host\n'+linuxHost.map(e=>e.launchDigest+':'+e.guestSvn).sort().join('\n')).digest('hex');
+  }
   if(shield===undefined)return snpVmRuntimeId(measurements);
   if(!validShieldLaunch(shield))throw new Error('whole-VM Shield launch identities required');
   if(!Array.isArray(measurements)||measurements.length>16||measurements.some(m=>typeof m!=='string'||!HEX96.test(m))||new Set(measurements).size!==measurements.length)
@@ -53,7 +71,7 @@ export function wholeVmRuntimeId({measurements=[],shield}={}){
   const line=e=>[e.bootDigest,e.guestSvn,...(e.identity?[e.identity.signer,e.identity.productId,e.identity.moduleId]:[])].join(':');
   return createHash('sha256').update('enclave-vm-runtime/2\nsev-snp\n'+[...measurements].sort().join('\n')+'\nshield\n'+shield.map(line).sort().join('\n')).digest('hex');
 }
-// -> {appSha256, runtimeId, measurements[, shield]} from a whole-VM catalog version's config, null for any other version.
+// -> {appSha256, runtimeId, measurements[, shield][, linuxHost]} from a whole-VM catalog version's config, null for any other version.
 // The same reading as the supervisor's launch plan (metal/snpvm-supervisor-patch.py snpVmPlanOf), except for the size:
 // a version may publish a measurement per vCPU count, the deployment's option picks one, and every one of them is a
 // launch of this version's image. The agent admits any of them; which size the owner is given is the lease's matter.
@@ -62,14 +80,16 @@ export function snpVmExpectation(versionConfig){
   if(c?.runtime!==SNP_VM_RUNTIME)return null;
   // a platform section that is present is complete or the version is refused; a version with no Shield section must
   // have the SEV-SNP one, as before
-  const listsShield=c.shield!==undefined,shield=listsShield?c.shield?.launch:undefined,snp=c.snp!==undefined||!listsShield;
+  const listsShield=c.shield!==undefined,shield=listsShield?c.shield?.launch:undefined;
+  const listsLinux=c.linuxHost!==undefined,linuxHost=listsLinux?c.linuxHost?.launch:undefined,snp=c.snp!==undefined||(!listsShield&&!listsLinux);
+  if(listsLinux&&(!c.linuxHost||typeof c.linuxHost!=='object'||Array.isArray(c.linuxHost)||Object.keys(c.linuxHost).join()!=='launch'||!validLinuxHostLaunch(linuxHost)))throw new Error('the version must publish its Linux host launch identities (1 to 16 launch digests, each with a guest SVN)');
   if(listsShield&&(!c.shield||typeof c.shield!=='object'||Array.isArray(c.shield)||Object.keys(c.shield).join()!=='launch'||!validShieldLaunch(shield)))throw new Error('the version must publish its Enclave Shield launch identities (1 to 16 boot digests, each with a guest SVN)');
   const published=c.snp?.measurements,keys=published&&typeof published==='object'&&!Array.isArray(published)?Object.keys(published):[];
   if(snp&&(!keys.length||keys.length>16||keys.some(k=>!/^[1-9]\d{0,2}$/.test(k))))throw new Error('the version must publish its launch measurements by vCPU count (1 to 16 sizes)');
   const measurements=keys.flatMap(k=>[].concat(published[k])).map(m=>String(m).toLowerCase()).sort(),appSha256=String(c.image?.rootHash||'').toLowerCase();
   if(!HEX64.test(appSha256))throw new Error('the version names no image root hash');
   if(snp)snpVmRuntimeId(measurements);   // refuses a malformed or repeated measurement whatever else the version lists
-  return {appSha256,runtimeId:wholeVmRuntimeId({measurements,shield}),measurements,...(shield?{shield}:{})};
+  return {appSha256,runtimeId:wholeVmRuntimeId({measurements,shield,linuxHost}),measurements,...(shield?{shield}:{}),...(linuxHost?{linuxHost}:{})};
 }
 // The front's answer to /.well-known/enclave-attestation?nonce=, judged against the chain's expectation.
 // policy: the host's own {minTcb, vcek} (this chip signs its guests' reports), as for its other SNP guests.

@@ -217,11 +217,30 @@ before that boot: the report is signed by the host key the attach names, its lau
 and command line handed over, and the same report under another key is refused. So the gate holds on a real
 firmware TPM, for a test guest.
 
-Not built yet, and each is needed before a tenant can use this: the app image's own front asking for the report
-(`isolation/vmboot/front`, a third report source beside `sev-snp` and `shield`) and a boot wrapper for this
-platform; the catalog version format listing a Linux host launch (the verifier takes the list as an argument
-today, and the runtime id does not cover it); tenant images, disks and a network path arriving on a host that has
-no network driver yet; QEMU for tenants run unprivileged and confined; and the review stage 4 asks for. The host
+**The real app path (2026-12-05).** The platform's own pieces now know this host type:
+
+- `isolation/vmboot/front` has a third report source, `linux-host`, beside `sev-snp` and `shield`: it finds the
+  virtio port the host named `enclave.report`, asks through it, and serves the document `linux-host-vm-v1`.
+  `-report auto` picks it when the boot offers that port and no confidential processor's interface.
+- `build_boot.py` wraps an app image for `linux-host` (the same kernel, initrd and disks as the SEV-SNP wrapper,
+  without that platform's modules) and records the launch digest the host will report; `version_config.py` puts
+  it in the version as `linuxHost.launch`.
+- `network/snp-vm-app.mjs` reads that section into the expectation, and the runtime identity covers it (a `/3`
+  value; versions without the section keep the identity they have). `linuxhost-vm-app.mjs` judges a document
+  against the expectation, as the Shield verifier does.
+- The host service starts an app image with its disks read-only on the serials its init looks for, and a loopback
+  port of the host forwarded to the guest's front.
+
+Rehearsed in a VM with a small real app image (`linux/host/lab-app`: the platform's init and front, a one-page web
+server as the app): the host launched it, its front chose `linux-host` by itself and got its report, the host's
+probe fetched a fresh document over TLS, and `lab-guest-proof.mjs` judged attach and document together: signed by
+the attached host's key, the version's listed launch at its SVN, the named deployment, the connection's own key and
+the nonce; refused for another deployment, nonce, connection key or boot key. That rehearsal's TPM was software.
+
+Not built yet: the host agent that takes a lease and fetches a tenant's image from the network (the lab reads it
+from the boot partition); a tenant's own network policy (the lab guest shares the host's uplink through QEMU's
+address translation); QEMU for tenants run unprivileged and confined; the model volume; and the review stage 4
+asks for. No catalog version lists a Linux host launch and nothing is published. The host
 is not excluded: with no memory encryption, what a report proves is which image a measured host started, not that
 the host cannot read it.
 

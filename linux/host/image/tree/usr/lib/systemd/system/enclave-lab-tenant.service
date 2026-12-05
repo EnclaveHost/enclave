@@ -6,7 +6,7 @@ Before=enclave-owner-guest.service
 [Service]
 Type=oneshot
 ExecStart=/bin/sh /usr/lib/enclave/lab-tenant.sh
-TimeoutStartSec=150
+TimeoutStartSec=400
 StandardOutput=journal+console
 StandardError=journal+console
 

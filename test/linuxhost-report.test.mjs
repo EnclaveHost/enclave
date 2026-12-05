@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, createHash } from "node:crypto";
 import { signLinuxHostReport, verifyLinuxHostReport, linuxHostLaunchDigest, LINUXHOST_REPORT_BYTES } from "../relay/linuxhost-report.mjs";
 import { judgeLinuxHostVmReport, linuxHostVmUserData, validLinuxHostLaunch, LINUXHOST_VM_FORMAT } from "../network/linuxhost-vm-app.mjs";
+import { snpVmExpectation, wholeVmRuntimeId, snpVmRuntimeId } from "../network/snp-vm-app.mjs";
 
 const sha = (x) => createHash("sha256").update(x).digest();
 const boot = () => { const k = generateKeyPairSync("ed25519"); return { privateKey: k.privateKey, publicKey: k.publicKey.export({ type: "spki", format: "der" }).subarray(-32) }; };
@@ -54,3 +55,23 @@ test("a version's launch list is strict", () => {
   assert.equal(validLinuxHostLaunch(launch), true);
   for (const bad of [[], [{ launchDigest: "x", guestSvn: 0 }], [launch[0], launch[0]], [{ ...launch[0], extra: 1 }], [{ launchDigest: launch[0].launchDigest }], null]) assert.equal(validLinuxHostLaunch(bad), false);
 });
+
+test("a version may list a Linux host launch: the expectation carries it and the runtime id covers it", () => {
+  const M = "ab".repeat(48), S = [{ bootDigest: "cd".repeat(32), guestSvn: 1 }], rootHash = "ef".repeat(32);
+  const cfg = (o) => JSON.stringify({ runtime: "sev-snp-vm", image: { rootHash }, ...o });
+  // today's versions are untouched
+  assert.equal(snpVmExpectation(cfg({ snp: { measurements: { 8: M } } })).runtimeId, snpVmRuntimeId([M]));
+  assert.equal(wholeVmRuntimeId({ measurements: [M], shield: S }), snpVmExpectation(cfg({ snp: { measurements: { 8: M } }, shield: { launch: S } })).runtimeId);
+  // a Linux host launch alone, and beside the others: a /3 identity that differs from every earlier one
+  const alone = snpVmExpectation(cfg({ linuxHost: { launch } })), all = snpVmExpectation(cfg({ snp: { measurements: { 8: M } }, shield: { launch: S }, linuxHost: { launch } }));
+  assert.deepEqual(alone.linuxHost, launch); assert.deepEqual(alone.measurements, []);
+  assert.equal(new Set([alone.runtimeId, all.runtimeId, snpVmRuntimeId([M]), wholeVmRuntimeId({ measurements: [M], shield: S })]).size, 4);
+  assert.notEqual(wholeVmRuntimeId({ linuxHost: [{ ...launch[0], guestSvn: 4 }] }), alone.runtimeId, "the SVN is part of the identity");
+  for (const bad of [{ linuxHost: {} }, { linuxHost: { launch: [] } }, { linuxHost: { launch, extra: 1 } }, { linuxHost: { launch: [{ launchDigest: "x", guestSvn: 0 }] } }])
+    assert.throws(() => snpVmExpectation(cfg(bad)), /Linux host launch/);
+  // the document judged against the expectation, as the other platforms' are
+  assert.equal(judge(doc(report()), { launch: undefined, expected: alone }).ok, true);
+  assert.match(judge(doc(report()), { launch: undefined, expected: { ...alone, runtimeId: "00".repeat(32) } }).reason, /not the expected runtime/);
+  assert.match(judge(doc(report()), { launch: undefined, expected: snpVmExpectation(cfg({ snp: { measurements: { 8: M } } })) }).reason, /no Linux host launch/);
+});
+

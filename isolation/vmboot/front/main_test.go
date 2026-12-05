@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -277,13 +278,99 @@ func TestSameEndpointsOnAnotherPlatform(t *testing.T) {
 
 func TestSourceIsChosenOrRefused(t *testing.T) {
 	dir := t.TempDir()
-	if s, err := pickSource("auto", dir, dir+"/no-tpm", dir+"/none"); err != nil || s.Platform() != "sev-snp" {
+	none := dir + "/no-ports"
+	if s, err := pickSource("auto", dir, dir+"/no-tpm", dir+"/none", none); err != nil || s.Platform() != "sev-snp" {
 		t.Fatalf("auto with a report interface: %v %v", s, err)
 	}
-	if _, err := pickSource("auto", dir+"/absent", dir+"/no-tpm", dir+"/none"); err == nil {
+	if _, err := pickSource("auto", dir+"/absent", dir+"/no-tpm", dir+"/none", none); err == nil {
 		t.Fatal("a boot with no report source was accepted")
 	}
-	if _, err := pickSource("tdx", dir, dir, dir); err == nil {
+	if _, err := pickSource("tdx", dir, dir, dir, none); err == nil {
 		t.Fatal("an unknown source was accepted")
+	}
+	// a Linux host: a virtio port the host named enclave.report, among others
+	ports := t.TempDir()
+	for port, name := range map[string]string{"vport0p1": "org.qemu.guest_agent.0", "vport0p2": "enclave.report"} {
+		if err := os.MkdirAll(ports+"/"+port, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ports+"/"+port+"/name", []byte(name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dev, ok := linuxHostPort(ports); !ok || dev != "/dev/vport0p2" {
+		t.Fatalf("report port %q %v", dev, ok)
+	}
+	if s, err := pickSource("auto", dir+"/absent", dir+"/no-tpm", dir+"/none", ports); err != nil || s.Platform() != "linux-host" {
+		t.Fatalf("auto with a Linux host report port: %v %v", s, err)
+	}
+	if s, err := pickSource("auto", dir, dir+"/no-tpm", dir+"/none", ports); err != nil || s.Platform() != "sev-snp" {
+		t.Fatalf("a confidential processor's interface comes first: %v %v", s, err)
+	}
+	if _, err := pickSource("linux-host", dir, dir, dir, none); err == nil {
+		t.Fatal("linux-host without a report port was accepted")
+	}
+}
+
+// fakeLinuxHost answers the report port as the host service does: launch, deployment, the 64 bytes, a key id,
+// an SVN and a signature's worth of bytes. tamper bends the answer.
+type fakeLinuxHostPort struct {
+	bytes.Buffer
+	deployment string
+	tamper     func([]byte)
+}
+
+func (p *fakeLinuxHostPort) Write(data []byte) (int, error) {
+	rep := make([]byte, linuxHostReportLen)
+	copy(rep, linuxHostMagic)
+	copy(rep[8:40], bytes.Repeat([]byte{0xa7}, 32))
+	id, _ := hex.DecodeString(p.deployment)
+	copy(rep[40:72], id)
+	copy(rep[72:136], data)
+	if p.tamper != nil {
+		p.tamper(rep)
+	}
+	p.Buffer.Write(rep)
+	return len(data), nil
+}
+func (p *fakeLinuxHostPort) Close() error { return nil }
+
+func TestLinuxHostReportsComeFromTheHostsPort(t *testing.T) {
+	src := func(dep string, tamper func([]byte)) *linuxHostSource {
+		return &linuxHostSource{open: func() (io.ReadWriteCloser, error) { return &fakeLinuxHostPort{deployment: dep, tamper: tamper}, nil }}
+	}
+	f, err := newFront(src(deployment, nil), "enclave.roothash="+strings.Repeat("5a", 32), "enclave-rpc", "app.enclave.host", x509.NewCertPool(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := strings.Repeat("0f", 32)
+	body, busy, err := f.fresh(nonce)
+	var doc map[string]string
+	if err != nil || busy || json.Unmarshal(body, &doc) != nil {
+		t.Fatal(err, busy)
+	}
+	rep, _ := base64.StdEncoding.DecodeString(doc["report"])
+	n, _ := hex.DecodeString(nonce)
+	want := sha256.Sum256(append(append([]byte{}, f.spki...), n...))
+	// the host names the deployment in its own field, so the second half of the guest's 64 bytes stays zero
+	if doc["format"] != "linux-host-vm-v1" || doc["platform"] != "linux-host" || doc["hostData"] != deployment ||
+		doc["measurement"] != strings.Repeat("a7", 32) || len(rep) != 240 || !bytes.Equal(rep[72:104], want[:]) || !bytes.Equal(rep[104:136], make([]byte, 32)) {
+		t.Fatalf("document %v", doc)
+	}
+	if f.appName != "9a28642b.app.enclave.host" {
+		t.Fatalf("app name %q", f.appName)
+	}
+	if s := src("", nil); s.Deployment(make([]byte, 240)) != "" {
+		t.Fatal("a guest launched for no deployment must name none")
+	}
+	// a report that does not carry the bytes asked for, or is not this format, never leaves the source
+	if _, err := src(deployment, func(r []byte) { r[80] ^= 1 }).Report(make([]byte, 64)); err == nil {
+		t.Fatal("a report with other report data was accepted")
+	}
+	if _, err := src(deployment, func(r []byte) { r[4] = 2 }).Report(make([]byte, 64)); err == nil {
+		t.Fatal("a report of another version was accepted")
+	}
+	if _, err := src(deployment, nil).Report(make([]byte, 63)); err == nil {
+		t.Fatal("short report data was accepted")
 	}
 }
