@@ -1,0 +1,14 @@
+[Unit]
+Description=Enclave host leases: takes this operator's work from the ledger and runs it as guests
+After=basic.target enclave-wifi.service enclave-hostd.service enclave-agent.service enclave-lab-tenant.service
+ConditionPathExists=/run/enclave/boot/operator.key
+
+[Service]
+ExecStart=/usr/bin/node /usr/lib/enclave/leased.bundle.mjs
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

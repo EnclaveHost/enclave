@@ -35,6 +35,16 @@ const transport = generateKeyPairSync("ed25519");
 const spki = transport.publicKey.export({ type: "spki", format: "der" }), keyFp = sha256(spki).toString("hex");
 let keys = null, name = null, state = { attached: false, since: null, relay: RELAY, last: "starting" };
 
+const OPERATOR_KEY = `${RUN}/boot/operator.key`, SIGNER = "/usr/lib/enclave/operator-sign.mjs";
+const operatorSig = (message) => new Promise((res) => {
+  if (!fs.existsSync(OPERATOR_KEY) || !fs.existsSync(SIGNER)) return res(null);
+  const c = execFile(process.execPath, [SIGNER, OPERATOR_KEY], { timeout: 20000 }, (e, out, err) => {
+    if (e) { log(`no operator signature: ${String(err || e.message).trim().slice(0, 200)}`); return res(null); }
+    try { const r = JSON.parse(out); state.operator = r.address; res(r.signature); } catch { res(null); }
+  });
+  c.stdin.end(message);
+});
+
 async function prepare() {
   // the endorsement certificate the owner's boot partition may carry (fetched once from the TPM maker's service), so a
   // host with a slow or absent path to that service still has it; the TPM proves it is its own
@@ -42,6 +52,7 @@ async function prepare() {
   keys = await linuxHostKeys(tpm);   // also warms the TPM keys, so the relay's 15 seconds are for the quote
   const fromTpm = "lh-" + sha256(Buffer.from(keys.ek, "base64")).toString("hex").slice(0, 12);
   name = pick(/^name=([A-Za-z0-9_-]{1,64})$/m, fromTpm);
+  try { fs.writeFileSync(`${RUN}/host-name`, name + "\n"); } catch {}   // for the lease service: the registry id is the endpoint's
 }
 
 function serve(f) {   // the relay's requests through the tunnel: this host says only what it is
@@ -67,6 +78,11 @@ function connect() {
       } else if (f.t === "vbs-credential" && pending) {
         const frame = await buildLinuxHostFrame({ nonce: pending.nonce, credentialBlob: Buffer.from(f.credentialBlob, "base64"), secret: Buffer.from(f.secret, "base64"),
           spki, privateKey: transport.privateKey, tpm, readLog, statement: { agent: "enclave-linux-host/1", name } });
+        // the operator's consent to this name on this boot's transport key and this TPM, when the owner left an operator
+        // key on the boot partition: a name registered on chain is given to nobody else, and the relay serves an
+        // operator's own apps only on this signature (relay/host-delegation.mjs attachMessageV2)
+        const sig = await operatorSig(`enclave-tunnel-attach/2:${name}:${pending.nonce.toString("base64")}:${keyFp}:${sha256(Buffer.from(keys.ek, "base64")).toString("hex")}`);
+        if (sig) frame.operatorSig = sig;
         ws.send(JSON.stringify(frame));
       } else if (f.t === "attest-result") {
         if (f.ok) { state = { ...state, attached: true, since: new Date().toISOString(), last: `attached as ${name} (${f.tier || "?"})` }; backoff = 2000;

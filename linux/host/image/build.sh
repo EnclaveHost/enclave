@@ -12,6 +12,8 @@ mkdir -p "$WORK/mkosi.extra"; cp -a "$HERE/tree/." "$WORK/mkosi.extra/"
 install -D -m 755 "$HERE/../tpm-evidence.sh" "$WORK/mkosi.extra/usr/lib/enclave/tpm-evidence.sh"
 install -m 644 "$HERE/../linuxhost-evidence.mjs" "$HERE/../lab-agent.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"
 install -m 644 "$HERE/../../../relay/linuxhost-report.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"   # the host service signs with it
+# the lease service and the operator's signer, each one bundled file (bundle.mjs: esbuild from this tree's node_modules)
+node "$HERE/bundle.mjs" "$WORK/mkosi.extra/usr/lib/enclave"
 # the tunnel agent's one dependency: the WebSocket client the rest of the platform uses, from this tree's own copy
 mkdir -p "$WORK/mkosi.extra/usr/lib/enclave/node_modules"
 cp -a "$HERE/../../../node_modules/ws" "$WORK/mkosi.extra/usr/lib/enclave/node_modules/ws"

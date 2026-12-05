@@ -17,6 +17,11 @@ mkdir -p /run/enclave/boot
 for o in host.conf lab/ek.crt; do
   [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && cp "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
 done
+# hosting, only when the owner asks for it: the operator's key (and the proof key), the host images this operator
+# admits, and where app images come from. Root's alone here; on the boot partition they are the owner's to guard.
+for o in operator.key proof.key apps.conf lab/images; do
+  [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && install -m 600 "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
+done
 [ -f /run/enclave/boot/host.conf ] && cp /run/enclave/boot/host.conf /run/enclave/host.conf
 n=0
 if [ -d "$ESP_MNT/EFI/enclave/wifi" ]; then

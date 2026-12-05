@@ -316,7 +316,12 @@ only when all of these exist:
    `{"isolation":{"require":"linux-host-vm"}}` in so many words (an absent requirement is not consent), in
    owner-only scope unless the operator chose the market, for a version that lists a Linux host launch, and it
    gives a lease back at once when the guest does not start or ends. Tested against a stand-in ledger with the
-   real claim policy; never run against the chain, and not in the host image.
+   real claim policy; never run against the chain.
+   In the image's source (no image built from it yet): `linux/host/leased.mjs`, bundled to one file and started
+   by `enclave-leased.service` only when the boot partition holds `EFI/enclave/operator.key`. It reads
+   `apps.conf` (gateways, scope, slots), judges its own boot by the operator's `lab/images`, waits until the
+   registry names this key the operator of `https://RELAY/t/NAME`, and registers nothing by itself. The tunnel
+   agent signs its attach with that key through `operator-sign.mjs`. App images and leases are held in memory.
 3. The image: fetch by manifest (`rpc/snp/image-fetch.mjs` reads the same artifact names the Linux host wrapper
    writes), check the launch digest against the version's `linuxHost.launch`, start it through the host service.
    Written and tested as `network/linuxhost-app-runner.mjs` (`runLinuxHostApp`): nothing is fetched by a boot that
