@@ -338,6 +338,14 @@ only when all of these exist:
    itself has no test of its own yet and has never run on a host. Still open: writing the agent's app entries
    from the lease loop's route files, the WireGuard binary and the agent in the host image, the certificate, and
    the relay, which today withholds routes and certificates from a host that is not tenant capacity.
+   Since then, in the image's source: `network/linuxhost-app-serve.mjs` gets the guest's own key a certificate
+   for its name (the SNP whole-VM manager's exchange, over a connection pinned to the key the report named) and
+   builds the agent's configuration; the lease service writes it on every start and end and restarts
+   `enclave-network-agent.service`, which exists only while `apps.conf` names the checkers the operator trusts.
+   `prebuild.sh` makes the bundled parts (lease service, signer, network agent, its worker and ingress thread,
+   and `enclave-wg`) on a machine with node and Go; `build.sh` takes them from `ENCLAVE_PREBUILT` on one without.
+   Not verified: no image has been built with these parts, the network agent has never run on node 18 (what
+   the image carries) or on this host type, and the image's firewall has not been checked against its circuits.
 6. The market's say: which deployments may run on a host that is attested but not excluded. Enclave Shield
    requires the deployment to ask for its backend; this tier needs the same kind of opt-in, and a catalog version
    that lists a Linux host launch. Both are the owner's to publish.

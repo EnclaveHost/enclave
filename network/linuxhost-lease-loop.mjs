@@ -37,10 +37,10 @@ export class LinuxHostLeases {
    * run({deploymentId, versionConfig, frontPort}) -> runLinuxHostApp's result   hostd(op, name) -> the host service
    * owners: addresses served in owner-only scope   slots: guests at once   portBase: first loopback front port
    */
-  constructor({ chain, enclaveId, run, hostd, stateDir, owners = [], scope = 'owner-only', slots = 1, portBase = 18443, retryMs = 15 * 60_000, renewFallbackMs = 120_000, now = Date.now, log = () => {} }) {
+  constructor({ chain, enclaveId, run, hostd, stateDir, owners = [], scope = 'owner-only', slots = 1, portBase = 18443, retryMs = 15 * 60_000, renewFallbackMs = 120_000, now = Date.now, log = () => {}, onChange = null }) {
     if (!chain || !/^0x[0-9a-f]{64}$/.test(enclaveId || '') || typeof run !== 'function' || typeof hostd !== 'function' || !stateDir) throw new Error('the chain, this host\'s id, the runner, the host service and a state directory are required');
     if (!['owner-only', 'market'].includes(scope)) throw new Error('scope is owner-only or market');
-    Object.assign(this, { chain, enclaveId, run, hostd, stateDir, scope, slots, portBase, retryMs, renewFallbackMs, now, log });
+    Object.assign(this, { chain, enclaveId, run, hostd, stateDir, scope, slots, portBase, retryMs, renewFallbackMs, now, log, onChange });
     this.owners = new Set(owners.map((a) => String(a).toLowerCase()));
     this.apps = new Map();      // id -> { name, port, appRef, since }
     this.refused = new Map();   // id -> { reason, until }: not asked again before `until`
@@ -50,6 +50,8 @@ export class LinuxHostLeases {
   #routeFile(id) { return path.join(this.stateDir, id + '.route.json'); }
   #refuse(id, reason) { this.refused.set(id, { reason, until: this.now() + this.retryMs }); this.log(`${id.slice(0, 10)}: ${reason}`); return reason; }
   #mine(d) { return String(d.runner || '').toLowerCase() === this.enclaveId && Number(d.leaseUntil) * 1000 > this.now(); }
+  // whoever serves the apps (the network agent's configuration) hears of every start and every end; its failure is its own
+  async #changed() { if (this.onChange) try { await this.onChange(); } catch (e) { this.log('telling the network agent failed: ' + String(e.message).slice(0, 160)); } }
   #port() { const used = new Set([...this.apps.values()].map((a) => a.port)); for (let p = this.portBase; ; p++) if (!used.has(p)) return p; }
 
   /** Why this host does not take `d` now, or null. Reads the catalog; sends nothing. -> { refusal } | { version } */
@@ -91,9 +93,10 @@ export class LinuxHostLeases {
     const port = this.#port();
     try {
       const r = await this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port });
-      this.apps.set(id, { name: r.name, port, appRef: d.appRef, since: this.now() });
+      this.apps.set(id, { name: r.name, port, appRef: d.appRef, configCid: String(d.configCid ?? ''), versionConfig: String(version.config), spkiSha256: r.spkiSha256, since: this.now() });
       fs.writeFileSync(this.#routeFile(id), JSON.stringify({ deploymentId: id, appRef: d.appRef, port }) + '\n', { mode: 0o600 });
       this.log(`${id.slice(0, 10)}: running as ${r.name}, front on ${port}`);
+      await this.#changed();
     } catch (e) {
       // a lease for a guest that is not running is given back at once: the tenant's money is not held for nothing
       this.#refuse(id, 'it did not start: ' + String(e.message).slice(0, 200));
@@ -103,6 +106,7 @@ export class LinuxHostLeases {
   async #release(id, why) {
     const a = this.apps.get(id); this.apps.delete(id);
     fs.rmSync(this.#routeFile(id), { force: true });
+    if (a) await this.#changed();   // the network agent stops routing it before the guest stops
     try { await this.hostd('stop', a?.name || guestNameFor(id)); } catch { /* gone */ }
     try { await this.chain.releaseDeployment(id); this.log(`${id.slice(0, 10)}: released (${why})`); }
     catch (e) { this.log(`${id.slice(0, 10)}: release failed (${String(e.shortMessage || e.message).slice(0, 120)}); the lease lapses by itself`); }

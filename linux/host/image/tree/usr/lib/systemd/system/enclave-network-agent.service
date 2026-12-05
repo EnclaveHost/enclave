@@ -1,0 +1,11 @@
+[Unit]
+Description=Enclave network agent: routes this host's running apps (started by the lease service, never at boot)
+After=enclave-leased.service
+ConditionPathExists=/run/enclave/network/agent.json
+
+[Service]
+ExecStart=/usr/bin/node /usr/lib/enclave/privacy-agent.mjs --config /run/enclave/network/agent.json
+Restart=on-failure
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
