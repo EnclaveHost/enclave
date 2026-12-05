@@ -64,12 +64,17 @@ export function linuxHostBinding(spki, nonce, statementBytes) {
   return Buffer.concat([Buffer.from(LINUXHOST_BIND_DOMAIN), spki, nonce, sha256(statementBytes)]);
 }
 
-// policy: { ekRoots: PEM bundle, ekRootPins?: [sha256], images: [sha256 hex of an admitted boot image], now? }.
+// policy: { ekRoots: PEM bundle, ekRootPins?: [sha256], images: [an admitted boot image], now? }. An image is the
+// SHA-256 hex of the file firmware starts, or "IMAGE:KERNEL" to also name the kernel inside it: some firmware (seen on
+// an AMI machine, 2026-12-05) records the kernel a unified image starts from its own memory as a second boot
+// application, and some (OVMF) records the image alone. Both are the same boot; the kernel is a section of the image,
+// so its digest is fixed by the image's and is listed beside it.
 // Nothing else is read: there is no flag that relaxes a check.
 function normalizePolicy(policy = {}) {
   const trust = policy.ekRoots ? loadTpmRoots(policy.ekRoots) : { roots: [], intermediates: [], pins: [] };
   if (Array.isArray(policy.ekRootPins) && policy.ekRootPins.length) { const pins = new Set(policy.ekRootPins.map((p) => String(p).toLowerCase())); trust.pins = trust.pins.filter((p) => pins.has(p)); }
-  const images = new Set([...(Array.isArray(policy.images) ? policy.images : [])].map((h) => String(h).toLowerCase()).filter((h) => /^[0-9a-f]{64}$/.test(h)));
+  const images = new Map();   // image digest -> the kernel digest listed beside it, or null
+  for (const h of (Array.isArray(policy.images) ? policy.images : [])) { const m = /^([0-9a-f]{64})(?::([0-9a-f]{64}))?$/.exec(String(h).toLowerCase()); if (m) images.set(m[1], m[2] || null); }
   return { trust, images, now: policy.now || Date.now() };
 }
 
@@ -176,18 +181,21 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
 
   // ---- 5. the boot state: Secure Boot on, firmware -> one listed image, nothing else in the chain
   let secureBoot = null, image = null;
-  const imageName = "5 log: PCR 4 holds exactly one boot application, and it is a listed image";
+  const imageName = "5 log: PCR 4 holds one listed image and nothing else (but that image's own kernel)";
   if (events) {
     try { secureBoot = secureBootFromLog(events); } catch { secureBoot = null; }
     check("5 log: Secure Boot on (PCR 7 SecureBoot variable; no dev tier)", secureBoot === 1, `log: ${secureBoot}`);
     const on4 = events.filter((e) => e.pcr === 4);
     const apps = on4.filter((e) => e.type === EV_EFI_BOOT_SERVICES_APPLICATION);
     const other = on4.filter((e) => ![EV_EFI_BOOT_SERVICES_APPLICATION, EV_EFI_ACTION, EV_SEPARATOR].includes(e.type));
-    const digest = apps.length === 1 ? apps[0].digests.get(TPM_ALG_SHA256) : null;
+    const digest = apps.length ? apps[0].digests.get(TPM_ALG_SHA256) : null;
+    const second = apps.length === 2 ? apps[1].digests.get(TPM_ALG_SHA256) : null;
     if (!pol.images.size) check(imageName, false, "no boot images in policy: refusing (fail closed)");
     else if (other.length) check(imageName, false, `PCR 4 carries ${other.length} event(s) of an unexpected kind (0x${other[0].type.toString(16)})`);
-    else if (apps.length !== 1 || !digest) check(imageName, false, `${apps.length} boot applications (a shim or boot loader in front of the image, or none)`);
-    else { image = hexOf(digest); check(imageName, pol.images.has(image), pol.images.has(image) ? `image ${image.slice(0, 16)}...` : `image ${image} is not listed`); }
+    else if (!digest || apps.length > 2) check(imageName, false, `${apps.length} boot applications (a shim or boot loader in front of the image, or none)`);
+    else if (!pol.images.has(hexOf(digest))) { check(imageName, false, apps.length === 1 ? `image ${hexOf(digest)} is not listed` : `2 boot applications and the first, ${hexOf(digest)}, is not a listed image (a shim or boot loader in front of the image)`); if (apps.length === 1) image = hexOf(digest); }
+    else if (apps.length === 2 && (!second || pol.images.get(hexOf(digest)) !== hexOf(second))) check(imageName, false, `the listed image started a second application, ${second ? hexOf(second) : "?"}, which is not the kernel listed for it`);
+    else { image = hexOf(digest); check(imageName, true, `image ${image.slice(0, 16)}...${apps.length === 2 ? " and its own kernel" : ""}`); }
     // PCR 9: the kernel's own EFI stub records the initrd and command line it was handed (EV_EVENT_TAG). In a unified
     // image both are sections of the file PCR 4 already fixes, so those records are tolerated; a boot loader's file
     // measurements (EV_IPL) are not.

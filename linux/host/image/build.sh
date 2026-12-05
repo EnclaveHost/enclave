@@ -34,4 +34,8 @@ if [ -n "$KEY" ]; then   # a signer the caller holds (a release key in a hardwar
 else                     # no key to keep: a single-use signer, its certificate left in OUT/signer.pem
   sh "$HERE/sign-once.sh" "$OUT/enclave-host.efi" "$OUT/signer.pem"
 fi
-echo "image digest (PCR 4 boot application): $(python3 -I "$HERE/image-digest.py" "$OUT/enclave-host.efi")"
+# what a relay lists: the image's digest and, beside it, the digest of the kernel inside it (some firmware records the
+# kernel as a second boot application when the image starts it)
+objcopy -O binary --only-section=.linux "$OUT/enclave-host.efi" "$OUT/.kernel.pe"
+echo "image digest (PCR 4 boot application): $(python3 -I "$HERE/image-digest.py" "$OUT/enclave-host.efi"):$(python3 -I "$HERE/image-digest.py" "$OUT/.kernel.pe")"
+rm -f "$OUT/.kernel.pe"

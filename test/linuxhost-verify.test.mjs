@@ -88,9 +88,16 @@ test("Secure Boot off refuses", { skip: !haveOpenssl }, () => {
 
 test("anything between firmware and the image refuses: a shim, a boot loader, command line or initrd additions", { skip: !haveOpenssl }, () => {
   const shim = attach(world, { log: { apps: [sha("shim"), IMAGE] } });
-  assert.ok(fails(shim, /exactly one boot application/), "a listed image started by a shim is still refused");
-  assert.ok(fails(attach(world, { log: { apps: [] } }), /exactly one boot application/));
-  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 4, type: EV_IPL }] } }), /exactly one boot application/), "an unexpected kind of PCR 4 event");
+  assert.ok(fails(shim, /one listed image and nothing else/), "a listed image started by a shim is still refused");
+  const KERNEL = sha("the kernel inside the image"), both = `${IMAGE.toString("hex")}:${KERNEL.toString("hex")}`;
+  assert.equal(attach(world, { log: { apps: [IMAGE, KERNEL] }, policy: { images: [both] } }).admissible, true, "firmware that also records the image's own kernel");
+  assert.equal(attach(world, { policy: { images: [both] } }).admissible, true, "firmware that records the image alone, with the kernel listed");
+  assert.ok(fails(attach(world, { log: { apps: [IMAGE, KERNEL] } }), /one listed image and nothing else/), "a second application with no kernel listed");
+  assert.ok(fails(attach(world, { log: { apps: [IMAGE, sha("something else")] }, policy: { images: [both] } }), /one listed image and nothing else/), "a second application that is not the listed kernel");
+  assert.ok(fails(attach(world, { log: { apps: [IMAGE, KERNEL, KERNEL] }, policy: { images: [both] } }), /one listed image and nothing else/), "a third application");
+  assert.ok(fails(attach(world, { log: { apps: [KERNEL, IMAGE] }, policy: { images: [both] } }), /one listed image and nothing else/), "the kernel started first");
+  assert.ok(fails(attach(world, { log: { apps: [] } }), /one listed image and nothing else/));
+  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 4, type: EV_IPL }] } }), /one listed image and nothing else/), "an unexpected kind of PCR 4 event");
   assert.ok(fails(attach(world, { log: { extra: [{ pcr: 8, type: EV_IPL, data: Buffer.from("grub_cmd: linux /vmlinuz") }] } }), /PCR 8/));
   assert.ok(fails(attach(world, { log: { extra: [{ pcr: 9, type: EV_IPL, data: Buffer.from("(hd0,gpt2)/boot/grub/grub.cfg") }] } }), /PCR 9/));
   assert.ok(fails(attach(world, { log: { extra: [{ pcr: 14, type: EV_IPL, data: Buffer.from("MokList") }] } }), /PCR 14/));

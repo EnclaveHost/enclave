@@ -24,13 +24,13 @@ import { linuxHostKeys, buildLinuxHostFrame, parseToolOutput } from "./linuxhost
 const args = process.argv.slice(2);
 const opt = (k, d = null) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
 const all = (k) => args.flatMap((a, i) => (a === k ? [args[i + 1]] : []));
-const HEX64 = /^[0-9a-f]{64}$/;
+const HEX64 = /^[0-9a-f]{64}(:[0-9a-f]{64})?$/;
 const images = [...all("--image"), ...all("--images-file").flatMap((f) => fs.readFileSync(f, "utf8").split(/\s+/).filter((l) => HEX64.test(l)))];
 const judge = ({ frame, spki, nonce, credential, ekCert, aikName }) => {
   const res = verifyLinuxHostEvidence({ evidence: JSON.parse(Buffer.from(frame.rad.body, "base64").toString("utf8")), nonce, transportKeySpki: spki, expectedCredential: credential, mintedFor: { ekCert, aikName } },
                                       { ekRoots: fs.readFileSync(opt("--roots") || VBS_DEFAULT_EK_ROOTS, "utf8"), images });
   const m = res.checks.find((c) => /listed image/.test(c.name));
-  if (m && !m.ok && /is not listed/.test(m.detail || "")) console.log(`note   the booted image's digest: ${m.detail.replace(/^image | is not listed$/g, "")}`);
+  if (m && !m.ok && /^image .* is not listed$/.test(m.detail || "")) console.log(`note   the booted image's digest: ${m.detail.replace(/^image | is not listed$/g, "")}`);
   for (const c of res.checks) console.log(`${c.ok ? "pass  " : c.skipped ? "skip  " : "REFUSE"} ${c.name}${c.detail ? `  [${c.detail}]` : ""}`);
   for (const w of res.warnings) console.log(`warn   ${w}`);
   console.log(res.admissible ? `ADMISSIBLE as ${res.tier} (${res.scope})` : `NOT ADMISSIBLE: ${res.reasons.length} check(s) refused`);

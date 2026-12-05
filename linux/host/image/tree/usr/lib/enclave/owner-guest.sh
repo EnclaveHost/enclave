@@ -21,8 +21,27 @@ R=/run/enclave-owner-guest
 say() { echo "[enclave owner guest] $*"; echo "$(date -u +%H:%M:%S) $*" >> "$R/host.log"; }
 pci_of_block() { readlink -f "/sys/class/block/$1/device/device" 2>/dev/null | sed 's|.*/||'; }
 
+# every memory window of the device has an address (the kernel could place it)
+placed() { awk '{ if ($3 != "0x0000000000000000" && $1 == "0x0000000000000000" && $2 != "0x0000000000000000") bad = 1 } END { exit bad }' "$1/resource"; }
+# A card the kernel could not place at the size it powers up with (several 16 GB windows behind one switch do not
+# always pack): try the smaller sizes its resizable window 0 offers, largest first. The owner's system then sees that
+# size. Needs no driver on the device.
+fit() {
+  placed "$1" && return 0
+  [ -e "$1/resource0_resize" ] || return 1
+  mask=$((0x$(cat "$1/resource0_resize"))); b=20
+  while [ $b -ge 0 ]; do
+    if [ $((mask >> b & 1)) = 1 ]; then
+      echo $b > "$1/resource0_resize" 2>/dev/null
+      placed "$1" && { say "placed ${1##*/} with its window 0 at $((1 << b)) MiB"; return 0; }
+    fi
+    b=$((b - 1))
+  done
+  return 1
+}
+
 select_and_bind() {
-  : > "$R/devices"; n=0
+  [ -n "${LAST-}" ] || { : > "$R/devices"; n=0; }
   for d in /sys/bus/pci/devices/*; do
     a=${d##*/}; c=$(cat "$d/class")
     case "$c" in
@@ -31,15 +50,18 @@ select_and_bind() {
       *) continue;;
     esac
     echo "$SKIP" | grep -qx "$a" && { say "skip $a (owner-guest.conf)"; continue; }
+    [ "$a" = "${BOOT-}" ] && [ -z "${LAST-}" ] && [ -z "${PLAN-}" ] && continue   # the boot disk goes last (see start)
+    [ -n "${LAST-}" ] && [ "$a" != "$BOOT" ] && continue
     [ -d "$d/iommu_group" ] || { say "skip $a: not behind the IOMMU"; continue; }
     ok=1; for g in "$d"/iommu_group/devices/*; do [ "${g##*/}" = "$a" ] && continue; case "$(cat "$g/class")" in 0x0604*) ;; *) ok=0;; esac; done
     [ $ok = 1 ] || { say "skip $a: shares its IOMMU group with another device"; continue; }
     [ -n "${PLAN-}" ] && { n=$((n + 1)); echo "would hand over $a (class $c, now $(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null))"; continue; }
     echo vfio-pci > "$d/driver_override"
     [ -e "$d/driver" ] && echo "$a" > "$d/driver/unbind"
+    fit "$d" || { say "skip $a: the host kernel could not give it address space"; echo > "$d/driver_override"; continue; }
     echo "$a" > /sys/bus/pci/drivers_probe
     [ "$(basename "$(readlink "$d/driver" 2>/dev/null)")" = vfio-pci ] || { say "skip $a: vfio-pci did not take it"; echo > "$d/driver_override"; continue; }
-    n=$((n + 1)); echo "$a $c" >> "$R/devices"; say "hand over $a (class $c)$([ "$a" = "$BOOT" ] && echo ', the boot disk')"
+    n=$((n + 1)); echo "$a $c" >> "$R/devices"; say "hand over $a (class $c)$([ "$a" = "$BOOT" ] && echo ', the boot disk')$(case "$c" in 0x03*) read -r w0 w1 w2 < "$d/resource"; echo ", window 0 of $(( (w1 - w0 + 1) / 1048576 )) MiB";; esac)"
   done
 }
 
@@ -59,12 +81,23 @@ start() {
     systemd-run --quiet --collect --unit enclave-owner-giveup --on-active="${GIVEUP}min" /bin/sh -c 'echo reboot > /run/enclave-owner-guest/after_guest; systemctl reboot'
   fi
   [ -n "$RES" ] && [ "$RES" -ge 4 ] && [ "$RES" -le 64 ] || RES=12
-  echo "$F" > "$R/esp"; BOOT=$(pci_of_block "$(lsblk -no PKNAME "$F")"); echo "$BOOT" > "$R/bootdisk"
+  # by its own identifier: when the disk comes back to the host it may get another name
+  echo "/dev/disk/by-partuuid/$(lsblk -no PARTUUID "$F")" > "$R/esp"; BOOT=$(pci_of_block "$(lsblk -no PKNAME "$F")"); echo "$BOOT" > "$R/bootdisk"
   [ -e /dev/kvm ] || modprobe kvm_amd 2>/dev/null || modprobe kvm_intel 2>/dev/null
   [ -e /dev/kvm ] || { say "FAILED: no KVM on this machine"; exit 1; }
   ls /sys/kernel/iommu_groups/ 2>/dev/null | grep -q . || { say "FAILED: the IOMMU is off (firmware setting), no device can be handed over"; exit 1; }
-  modprobe vfio-pci || { say "FAILED: no vfio-pci"; exit 1; }
+  # disable_idle_d3: a device waiting for the guest stays powered. Left to sleep, a USB4 controller could not be woken
+  # when the guest opened it a few seconds later (NucBox, 2026-12-05: "error getting device from group").
+  modprobe vfio-pci disable_idle_d3=1 || { say "FAILED: no vfio-pci"; exit 1; }
   select_and_bind
+  # a first copy of the log while the boot disk is still the host's: if the guest never comes up and the machine is
+  # switched off by hand, this is what is left
+  if esp_mount "$F" rw 2>/dev/null; then
+    mkdir -p "$ESP_MNT/EFI/enclave/lab"
+    { cat "$R/host.log"; echo "== kernel: devices and IOMMU (before the guest starts)"; journalctl -b -k --no-pager 2>/dev/null | grep -iE "pci |pci[_:]|vfio|iommu|AMD-Vi|DMAR|BAR|bridge window|kvm|Command line" | cut -c1-200 | head -n 2500; } > "$ESP_MNT/EFI/enclave/lab/host-log-start.txt" 2>/dev/null
+    sync; umount "$ESP_MNT"
+  fi
+  LAST=1; select_and_bind; LAST=
   [ $n -gt 0 ] || { say "FAILED: no device to hand over"; exit 1; }
   grep -q "^$BOOT " "$R/devices" || { say "FAILED: the boot disk $BOOT could not be handed over"; exit 1; }
   TOTAL=$(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo); MEM=$((TOTAL - RES))
@@ -76,7 +109,7 @@ start() {
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive "if=pflash,format=raw,file=$R/vars.fd" \
     -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=262144 -device virtio-rng-pci
   i=0; while read -r a c; do
-    i=$((i + 1)); set -- "$@" -device "pcie-root-port,id=rp$i,chassis=$i,slot=$i,bus=pcie.0" -device "vfio-pci,host=$a,bus=rp$i$([ "$a" = "$BOOT" ] && echo ,bootindex=1)"
+    i=$((i + 1)); set -- "$@" -device "pcie-root-port,id=rp$i,chassis=$i,slot=$i,bus=pcie.0" -device "vfio-pci,host=$a,bus=rp$i$([ "$a" = "$BOOT" ] && echo ,bootindex=1)$(case "$c" in 0x03*) echo ,rombar=0;; esac)"
   done < "$R/devices"
   say "starting the owner's system: $MEM GiB, $CPUS processors, $n devices ($RES GiB kept by the host)"
   : > "$R/running"

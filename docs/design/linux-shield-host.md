@@ -1,6 +1,6 @@
 # A Linux host without a confidential processor
 
-Status (2026-12-05): **design, with stage 1 and the first half of stage 2 built as lab code. Nothing here is deployed. No relay admits the format,
+Status (2026-12-05): **design, with stages 1 and 2 built as lab code and run on the NucBox. Nothing here is deployed. No relay admits the format,
 and no machine is listed through it.** Asked for by Steven on 2026-12-04 so that the NucBox, which now boots Ubuntu,
 can be listed as a host again.
 
@@ -145,6 +145,39 @@ five cards passed through (the image carries QEMU but starts no guest, and has n
 network ports or its Wi-Fi yet); and where a real host's network settings come from, which cannot be the measured
 image. Build notes: mkosi 20.2 on noble must run as root, needs `bootctl` on its search path, and names a package
 Ubuntu renamed (`libtss2-mu0`), so the build used a patched private copy of mkosi.
+
+## What was built and run (stage 2, second half: the NucBox itself, 2026-12-05)
+
+- **The owner's system as a guest** (`owner-guest.sh` in the image). The host hands the owner's NVMe disks, USB
+  controllers, wireless and add-in graphics cards to one KVM guest by vfio-pci, chosen by device class, each alone
+  in its IOMMU group, and the guest's firmware boots the disk the host image itself was started from. The host
+  keeps the console's graphics, the wired ports and the TPM. It runs only when `EFI/enclave/owner-guest.conf`
+  exists; that file is unmeasured and decides nothing a tenant depends on (memory to keep, devices to skip, restart
+  instead of power-off, and a give-up timer for trying it on a machine nobody stands at). The power button shuts
+  the guest down first. The host's log is left in `EFI/enclave/lab` before the guest starts and after it ends.
+- **On the NucBox with Secure Boot on:** the firmware trusts the Enclave Secure Boot Authority, starts the
+  authority-signed image (digest `dba7ad0f...`), and the box's Ubuntu runs as its guest from the same disk: 95 GiB,
+  16 processors, both NVMe disks, wireless, four USB controllers, its own unsigned custom kernel (the guest's
+  firmware checks no signatures), and the control-plane VMs nested inside it with `api.enclave.host` answering.
+- **The attach passes in full:** judged from the image's own record with a nonce drawn before that boot, 24 of 24
+  checks, "ADMISSIBLE as linux-host": the AMD firmware TPM, Secure Boot on, and the listed image.
+- **Two things real firmware taught the verifier and the image.** This AMI firmware records the kernel a unified
+  image starts as a second boot application when Secure Boot is off (OVMF never does), so an image is listed as
+  `IMAGE:KERNEL` and a second application is accepted only when it is that kernel. And a USB4 controller left idle
+  between hand-over and guest start went to sleep and could not be woken, so handed-over devices stay powered
+  (`disable_idle_d3`).
+- **Not solved: five 16 GB graphics cards behind a PCIe switch.** A stock kernel placed two of the five (the box's
+  Ubuntu carries a one-line kernel fix for this), and the guest never started. The image now boots with
+  `pci=realloc,noats` and shrinks a card's resizable window when the kernel cannot place it at full size; neither
+  has been tried with the cards, which were unplugged for the runs above.
+- **Loose ends.** The image on the box carries an older copy of the checker for its on-screen self-test and shows
+  one false refusal there (the record itself passes when judged with the current one). The build is reproducible
+  only while the package mirror serves the same kernel: a kernel update between two builds changed the digest, so
+  a release build needs a pinned package snapshot. This firmware keeps its own boot priority and rewrites the
+  boot order the system sets, so making the image the first choice is a firmware setting; a one-time "next boot"
+  request is honoured. The image has no hardware watchdog, so a hung host needs a hand. The owner's Ubuntu
+  defaults to a signed kernel when its boot loader runs with Secure Boot on (bare metal), so falling back to it
+  does not stop at a refused kernel.
 
 ## Stages
 
