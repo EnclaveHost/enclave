@@ -296,6 +296,12 @@ guests have no network path yet.
   the switch on and one image listed. An independent review of stages 2 and 3, which this document asked for
   before admission, has not happened: the owner chose to list the NucBox first. What the listing claims is small
   and stated on the row.
+- **Listed, 2026-12-05 18:28Z.** With host image a91abc44 (kernel 8d00b60b) signed under the authority and
+  installed, the NucBox restarted, its agent attached over the public tunnel by itself and the relay admitted it:
+  `nucbox-linux` is in `https://api.enclave.host/enclaves` with mode and tier `linux-host`, attach `attestation`,
+  the image as its measurement, host not excluded, no TEE, the omissions `platform-firmware-unpinned` and
+  `option-roms-unpinned`, and not eligible for tenant work. The owner's Ubuntu and the control-plane VMs in it
+  came back by themselves; the API answered throughout the check that followed.
 
 **Hosting apps.** Not done, and not a small step. On every existing host type an app's traffic does not pass
 through the relay's tunnel: a tenant path through `/t/<name>` is refused for a host that is not tenant capacity,
