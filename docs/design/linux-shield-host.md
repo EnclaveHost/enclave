@@ -109,8 +109,11 @@ So the hardware can carry the proof, and the verifier tells an ordinary Ubuntu b
   root booted, so no key a hardware wallet signs with, and no post-quantum key, can sit in the firmware's chain
   today. The limit of this arrangement: the key is in the owner's computer's memory for the seconds a signing takes.
   Each release's own key (`image/sign-release.sh`) is made in memory on the build machine, signs one file and is
-  destroyed. Rehearsed end to end with a test secret; **the real authority does not exist until the owner runs it
-  with the device**, and `sign-once.sh` (a single-use self-signed signer) remains for lab images.
+  destroyed. The authority was created with the owner's Trezor on 2026-12-05: its certificate is
+  `linux/host/authority/enclave-secure-boot-authority.pem`, SHA-256 of the DER
+  `b9b7518bd2d3d0c26952574b984ed2946b4941f96ad1e0ad81c50b9b196ed06a`, and a second run with the device reproduced
+  the same key. The image above (digest `c27d83a2...`) is signed under it and boots in the VM with only the
+  authority trusted. `sign-once.sh` (a single-use self-signed signer) remains for throwaway lab images.
 - `linux/host/lab-agent.mjs`: the attach exchange served from inside the image over the network.
 - `lab-selftest.sh` in the image: the same exchange judged on the machine itself at boot, with no network, shown on
   the screen and recorded on the boot partition in `EFI/enclave/lab` (it does nothing unless that folder exists).
@@ -130,8 +133,9 @@ Built on the NucBox and booted there in a VM (2026-12-05):
 - The provisional point about PCR 12 is settled for this systemd (255): the stub records nothing there for an
   embedded command line, so rule 7 stands as written. PCR 9 held only the kernel's own records.
 
-Prepared for the NucBox itself, not yet run: the image, the lab certificate (`db.cer`) and the self-test's inputs
-are in `EFI/enclave` on the Ubuntu disk's boot partition, with a boot entry after Ubuntu's. Running it needs a
+Prepared for the NucBox itself, not yet run: the image, the authority's certificate
+(`enclave-secure-boot-authority.cer`) and the self-test's inputs are in `EFI/enclave` on the Ubuntu disk's boot
+partition, with a boot entry "Enclave Host" after Ubuntu's. Running it needs a
 person at the machine: add the certificate to the firmware's allowed signatures, turn Secure Boot on, start the
 entry. While Secure Boot is on the box's Ubuntu does not start (its kernel is unsigned), so the setting goes back
 off afterwards.

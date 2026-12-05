@@ -13,7 +13,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 PATH_ON_DEVICE="m/10016h/0"
 KEY_NAME="Enclave Secure Boot Authority v1"
-VALUE=$(printf 'enclave-secure-boot-authority-v1' | od -An -v -tx1 | tr -d ' \n')   # 32 bytes, the fixed input
+VALUE="enclave-secure-boot-authority-v1"   # the fixed input: 32 characters, which the tool sends as 32 bytes
 CN="Enclave Secure Boot Authority"
 T=$(mktemp -d /dev/shm/enclave-authority.XXXXXX); chmod 700 "$T"
 trap 'for f in "$T"/*; do [ -f "$f" ] && shred -u "$f"; done; rmdir "$T"' EXIT
