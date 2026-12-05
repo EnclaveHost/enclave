@@ -17,6 +17,8 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { probeGuest } from "../network/guest-probe.mjs";
+import { LinuxHostProof } from "../network/linuxhost-host-proof.mjs";
+import { activateCredential } from "../relay/vbs-credential.mjs";
 import { SnpVmIngress, snpVmExpectation } from "../network/snp-vm-app.mjs";
 import { haveOpenssl, tmpdir, makeVbsWorld, buildQuote } from "./fixtures/vbs-synthetic.mjs";
 import { linuxHostBinding as nodeBinding, parseToolOutput, LINUX_HOST_FORMAT, LINUX_HOST_BIND_DOMAIN } from "../linux/host/linuxhost-evidence.mjs";
@@ -212,5 +214,37 @@ test("the host's agent admits a whole-VM app on a Linux host on that host's repo
     g = await front(bend);
     try { await assert.rejects(g.probe(), why); } finally { await g.close(); }
   }
+});
+
+test("a host proves its own boot to its own agent, and only an admissible one", { skip: !haveOpenssl }, async () => {
+  const hex = (b) => Buffer.from(b).toString("hex");
+  const pem = (der) => `-----BEGIN CERTIFICATE-----\n${Buffer.from(der).toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`;
+  // the TPM tool as tpm-evidence.sh answers it, over the synthetic world; `log` bends the firmware log
+  const machine = (log = {}, hostKey = HOSTKEY) => {
+    const L = linuxLog(log); L.pcrs.set(15, linuxHostKeyPcr(hostKey));
+    const tpm = async (cmd) => {
+      const [c, a, b] = cmd.split(" ");
+      if (c === "keys") return { "ek-cert": hex(world.ek.cert), "aik-pub": hex(world.aik.tpmtPublic), "aik-name": hex(world.aik.name) };
+      if (c === "log") return { log: "/sys/kernel/security/tpm0/binary_bios_measurements" };
+      if (c === "activate") return { credential: hex(activateCredential(world.ek.privateKey, world.aik.name, Buffer.from(a, "hex"), Buffer.from(b, "hex"))) };
+      if (c === "quote") { const Q = buildQuote({ aikPriv: world.aik.privateKey, aikName: world.aik.name, pcrs: L.pcrs, pcr0: world.pcr0, extraData: Buffer.from(a, "hex"), select: [...LINUXHOST_QUOTE_PCRS] });
+        return { attest: hex(Q.attest), sig: hex(Q.sig), "aik-pub": hex(world.aik.tpmtPublic), pcr0: world.pcr0.toString("hex") }; }
+      if (c === "hostkey") return { "host-key": hex(hostKey) };
+      throw new Error("unknown TPM command");
+    };
+    return { tpm, readLog: () => L.log };
+  };
+  const policy = { ekRoots: world.ca.bundlePem + pem(world.ca.inter), images: [IMAGE.toString("hex")] };
+  let clock = 1_800_000_000_000;
+  const proof = new LinuxHostProof({ ...machine(), policy, now: () => clock });
+  const session = await proof.get();
+  assert.equal(verifyLinuxHostEvidence(session, policy).boot.hostKey, HOSTKEY.toString("hex"));
+  assert.equal(proof.current.image, IMAGE.toString("hex"));
+  assert.equal(await proof.get(), session, "kept while fresh");
+  clock += 31000;
+  assert.notEqual(await proof.get(), session, "collected again when stale");
+  await assert.rejects(new LinuxHostProof({ ...machine({ secureBoot: 0 }), policy }).get(), /own boot is not admissible: .*Secure Boot on/);
+  await assert.rejects(new LinuxHostProof({ ...machine(), policy: { ...policy, images: [sha("another image").toString("hex")] } }).get(), /own boot is not admissible/);
+  assert.throws(() => new LinuxHostProof({ ...machine(), policy: { ekRoots: policy.ekRoots, images: [] } }), /explicit policy/);
 });
 
