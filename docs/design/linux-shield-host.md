@@ -344,8 +344,11 @@ only when all of these exist:
    `enclave-network-agent.service`, which exists only while `apps.conf` names the checkers the operator trusts.
    `prebuild.sh` makes the bundled parts (lease service, signer, network agent, its worker and ingress thread,
    and `enclave-wg`) on a machine with node and Go; `build.sh` takes them from `ENCLAVE_PREBUILT` on one without.
-   Built on the NucBox with the prebuilt parts (2026-12-05): image 23b03fae, kernel 8d00b60b, signed by nobody
-   and listed by no relay. In a VM with a throwaway operator key it booted as before and the lease service
+   Built on the NucBox with the prebuilt parts (2026-12-05): image 23b03fae, kernel 8d00b60b.
+   Signed under the authority and installed on the NucBox the same day (19:32Z), with the live relay listing it
+   beside a91abc44: the box restarted and is listed with the new image, its self-test admissible, the owner's
+   Ubuntu and the control-plane VMs back by themselves. No operator key is on its boot partition, so the lease
+   service and the network agent do not start. In a VM with a throwaway operator key it booted as before and the lease service
    started on the image's own node, read the registry over a public RPC and waited, saying the endpoint is
    registered to nobody. Not verified: a claim, a fetch, a guest started by the lease service, the operator's
    signature against a relay, and the network agent, which has never run on node 18 (what the image carries)
