@@ -5,8 +5,10 @@ After=basic.target enclave-lab-selftest.service
 [Service]
 Type=exec
 ExecStart=/bin/sh /usr/lib/enclave/owner-guest.sh start
+ExecStartPost=-/bin/sh /usr/lib/enclave/owner-guest-note.sh
 ExecStop=/bin/sh /usr/lib/enclave/owner-guest.sh stop
 ExecStopPost=/bin/sh /usr/lib/enclave/owner-guest.sh after
+TimeoutStartSec=120
 TimeoutStopSec=180
 KillMode=mixed
 LimitMEMLOCK=infinity

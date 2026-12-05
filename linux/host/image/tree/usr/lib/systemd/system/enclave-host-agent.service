@@ -1,7 +1,7 @@
 [Unit]
 Description=Enclave host agent (lab: answers the attach exchange)
-After=network-online.target systemd-resolved.service
-Wants=network-online.target
+# no wait for the network: a host may have none yet, and nothing at boot should stall on it
+After=network.target
 
 [Service]
 Environment=ENCLAVE_TPM_DIR=/run/enclave-tpm
