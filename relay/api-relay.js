@@ -343,6 +343,7 @@ const tunnelHub = createTunnelHub({
   // hv-node attest path and nowhere else); never TRUSTED_OPERATORS, which grants dial discovery and operator attach.
   // "*" = the open market: every registered owner's v2-signed, TPM-attested box serves its owner's own apps
   hvNodeOperators: (process.env.RELAY_HVNODE_OPERATORS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean),
+  linuxHostOperators: (process.env.RELAY_LINUXHOST_OPERATORS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean),
   // owner-only's re-check cadence and the grace a failed owner read may lean on the last successful one (defaults 60 s / 15 min)
   ownerRecheckMs: msEnv("TUNNEL_OWNER_RECHECK_MS", 60_000, 250),
   ownerGraceMs: msEnv("TUNNEL_OWNER_GRACE_MS", 15 * 60_000, 0),   // 0 = no grace: suspend on the first failed owner read
@@ -1493,7 +1494,12 @@ function hostEligibility(epId) {
 // it; it never feeds the relay roster (relayRowOf). The owner's levers: change D's isolation.require (setConfig), let the
 // delegation expire (90 d default, 180 d cap), or transfer/cancel D.
 const HVNODE_BACKEND = "hyperv-partition-per-app";
-const isOwnerOnlyRow = (row) => !!(row && row.tunnel && String(row.mode || "") === "hv-node" && row.ownerOnly === true
+// A Linux host row (mode linux-host; docs/design/linux-shield-host.md) is served under the same three conditions with
+// two differences: it serves its operator alone (no delegations, no marketplace), and D's envelope must NAME its backend,
+// isolation.require "linux-host-vm": an absent requirement is never consent to a host that is not excluded.
+const LINUXHOST_BACKEND = "linux-host-vm";
+const ownerOnlyBackend = (row) => (String(row?.mode || "") === "linux-host" ? LINUXHOST_BACKEND : HVNODE_BACKEND);
+const isOwnerOnlyRow = (row) => !!(row && row.tunnel && ["hv-node", "linux-host"].includes(String(row.mode || "")) && row.ownerOnly === true
   && Array.isArray(row.served) && /^0x[0-9a-f]{64}$/i.test(String(row.id || "")));
 // 1. the entry that serves this owner now (its expiry: null = the operator), or null
 function servedEntryNow(row, owner, nowSec = Math.floor(Date.now() / 1000)) {
@@ -1518,13 +1524,15 @@ function servesDeploymentUntil(row, d, nowSec = Math.floor(Date.now() / 1000)) {
   if (!isOwnerOnlyRow(row) || !d) return 0;
   const lease = Number(d.leaseUntil);
   if (String(d.runner || "").toLowerCase() !== String(row.id).toLowerCase() || !(lease > nowSec)) return 0;
+  if (row.mode === "hv-node") {
   const admittedUntil = shieldMarket.servesUntil(row, d);
   if (admittedUntil) return Math.min(lease, admittedUntil);
   // Once admitted to the marketplace, every app must retain its own evidence.
   if (shieldMarket.eligible(row)) return 0;
+  }
   const e = servedEntryNow(row, d.owner, nowSec);
   if (!e) return 0;
-  if (isolationRequireOf(d) !== HVNODE_BACKEND) return 0;
+  if (isolationRequireOf(d) !== ownerOnlyBackend(row)) return 0;
   return e.expires === null ? lease : Math.min(lease, Number(e.expires));
 }
 // the deployments an owner-only row serves right now, from the cached ledger, each with its `until` (the SNI daemons check it
@@ -1713,7 +1721,8 @@ function ineligibleReason(e) {
   if (computeEligible(e)) return null;
   if (e.tunnel) {
     const m = String(e.mode || "");
-    if (m === "linux-host") return "host-attested boot state (TPM quote: Secure Boot on, one listed Linux host image); no memory encryption, the host is not excluded; this relay routes no tenant work to it";
+    if (m === "linux-host") return "host-attested boot state (TPM quote: Secure Boot on, one listed Linux host image); no memory encryption, the host is not excluded; this relay routes no tenant work to it"
+      + (isOwnerOnlyRow(e) ? `; it serves only its own operator's deployments that require ${LINUXHOST_BACKEND} in so many words` : "");
     if (m === "hv-node") return "host-attested boot state (TPM quote: Secure Boot on, test signing off); no isolation evidence, the host is not excluded"
       + (isOwnerOnlyRow(e) ? `; it serves only deployments that require ${HVNODE_BACKEND}, of its own operator and of owners who delegated to it` : "");
     if (m === "vbs") return publishedIneligibleReason(e);
@@ -2832,7 +2841,7 @@ const routeEligibility = withDetachGrace({
     // an hv-node (Enclave Shield) row is routed ONLY per deployment: its owner-only rule or its own app evidence
     // (servesDeploymentUntil -> shieldMarket.servesUntil), never the row's market eligibility as a whole. The value is the
     // route's expiry in ms (0 = none), as for an owner-only row below.
-    if (row.mode === "hv-node") return servesDeploymentUntil(row, d) * 1000;
+    if (row.mode === "hv-node" || row.mode === "linux-host") return servesDeploymentUntil(row, d) * 1000;
     return isOwnerOnlyRow(row) ? servesDeploymentUntil(row, d) * 1000 : computeEligible(row);
   },
 });

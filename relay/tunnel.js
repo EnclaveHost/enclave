@@ -197,6 +197,9 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
                                   // else: not dial discovery, not the operator attach path, not the relay roster. Empty = every
                                   // hv-node attaches host-only. trustedOperators / "*" never imply it, and it never implies them.
                                   hvNodeOperators = [],
+                                  // RELAY_LINUXHOST_OPERATORS: likewise for a Linux host (mode linux-host), a list of its own:
+                                  // serving on one host type is never granted by the other's list. No "*".
+                                  linuxHostOperators = [],
                                   // owner-only serving's re-check cadence, and how long a FAILED owner read may lean on the last
                                   // successful one before owner-only serving is suspended (enclave-87: a bounded grace, not forever)
                                   ownerRecheckMs = 60_000, ownerGraceMs = 15 * 60_000 } = {}) {
@@ -208,6 +211,10 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
   // grants nothing else.
   const hvOpsAll = Array.isArray(hvNodeOperators) && hvNodeOperators.some((a) => String(a).trim() === "*");
   const hvOpAllowed = (a) => /^0x[0-9a-f]{40}$/.test(String(a || "")) && (hvOpsAll || hvOps.has(a));
+  const lhOps = new Set((Array.isArray(linuxHostOperators) ? linuxHostOperators : []).map((a) => String(a).toLowerCase()).filter((a) => /^0x[0-9a-f]{40}$/.test(a)));
+  // which operators may serve owner-only on a host of this mode
+  const opAllowed = (mode, a) => (mode === "linux-host" ? lhOps.has(String(a || "")) : hvOpAllowed(a));
+  const ownerOnlyMode = (m) => m === "hv-node" || m === "linux-host";
   const allowByName = new Map(allow.filter((a) => a && a.name && a.tokenSha256).map((a) => [a.name, a.tokenSha256.toLowerCase()]));
   // the NucBox node's attach (mode hv-node): only with the pinned TPM EK roots. A legacy `vbs` policy enables nothing.
   const hvOn = !!(attest && attest.hvNode && attest.hvNode.ekRoots);
@@ -275,10 +282,10 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
       // the key that would register it, over this name, nonce, transport key and TPM - the very message a registered name's
       // attach is verified on. Once the registry names that key the name's owner, the claimant IS the operator, with no
       // delegations (they need a fresh attach, which the node makes when its owners change).
-      if (t.mode === "hv-node" && !t.operator && t.claimant) {
+      if (ownerOnlyMode(t.mode) && !t.operator && t.claimant) {
         const r = await ownerRead(name);
         if (tunnels.get(name) !== t || !r.ok || !r.owner) continue;
-        if (r.owner !== String(t.claimant).toLowerCase() || !hvOpAllowed(r.owner)) { delete t.claimant; continue; }
+        if (r.owner !== String(t.claimant).toLowerCase() || !opAllowed(t.mode, r.owner)) { delete t.claimant; continue; }
         t.served = (await servedList([], { operator: r.owner, box: name })).served;
         if (tunnels.get(name) !== t) continue;
         t.operator = r.owner; t.delegations = []; delete t.claimant;
@@ -286,7 +293,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
         try { onChange("owner", name); } catch {}
         continue;
       }
-      if (t.mode !== "hv-node" || !t.operator) continue;
+      if (!ownerOnlyMode(t.mode) || !t.operator) continue;
       const r = await ownerRead(name);
       if (tunnels.get(name) !== t) continue;
       const age = Date.now() - (ownerReadAt.get(name) || 0);
@@ -307,7 +314,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
         try { onChange("owner", name); } catch {}
       }
       let served = [];
-      if (owner === t.operator && hvOpAllowed(owner))
+      if (owner === t.operator && opAllowed(t.mode, owner))
         served = (await servedList(t.delegations, { operator: t.operator, box: name, chain: ownerOnly && ownerOnly.chainId,
                                                     registry: ownerOnly && typeof ownerOnly.registry === "function" ? ownerOnly.registry() : "" })).served;
       if (tunnels.get(name) !== t) continue;
@@ -785,7 +792,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
             if (owner) {
               const signer = await signerOf(attachMessage(name, nonce), f.operatorSig);
               // hv-node: the v2 message binds the operator's consent to THIS transport key on THIS TPM (enclave-bf)
-              const signer2 = isHv && vbs ? await signerOf(attachMessageV2(name, nonce.toString("base64"), keyFp,
+              const signer2 = (isHv || isLh) && vbs ? await signerOf(attachMessageV2(name, nonce.toString("base64"), keyFp,
                                                      createHash("sha256").update(vbs.ekCert).digest("hex")), f.operatorSig) : null;
               if (settled) return;                       // the timeout may have fired while we recovered
               if (!signer && !signer2)
@@ -797,21 +804,24 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
               // must be in RELAY_HVNODE_OPERATORS (hvOps; never TRUSTED_OPERATORS, which grants dialing and relay roles);
               // the served owners are it + each valid delegation's owner, with expiries. A v1 signature attaches the node
               // HOST-ONLY (serves nothing), which is how an old node stays safe.
-              if (isHv && signer2 === owner && hvOpAllowed(owner)) {
+              if ((isHv || isLh) && signer2 === owner && opAllowed(isLh ? "linux-host" : "hv-node", owner)) {
                 operator = owner;
-                delegations = Array.isArray(f.rad.delegations) ? f.rad.delegations.slice(0, MAX_DELEGATIONS) : [];
+                // a Linux host serves its operator alone: it takes no hosting delegations
+                delegations = isHv && Array.isArray(f.rad.delegations) ? f.rad.delegations.slice(0, MAX_DELEGATIONS) : [];
                 served = await servedList(delegations, { operator, box: name, chain: ownerOnly && ownerOnly.chainId,
                                                          registry: ownerOnly && typeof ownerOnly.registry === "function" ? ownerOnly.registry() : "" });
                 if (settled) return;
                 for (const r of served.refused) console.error(`[tunnel] ${name} hosting delegation #${r.index} NOT honoured: ${r.reason}`);
               } else if (isHv) {
                 console.log(`[tunnel] ${name} hv-node attached HOST-ONLY (serves nothing): ${signer2 === owner ? `operator ${owner} is not in RELAY_HVNODE_OPERATORS` : "no v2 operator signature (enclave-tunnel-attach/2)"}`);
+              } else if (isLh) {
+                console.log(`[tunnel] ${name} linux-host attached HOST-ONLY (serves nothing): ${signer2 === owner ? `operator ${owner} is not in RELAY_LINUXHOST_OPERATORS` : "no v2 operator signature (enclave-tunnel-attach/2)"}`);
               } else if (isAvf && signer === owner) {
                 // a pVM host's name is registered and its owner signed THIS attach (the co-signer signs only for its own VM
                 // instance): the market may count it as that operator's host (relay/pvm-market.mjs); nothing else changes
                 pvmOperator = owner;
               }
-            } else if (isHv && vbs && f.operatorSig) {
+            } else if ((isHv || isLh) && vbs && f.operatorSig) {
               // NOT REGISTERED YET: a new host. The v2 signature names the operator key that will register this box and
               // binds it to THIS transport key on THIS TPM, so the sponsorship route (relay/host-sponsor.mjs) can pay
               // that key's first register() for this hardware. It authorizes nothing else: no serving, no name.
@@ -1157,7 +1167,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
       // mode hv-node: what the attach proved, stated as such; the node's own statement stays in the hub
       // mode hv-node, owner-only serving: the operator and the owners it serves (public addresses); absent = serves nothing
       // owner-only only while not suspended (a failed owner read past the grace: the row serves nothing)
-      ...(t.mode === "hv-node" && t.operator && t.served.length && !t.ownerSuspended ? { ownerOnly: true, operator: t.operator, served: t.served.map((e) => ({ ...e })) } : {}),
+      ...(ownerOnlyMode(t.mode) && t.operator && t.served.length && !t.ownerSuspended ? { ownerOnly: true, operator: t.operator, served: t.served.map((e) => ({ ...e })) } : {}),
       // mode linux-host: what the attach proved, stated as such (the host image and the boot's public host key)
       ...(t.mode === "linux-host" && t.linuxHost ? { linuxHost: { hostExcluded: false, tee: null, omissions: t.linuxHost.omissions,
           image: t.linuxHost.boot?.image ?? null, hostKey: t.linuxHost.boot?.hostKey ?? null, secureBoot: t.linuxHost.boot?.secureBoot === 1, verifiedAt: t.linuxHost.verifiedAt } } : {}),

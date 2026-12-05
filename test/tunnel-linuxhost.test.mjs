@@ -1,5 +1,7 @@
 // A Linux host without a confidential processor attaching to the relay's tunnel hub ("linux-tpm-host/v1", mode
 // "linux-host"): the hub's own handshake against a synthetic TPM world. docs/design/linux-shield-host.md, stage 4.
+import { attachMessageV2 } from "../relay/host-delegation.mjs";
+import { privateKeyToAccount } from "viem/accounts";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -41,7 +43,7 @@ async function hubWith(attest, extra = {}) {
 }
 const waitFor = async (fn, ms = 8000) => { const t = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t > ms) return null; await new Promise((r) => setTimeout(r, 15)); } };
 // the host's side, as the image's agent runs it
-async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT, logOpts = {}, keysFrame = "vbs-keys" } = {}) {
+async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT, logOpts = {}, keysFrame = "vbs-keys", operator = null } = {}) {
   const ws = new WebSocket(url, { headers: { "x-metal-name": name, "x-metal-attest": "1" } });
   const frames = []; ws.on("message", (d) => { try { frames.push(JSON.parse(d)); } catch {} }); ws.on("error", () => {});
   const chal = await waitFor(() => frames.find((f) => f.t === "challenge"));
@@ -55,7 +57,9 @@ async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT
   const Q = buildQuote({ aikPriv: w.aik.privateKey, aikName: w.aik.name, pcrs: L.pcrs, pcr0: w.pcr0, extraData: sha(bound), select: [...LINUXHOST_QUOTE_PCRS] });
   const body = { statement: b64(statement), signature: b64(edSign(null, bound, w.transport.privateKey)), log: b64(L.log), hostKey: b64(HOSTKEY),
                  quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential), ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: w.pcr0.toString("hex") };
-  ws.send(JSON.stringify({ t: "attest", rad: { format, transportKey: b64(w.transport.spki), body: b64(Buffer.from(JSON.stringify(body))) } }));
+  // the operator's consent to this name on THIS transport key and THIS TPM (relay/host-delegation.mjs attachMessageV2)
+  const operatorSig = operator ? await operator.signMessage({ message: attachMessageV2(name, chal.nonce, sha(w.transport.spki).toString("hex"), sha(w.ek.cert).toString("hex")) }) : undefined;
+  ws.send(JSON.stringify({ t: "attest", ...(operatorSig ? { operatorSig } : {}), rad: { format, transportKey: b64(w.transport.spki), body: b64(Buffer.from(JSON.stringify(body))) } }));
   const res = await waitFor(() => frames.find((f) => f.t === "attest-result"));
   return { ok: !!res?.ok, reason: res?.reason, result: res, ws };
 }
@@ -93,4 +97,36 @@ test("refusals: an unlisted image, Secure Boot off, and the format is not interc
   const asHv = await attach(url, world, { name: "lh-as-hv", format: HVNODE_FORMAT });
   assert.equal(asHv.ok, false); asHv.ws.close();
   assert.equal(hub.origins().length, 0, "nothing refused is listed");
+});
+
+// ---- whose host it is: a registered name takes its operator's signature, and serving is that operator's alone
+const OPERATOR = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+const STRANGER = privateKeyToAccount("0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a");
+const policy = () => ({ linuxHost: { ekRoots: world.ca.bundlePem, images: [listed] } });
+const registered = { operatorFor: async () => OPERATOR.address };
+
+test("a registered Linux host serves its operator alone, and only when the relay lists that operator", { skip: !haveOpenssl }, async () => {
+  const op = OPERATOR.address.toLowerCase();
+  let { hub, url } = await hubWith(policy(), { ...registered, linuxHostOperators: [op] });
+  let a = await attach(url, world, { operator: OPERATOR });
+  assert.equal(a.ok, true, a.reason);
+  let row = hub.origins().find((r) => r.name === "linux-host-1");
+  assert.equal(row.ownerOnly, true); assert.equal(row.operator, op); assert.deepEqual(row.served, [{ owner: op, expires: null }]);
+  a.ws.close();
+  // the Shield host's list grants nothing here, "*" included
+  ({ hub, url } = await hubWith(policy(), { ...registered, hvNodeOperators: ["*", op] }));
+  a = await attach(url, world, { operator: OPERATOR });
+  assert.equal(a.ok, true, a.reason);
+  row = hub.origins().find((r) => r.name === "linux-host-1");
+  assert.equal(row.ownerOnly, undefined); assert.equal(row.operator, undefined);
+  a.ws.close();
+});
+
+test("a registered name is not taken without its operator's signature, or with another key's", { skip: !haveOpenssl }, async () => {
+  const { hub, url } = await hubWith(policy(), { ...registered, linuxHostOperators: [OPERATOR.address.toLowerCase()] });
+  let a = await attach(url, world);
+  assert.equal(a.ok, false); assert.match(a.reason, /registered on chain; attach must carry operatorSig/); a.ws.close();
+  a = await attach(url, world, { operator: STRANGER });
+  assert.equal(a.ok, false); assert.match(a.reason, /registered on chain to/); a.ws.close();
+  assert.equal(hub.origins().some((r) => r.name === "linux-host-1"), false);
 });
