@@ -282,6 +282,39 @@ dead sessions' ports until their own timeouts expired. That is the edges' sessio
 Open: only Intel wireless firmware is carried, the attach port is a lab agent with no relay behind it, and tenant
 guests have no network path yet.
 
+## Listing and hosting: where it stands (2026-12-05)
+
+**Listing.** A host is listed when a relay admits its attach over the tunnel. Both halves exist:
+
+- The relay's tunnel hub admits `linux-tpm-host/v1` (mode and tier `linux-host`) when `RELAY_LINUXHOST_ATTACH` is
+  set and `RELAY_LINUXHOST_IMAGES` lists the host image; the row says what was proved (the image, the boot's host
+  key, Secure Boot, the omissions, host not excluded, no TEE). It is never tenant capacity or the control plane:
+  every routing path that excludes the Shield host excludes it. Hub tests: `test/tunnel-linuxhost.test.mjs`.
+- The host image's `agent.mjs` opens the tunnel, answers both attach rounds from the TPM and then the relay's
+  requests. Rehearsed in a VM against the hub's own code (`lab-relay.mjs`): refused on the software TPM alone.
+- The live relay was given this change on 2026-12-05, applied to the files it runs (it runs an older main), with
+  the switch on and one image listed. An independent review of stages 2 and 3, which this document asked for
+  before admission, has not happened: the owner chose to list the NucBox first. What the listing claims is small
+  and stated on the row.
+
+**Hosting apps.** Not done, and not a small step. On every existing host type an app's traffic does not pass
+through the relay's tunnel: a tenant path through `/t/<name>` is refused for a host that is not tenant capacity,
+and whole-VM apps are reached at their own HTTPS origin over the Enclave network. So a Linux host hosts an app
+only when all of these exist:
+
+1. An operator key on the host (the owner's, from the boot partition), a registry entry and gas: the owner's.
+2. The lease loop: scan the ledger, claim, renew, release, prove. Today that is `supervisor.js` for Linux hosts
+   and `windows/node/host.mjs` for the Shield host; neither knows this host type.
+3. The image: fetch by manifest (`rpc/snp/image-fetch.mjs` reads the same artifact names the Linux host wrapper
+   writes), check the launch digest against the version's `linuxHost.launch`, start it through the host service.
+4. Admission: `network/guest-probe.mjs` now takes `linuxHostVm` (the host's own attach session and policy) and
+   admits the guest on its Linux host document alone. Tested.
+5. The data path: the Enclave network agent (`network/privacy-agent.mjs`) on the host, with a route signed by the
+   operator, and the app zone certificate for the guest's front.
+6. The market's say: which deployments may run on a host that is attested but not excluded. Enclave Shield
+   requires the deployment to ask for its backend; this tier needs the same kind of opt-in, and a catalog version
+   that lists a Linux host launch. Both are the owner's to publish.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

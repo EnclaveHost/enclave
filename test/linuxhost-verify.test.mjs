@@ -10,6 +10,14 @@ import { verifyLinuxHostEvidence, linuxHostBinding, LINUXHOST_FORMAT, LINUXHOST_
 import { hvNodeBinding } from "../relay/hvnode-verify.mjs";
 import { signLinuxHostReport, linuxHostLaunchDigest } from "../relay/linuxhost-report.mjs";
 import { verifyLinuxHostVmProof, linuxHostVmUserData, LINUXHOST_VM_FORMAT } from "../network/linuxhost-vm-app.mjs";
+import https from "node:https";
+import tls from "node:tls";
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { X509Certificate } from "node:crypto";
+import { probeGuest } from "../network/guest-probe.mjs";
+import { SnpVmIngress, snpVmExpectation } from "../network/snp-vm-app.mjs";
 import { haveOpenssl, tmpdir, makeVbsWorld, buildQuote } from "./fixtures/vbs-synthetic.mjs";
 import { linuxHostBinding as nodeBinding, parseToolOutput, LINUX_HOST_FORMAT, LINUX_HOST_BIND_DOMAIN } from "../linux/host/linuxhost-evidence.mjs";
 
@@ -162,5 +170,47 @@ test("stage 3 gate: a guest's report verifies under the attached host's key and 
   assert.match(prove(doc(thisBoot), attach(world, { session: true, hostKey: thisBoot.publicKey, log: { secureBoot: 0 } })).reason, /host boot verification failed/, "a host whose own boot is refused vouches for nothing");
   assert.match(prove(doc(thisBoot), attached, { ekRoots: world.ca.bundlePem, images: [] }).reason, /admitted host images/);
   assert.match(prove(doc(thisBoot), null).reason, /host session/);
+});
+
+test("the host's agent admits a whole-VM app on a Linux host on that host's report and no other", { skip: !haveOpenssl, timeout: 60000 }, async () => {
+  const bootKey = () => { const k = generateKeyPairSync("ed25519"); return { privateKey: k.privateKey, publicKey: k.publicKey.export({ type: "spki", format: "der" }).subarray(-32) }; };
+  const thisBoot = bootKey(), otherBoot = bootKey();
+  const launchDigest = linuxHostLaunchDigest({ kernelSha256: sha("k"), initrdSha256: sha("i"), cmdlineSha256: sha("c") }), ROOT = "5a".repeat(32);
+  const expected = snpVmExpectation(JSON.stringify({ runtime: "sev-snp-vm", image: { rootHash: ROOT }, linuxHost: { launch: [{ launchDigest: launchDigest.toString("hex"), guestSvn: 0 }] } }));
+  const id = "0x" + sha("a deployment").toString("hex"), dir = tmpdir("lh-front-");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=guest.test", "-addext", "subjectAltName=DNS:guest.test", "-days", "1",
+    "-keyout", path.join(dir, "g.key"), "-out", path.join(dir, "g.pem")], { stdio: "ignore" });
+  const cert = fs.readFileSync(path.join(dir, "g.pem")), key = fs.readFileSync(path.join(dir, "g.key"));
+  tls.setDefaultCACertificates([...tls.getCACertificates("default"), cert.toString()]);
+  const spki = new X509Certificate(cert).publicKey.export({ format: "der", type: "spki" });
+  // the guest's front: the document it would serve, its report signed by `signer` for `deployment`
+  const front = async ({ signer = thisBoot, deployment = id, format = LINUXHOST_VM_FORMAT } = {}) => {
+    const server = https.createServer({ key, cert }, (req, res) => {
+      const u = new URL(req.url, "https://guest.test");
+      if (u.pathname === "/.well-known/enclave-ready") { res.writeHead(200); res.end("ok"); return; }
+      const nonce = Buffer.from(u.searchParams.get("nonce"), "hex");
+      const report = signLinuxHostReport({ launch: launchDigest, deployment: Buffer.from(deployment.slice(2), "hex"), data: linuxHostVmUserData(spki, nonce) }, signer.privateKey, signer.publicKey);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ format, platform: "linux-host", nonce: nonce.toString("hex"), transportKey: spki.toString("base64"), appSha256: ROOT, report: report.toString("base64"), hostData: deployment.slice(2) }));
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const exp = { ...expected, snpVm: { port: server.address().port } }, ingress = new SnpVmIngress({ expected: () => exp });
+    const hostSession = attach(world, { session: true, hostKey: thisBoot.publicKey });
+    return { close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }),
+      probe: (extra = {}) => probeGuest({ deploymentId: id, hostname: "guest.test", expected: exp, openApp: (d) => ingress.open(d),
+        linuxHostVm: { policy: { ekRoots: world.ca.bundlePem, images: [IMAGE.toString("hex")] }, hostSession }, ...extra }) };
+  };
+  let g = await front();
+  try {
+    const r = await g.probe();
+    assert.equal(r.verified, true); assert.equal(r.ready, true); assert.equal(r.appSha256, ROOT); assert.equal(r.runtimeId, expected.runtimeId);
+    await assert.rejects(g.probe({ linuxHostVm: { policy: { ekRoots: world.ca.bundlePem, images: [] } } }), /whole-VM guest proof refused: explicit TPM roots and admitted host images/);
+    await assert.rejects(g.probe({ linuxHostVm: { policy: { ekRoots: world.ca.bundlePem, images: [IMAGE.toString("hex")] } } }), /whole-VM guest proof refused: a complete authenticated host session/);
+    await assert.rejects(g.probe({ linuxHostVm: { policy: { ekRoots: world.ca.bundlePem, images: [sha("another host image").toString("hex")] }, hostSession: attach(world, { session: true, hostKey: thisBoot.publicKey }) } }), /host boot verification failed/);
+  } finally { await g.close(); }
+  for (const [bend, why] of [[{ signer: otherBoot }, /another boot/], [{ deployment: "0x" + sha("another").toString("hex") }, /another deployment/], [{ format: "shield-vm-v1" }, /not a Linux host whole-VM document/]]) {
+    g = await front(bend);
+    try { await assert.rejects(g.probe(), why); } finally { await g.close(); }
+  }
 });
 
