@@ -238,8 +238,23 @@ clock, and answered a **live** attach over the network, reached from the box's o
 admissible on 25 of 25 checks with a nonce drawn at that moment, and refused with another image listed. Every
 earlier real-hardware verdict was a replay of a record made at boot.
 
-Open: wireless-only hosts (the image has no wireless, and a network secret cannot live in a measured image), the
-attach port is a lab agent with no relay behind it, and tenant guests have no network path yet.
+**Wireless uplink (2026-12-05).** A network's name and key cannot live in a measured image (every host would share
+them and they would be public), so they come from the boot partition, `EFI/enclave/wifi/NAME.psk` in iwd's own
+format: unmeasured and untrusted, able only to choose which network the host talks through. With settings there
+the host keeps the wireless card, iwd joins and systemd-networkd takes an address; one card cannot serve two
+systems, so the owner's guest then gets a virtio port through QEMU's address translation instead of the card.
+With none, the card is the owner's as before. On the NucBox (image `edfc97db...`) with no cable attached: the
+host starts on wireless alone, the attach is admissible on 25 of 25, the owner's Ubuntu is online through the
+virtual port (15 MB at 44 Mbit/s), and the control plane nested in it serves `api.enclave.host`.
+
+Two lessons from getting there. The distribution's wireless firmware names are links into a subfolder, and the
+image's pruning twice shipped one half without the other; the build now refuses either half alone, and the check
+that counts is unpacking the image and resolving the exact name the driver loads. And when the uplink changed
+under a running control plane (cables pulled), its tunnels took about 17 minutes to return: the edges kept the
+dead sessions' ports until their own timeouts expired. That is the edges' session keep-alive, not this image.
+
+Open: only Intel wireless firmware is carried, the attach port is a lab agent with no relay behind it, and tenant
+guests have no network path yet.
 
 ## Stages
 
