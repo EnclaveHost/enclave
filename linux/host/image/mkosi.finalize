@@ -19,10 +19,14 @@ for k in "$R"/usr/lib/modules/*/kernel; do
 done
 if [ -d "$R/usr/lib/firmware" ]; then
   mkdir -p "$R/usr/lib/firmware.keep"
-  for f in rtl_nic bnx2 bnx2x tigon e100 intel/ice amd-ucode regulatory.db regulatory.db.p7s regulatory.db-debian regulatory.db.p7s-debian $(cd "$R/usr/lib/firmware" && ls -d iwlwifi-* 2>/dev/null); do
+  for f in rtl_nic bnx2 bnx2x tigon e100 intel/ice intel/iwlwifi amd-ucode regulatory.db regulatory.db.p7s regulatory.db-debian regulatory.db.p7s-debian $(cd "$R/usr/lib/firmware" && ls -d iwlwifi-* 2>/dev/null); do
     [ -e "$R/usr/lib/firmware/$f" ] && { mkdir -p "$R/usr/lib/firmware.keep/$(dirname "$f")"; mv "$R/usr/lib/firmware/$f" "$R/usr/lib/firmware.keep/$f"; }
   done
   rm -rf "$R/usr/lib/firmware"; mv "$R/usr/lib/firmware.keep" "$R/usr/lib/firmware"
+  # a kept name that is a link to something dropped is a file the kernel cannot load (the Intel wireless names are
+  # links into intel/iwlwifi): refuse to build that
+  dangling=$(find "$R/usr/lib/firmware" -xtype l | head -n 5)
+  [ -z "$dangling" ] || { echo "firmware links that point nowhere: $dangling" >&2; exit 1; }
 fi
 for v in "$R"/usr/lib/modules/*; do depmod -b "$R/usr" -a "${v##*/}" 2>/dev/null || depmod -b "$R" -a "${v##*/}"; done
 mkdir -p "$R/efi" "$R/boot" "$R/var/cache" "$R/var/log"
