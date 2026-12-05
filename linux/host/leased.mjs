@@ -34,6 +34,7 @@ import { createPublicClient, http } from "viem";
 import { base } from "viem/chains";
 import { createPrivateKey } from "node:crypto";
 import { sponsoredRegister } from "../../windows/node/sponsor.mjs";
+import { verifyDelegation, MAX_DELEGATIONS } from "../../relay/host-delegation.mjs";
 
 const RUN = process.env.ENCLAVE_RUN || "/run/enclave", BOOT = `${RUN}/boot`, LIB = process.env.ENCLAVE_LIB || "/usr/lib/enclave";
 const log = (m) => console.log(`[enclave leases] ${m}`);
@@ -133,8 +134,23 @@ async function main() {
       } catch (e) { certs.set(id, { renewAt: 0, nextAt: Date.now() + 120_000 }); log(`${id.slice(0, 10)}: no certificate yet: ${String(e.message).slice(0, 200)}`); }
     }
   };
-  leases = new LinuxHostLeases({ chain, enclaveId, hostd, stateDir: `${RUN}/leases`, owners: [address], scope: conf.scope, slots: conf.slots, log, onChange: tellAgent,
+  // whose deployments this host serves: its operator's (a key that owns nothing) and those of every owner who signed a
+  // hosting delegation to this operator for this host (EFI/enclave/delegations.json; relay/host-delegation.mjs, the
+  // relay judges the same messages). Read again as they expire.
+  const servedOwners = async () => {
+    const owners = [address]; let list = [];
+    try { list = JSON.parse(read(`${BOOT}/delegations.json`) || "[]"); } catch { log("delegations.json is not readable JSON"); }
+    for (const d of (Array.isArray(list) ? list : []).slice(0, MAX_DELEGATIONS)) {
+      const v = await verifyDelegation(d, { operator: address, box: name, chain: 8453, registry: chain.addresses.registry });
+      if (v.ok) owners.push(v.owner); else log(`a hosting delegation is not honoured: ${v.reason}`);
+    }
+    return owners;
+  };
+  const owners = await servedOwners();
+  leases = new LinuxHostLeases({ chain, enclaveId, hostd, stateDir: `${RUN}/leases`, owners, scope: conf.scope, slots: conf.slots, log, onChange: tellAgent,
     run: (o) => runLinuxHostApp({ ...o, imageDir: `${RUN}/images`, gateways: conf.gateways, maxBytes: conf.maxBytes, memoryMiB: conf.memoryMiB, cpus: conf.cpus, hostd, hostProof, policy, log }) });
+  setInterval(async () => { try { leases.owners = new Set((await servedOwners()).map((a) => a.toLowerCase())); } catch {} }, 600_000);
+  log(`serving ${owners.length} owner(s): ${owners.join(", ")}`);
   log(`taking leases as ${endpoint} (${enclaveId.slice(0, 10)}…), operator ${address}, scope ${conf.scope}, ${conf.slots} slot(s)`);
   const every = (ms, what, fn) => { let on = false; const go = async () => { if (on) return; on = true; try { await fn(); } catch (e) { log(`${what} failed: ${String(e.shortMessage || e.message).slice(0, 200)}`); } finally { on = false; } }; go(); setInterval(go, ms); };
   every(30_000, "the ledger pass", () => leases.tick());

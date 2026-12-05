@@ -38,7 +38,7 @@ if [ -s "$ESP_MNT/EFI/enclave/operator.key" ] && [ ! -s "$ESP_MNT/EFI/enclave/op
     printf '%s\n' "$A" > "$ESP_MNT/EFI/enclave/operator-address.txt"; sync; mount -o remount,ro "$ESP_MNT" 2>/dev/null; say "this host's operator is $A"
   fi
 fi
-for o in operator.key proof.key apps.conf leased.env lab/images; do
+for o in operator.key proof.key apps.conf leased.env delegations.json lab/images; do
   [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && install -m 600 "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
 done
 [ -f /run/enclave/boot/host.conf ] && cp /run/enclave/boot/host.conf /run/enclave/host.conf

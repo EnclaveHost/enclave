@@ -806,8 +806,9 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
               // HOST-ONLY (serves nothing), which is how an old node stays safe.
               if ((isHv || isLh) && signer2 === owner && opAllowed(isLh ? "linux-host" : "hv-node", owner)) {
                 operator = owner;
-                // a Linux host serves its operator alone: it takes no hosting delegations
-                delegations = isHv && Array.isArray(f.rad.delegations) ? f.rad.delegations.slice(0, MAX_DELEGATIONS) : [];
+                // the owners who delegated their hosting to this operator for this box (relay/host-delegation.mjs), on either
+                // platform of Shield: the operator's own key is an identity that owns nothing
+                delegations = Array.isArray(f.rad.delegations) ? f.rad.delegations.slice(0, MAX_DELEGATIONS) : [];
                 served = await servedList(delegations, { operator, box: name, chain: ownerOnly && ownerOnly.chainId,
                                                          registry: ownerOnly && typeof ownerOnly.registry === "function" ? ownerOnly.registry() : "" });
                 if (settled) return;

@@ -12,6 +12,7 @@
 import { generateKeyPairSync, createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import WebSocket from "ws";
 import { linuxHostKeys, buildLinuxHostFrame, parseToolOutput } from "./linuxhost-evidence.mjs";
 
@@ -86,6 +87,9 @@ function connect() {
         // operator's own apps only on this signature (relay/host-delegation.mjs attachMessageV2)
         const sig = await operatorSig(`enclave-tunnel-attach/2:${name}:${pending.nonce.toString("base64")}:${keyFp}:${sha256(Buffer.from(keys.ek, "base64")).toString("hex")}`);
         if (sig) frame.operatorSig = sig;
+        // the owners who delegated their hosting to this host (each a message its owner signed; the relay verifies every
+        // one against the operator it verified, and ignores the rest)
+        try { const d = JSON.parse(fs.readFileSync(`${RUN}/boot/delegations.json`, "utf8")); if (sig && Array.isArray(d)) frame.rad.delegations = d.filter((x) => x && typeof x.message === "string" && typeof x.signature === "string").slice(0, 8); } catch {}
         ws.send(JSON.stringify(frame));
       } else if (f.t === "attest-result") {
         if (f.ok) { state = { ...state, attached: true, since: new Date().toISOString(), last: `attached as ${name} (${f.tier || "?"})` }; backoff = 2000;
@@ -104,6 +108,14 @@ function connect() {
   ws.on("error", (e) => { if (!done) { done = true; state.last = `cannot reach the relay: ${e.message}`; again(e.message); try { ws.terminate(); } catch {} } });
   ws.on("open", () => { lastSeen = Date.now(); });
 }
+// The machine's owner can read what this host's services said: the end of their journal, on the loopback only. The
+// owner's own system, running as a guest through the host's network, reaches the host's loopback; nothing outside can.
+// Nothing secret is logged by these services, and nothing here is trusted by anyone.
+http.createServer((req, res) => {
+  if (req.method !== "GET" || req.url !== "/log") { res.statusCode = 404; return res.end(); }
+  execFile("journalctl", ["-b", "--no-pager", "-o", "short-iso", "-n", "600", "-u", "enclave-leased", "-u", "enclave-agent", "-u", "enclave-hostd", "-u", "enclave-wifi", "-u", "enclave-network-agent", "-u", "enclave-owner-guest"],
+    { maxBuffer: 4 << 20, timeout: 20000 }, (e, out) => { res.setHeader("content-type", "text/plain; charset=utf-8"); res.end(e ? `journal unavailable: ${e.message}\n` : out); });
+}).listen(7412, "127.0.0.1").on("error", (e) => log(`no log port: ${e.message}`));
 setInterval(() => { try { fs.writeFileSync(`${RUN}/agent-state.json`, JSON.stringify(state)); } catch {} }, 10000).unref();
 
 for (;;) { try { await prepare(); break; } catch (e) { log(`not ready: ${String(e.message).slice(0, 200)}`); await new Promise((r) => setTimeout(r, 10000)); } }

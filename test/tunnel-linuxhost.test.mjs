@@ -1,6 +1,6 @@
 // A Linux host without a confidential processor attaching to the relay's tunnel hub ("linux-tpm-host/v1", mode
 // "linux-host"): the hub's own handshake against a synthetic TPM world. docs/design/linux-shield-host.md, stage 4.
-import { attachMessageV2 } from "../relay/host-delegation.mjs";
+import { attachMessageV2, delegationText } from "../relay/host-delegation.mjs";
 import { privateKeyToAccount } from "viem/accounts";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -43,7 +43,7 @@ async function hubWith(attest, extra = {}) {
 }
 const waitFor = async (fn, ms = 8000) => { const t = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t > ms) return null; await new Promise((r) => setTimeout(r, 15)); } };
 // the host's side, as the image's agent runs it
-async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT, logOpts = {}, keysFrame = "vbs-keys", operator = null } = {}) {
+async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT, logOpts = {}, keysFrame = "vbs-keys", operator = null, delegations = null } = {}) {
   const ws = new WebSocket(url, { headers: { "x-metal-name": name, "x-metal-attest": "1" } });
   const frames = []; ws.on("message", (d) => { try { frames.push(JSON.parse(d)); } catch {} }); ws.on("error", () => {});
   const chal = await waitFor(() => frames.find((f) => f.t === "challenge"));
@@ -59,7 +59,7 @@ async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT
                  quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential), ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: w.pcr0.toString("hex") };
   // the operator's consent to this name on THIS transport key and THIS TPM (relay/host-delegation.mjs attachMessageV2)
   const operatorSig = operator ? await operator.signMessage({ message: attachMessageV2(name, chal.nonce, sha(w.transport.spki).toString("hex"), sha(w.ek.cert).toString("hex")) }) : undefined;
-  ws.send(JSON.stringify({ t: "attest", ...(operatorSig ? { operatorSig } : {}), rad: { format, transportKey: b64(w.transport.spki), body: b64(Buffer.from(JSON.stringify(body))) } }));
+  ws.send(JSON.stringify({ t: "attest", ...(operatorSig ? { operatorSig } : {}), rad: { ...(delegations ? { delegations } : {}), format, transportKey: b64(w.transport.spki), body: b64(Buffer.from(JSON.stringify(body))) } }));
   const res = await waitFor(() => frames.find((f) => f.t === "attest-result"));
   return { ok: !!res?.ok, reason: res?.reason, result: res, ws };
 }
@@ -144,5 +144,21 @@ test("a new Linux host names the operator key that will register it; the relay p
   a = await attach(url, world, { operator: OPERATOR });
   assert.equal(a.ok, true, a.reason);
   assert.equal(hub.info("linux-host-1").claimant, undefined);
+  a.ws.close();
+});
+
+test("an owner's hosting delegation to a Linux host's operator is honoured, as on the Windows Shield host", { skip: !haveOpenssl }, async () => {
+  const op = OPERATOR.address.toLowerCase(), owner = STRANGER.address.toLowerCase(), REGISTRY = "0x" + "5e".repeat(20), expires = Math.floor(Date.now() / 1000) + 86400;
+  const sign = async (who, fields) => { const message = delegationText(fields); return { message, signature: await who.signMessage({ message }) }; };
+  const good = await sign(STRANGER, { owner, operator: op, box: "linux-host-1", chain: 8453, registry: REGISTRY, expires });
+  const otherBox = await sign(STRANGER, { owner, operator: op, box: "another-host", chain: 8453, registry: REGISTRY, expires });
+  const { hub, url } = await hubWith(policy(), { ...registered, linuxHostOperators: [op], ownerOnly: { chainId: 8453, registry: () => REGISTRY } });
+  let a = await attach(url, world, { operator: OPERATOR, delegations: [good] });
+  assert.equal(a.ok, true, a.reason);
+  assert.deepEqual(hub.origins().find((r) => r.name === "linux-host-1").served, [{ owner: op, expires: null }, { owner, expires }].sort((x, y) => (x.owner < y.owner ? -1 : 1)));
+  a.ws.close(); await waitFor(() => !hub.origins().some((r) => r.name === "linux-host-1"));
+  a = await attach(url, world, { operator: OPERATOR, delegations: [otherBox] });
+  assert.equal(a.ok, true, a.reason);
+  assert.deepEqual(hub.origins().find((r) => r.name === "linux-host-1").served, [{ owner: op, expires: null }]);
   a.ws.close();
 });
