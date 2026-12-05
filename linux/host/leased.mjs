@@ -11,6 +11,7 @@
 //   checkers=0xADDR[,...]               the Enclave network checkers this operator trusts; without them apps run but
 //                                       are not routed (no network agent is started)
 //   rpc=https://HOST/...[,...]          chain RPCs for the network agent (default: one public Base RPC)
+//   directories=https://HOST[,...]      the Enclave network's public directories, as the operator's other hosts name them
 // With checkers it also keeps the network agent (enclave-network-agent.service: network/privacy-agent.mjs, bundled)
 // told which apps run here, and gets each guest's own key a certificate for its name (network/linuxhost-app-serve.mjs).
 //   cpu-price-per-sec6=N                what this host asks per second for the whole machine (default 12)
@@ -43,7 +44,7 @@ export function parseAppsConf(text) {
   const pick = (re, d) => { const m = re.exec(text); return m ? m[1] : d; }, int = (k, d, lo, hi) => Math.min(Math.max(Number(pick(new RegExp(`^${k}=([0-9]{1,6})$`, "m"), d)), lo), hi);
   const gateways = pick(/^gateways=(\S{1,2000})$/m, "").split(",").filter((g) => /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?\/(?:[A-Za-z0-9._-]+\/)*$/.test(g));
   const list = (k, re) => pick(new RegExp(`^${k}=(\\S{1,2000})$`, "m"), "").split(",").filter((x) => re.test(x));
-  return { cpuPricePerSec6: int("cpu-price-per-sec6", 12, 1, 1000000), gateways, checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots: int("slots", 1, 1, 16),
+  return { cpuPricePerSec6: int("cpu-price-per-sec6", 12, 1, 1000000), gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots: int("slots", 1, 1, 16),
     maxBytes: int("max-image-mib", 2048, 16, 65536) * 1048576, memoryMiB: int("memory-mib", 1024, 256, 65536), cpus: int("cpus", 2, 1, 64) };
 }
 
@@ -114,7 +115,7 @@ async function main() {
     const { config, expectedFiles } = linuxHostAgentConfig({ stateDir: NET, lib: LIB, operatorKeyFile: `${BOOT}/operator.key`, runner: enclaveId, endpoint, relayBase,
       addressBook: (process.env.ADDRESS_BOOK_ADDRESS || "0xab214342d5A490150A4A977063A2f88E21F80907").trim(), rpc: conf.rpc.length ? conf.rpc : ["https://base-rpc.publicnode.com"], checkers: conf.checkers,
       dns: [{ address: "1.1.1.1:443", serverName: "cloudflare-dns.com", path: "/dns-query" }, { address: "8.8.8.8:443", serverName: "dns.google", path: "/resolve" }],
-      policyFile: `${NET}/policy.json`, tpmDir: `${NET}/tpm`, apps });
+      policyFile: `${NET}/policy.json`, tpmDir: `${NET}/tpm`, directories: conf.directories, apps });
     for (const f of fs.readdirSync(`${NET}/expected`)) if (!expectedFiles.some(([file]) => file.endsWith("/" + f))) fs.rmSync(`${NET}/expected/${f}`, { force: true });
     for (const [file, value] of expectedFiles) fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
     fs.writeFileSync(`${NET}/agent.json.new`, JSON.stringify(config), { mode: 0o600 }); fs.renameSync(`${NET}/agent.json.new`, `${NET}/agent.json`);
