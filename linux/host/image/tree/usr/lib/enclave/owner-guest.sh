@@ -9,7 +9,10 @@
 # nothing a tenant depends on: reserve_gib=N (memory kept from the guest, 4 to 64, default 12), skip=ADDRESS lines
 # (a device to leave alone), after_guest=reboot (restart the machine when the guest switches itself off, instead of
 # switching it off) and give_up_min=N (1 to 240: restart the machine N minutes after the guest starts, whatever
-# happened; for trying this on a machine nobody is standing at). Which devices go is decided here, by class.
+# happened; for trying this on a machine nobody is standing at) and guest_nic=yes (give the guest a virtual network
+# port through the host). Which devices go is decided here, by class. When the host runs its own wireless uplink
+# (enclave-wifi.sh: settings in EFI/enclave/wifi), the wireless card stays with the host and the guest gets the
+# virtual port instead: one card cannot serve both.
 #   plan   prints which devices start would hand over and changes nothing (any machine, any system)
 #   start  finds the devices, binds them to vfio-pci and becomes the guest
 #   stop   asks the guest to shut down (the power button does this through the unit)
@@ -50,6 +53,7 @@ select_and_bind() {
       *) continue;;
     esac
     echo "$SKIP" | grep -qx "$a" && { say "skip $a (owner-guest.conf)"; continue; }
+    case "$c" in 0x0280*) [ -e /run/enclave/host-wifi ] && { [ -z "${LAST-}" ] && say "keep $a: the wireless card is the host's uplink"; continue; };; esac
     [ "$a" = "${BOOT-}" ] && [ -z "${LAST-}" ] && [ -z "${PLAN-}" ] && continue   # the boot disk goes last (see start)
     [ -n "${LAST-}" ] && [ "$a" != "$BOOT" ] && continue
     [ -d "$d/iommu_group" ] || { say "skip $a: not behind the IOMMU"; continue; }
@@ -75,6 +79,7 @@ start() {
   [ -f "$C" ] || { umount "$ESP_MNT"; say "no owner-guest.conf: the owner guest is not enabled"; exit 0; }
   RES=$(sed -n 's/^reserve_gib=\([0-9]\{1,2\}\)$/\1/p' "$C" | head -n 1); SKIP=$(sed -n 's/^skip=\(0000:[0-9a-f:.]\{7\}\)$/\1/p' "$C")
   AFTER=$(sed -n 's/^after_guest=\(reboot\|poweroff\)$/\1/p' "$C" | head -n 1); GIVEUP=$(sed -n 's/^give_up_min=\([0-9]\{1,3\}\)$/\1/p' "$C" | head -n 1)
+  NIC=$(sed -n 's/^guest_nic=\(yes\)$/\1/p' "$C" | head -n 1); [ -e /run/enclave/host-wifi ] && NIC=yes
   umount "$ESP_MNT"; : > "$R/started"; echo "${AFTER:-poweroff}" > "$R/after_guest"
   if [ -n "$GIVEUP" ] && [ "$GIVEUP" -ge 1 ] && [ "$GIVEUP" -le 240 ]; then
     say "give_up_min=$GIVEUP: the machine restarts in $GIVEUP minutes whatever happens"
@@ -118,6 +123,9 @@ start() {
   i=0; while read -r a c; do
     i=$((i + 1)); set -- "$@" -device "pcie-root-port,id=rp$i,chassis=$i,slot=$i,bus=pcie.0" -device "vfio-pci,host=$a,bus=rp$i$([ "$a" = "$BOOT" ] && echo ,bootindex=1)$(case "$c" in 0x03*) echo ,rombar=0;; esac)"
   done < "$R/devices"
+  # the guest's way out when it has no card of its own: QEMU's built-in address translation over the host's uplink.
+  # Nothing reaches the guest from outside through it, and the host forwards nothing.
+  if [ "$NIC" = yes ]; then set -- "$@" -netdev user,id=own0 -device virtio-net-pci,netdev=own0,mac=52:54:00:0e:0c:01; say "the guest gets a virtual network port through the host"; fi
   say "starting the owner's system: $MEM GiB, $CPUS processors, $n devices ($RES GiB kept by the host)"
   : > "$R/running"
   exec qemu-system-x86_64 "$@"

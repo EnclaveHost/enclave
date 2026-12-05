@@ -1,0 +1,15 @@
+[Unit]
+Description=Enclave host: wireless uplink from the boot partition's settings
+After=basic.target systemd-networkd.service dbus.service
+Before=enclave-lab-selftest.service enclave-lab-tenant.service enclave-owner-guest.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /usr/lib/enclave/enclave-wifi.sh
+TimeoutStartSec=120
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

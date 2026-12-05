@@ -1,0 +1,31 @@
+#!/bin/sh
+# /usr/lib/enclave/enclave-wifi.sh - the host's wireless uplink. A network's name and key cannot live in a measured
+# image (every host would share them, and they would be public), so they come from the boot partition:
+# EFI/enclave/wifi/NAME.psk, in iwd's own format ([Security] PreSharedKey=... or Passphrase=...). That folder is
+# not measured and not trusted: all it can do is choose which network the host talks through, and the network is
+# never trusted anyway. With settings there the host keeps the wireless card (owner-guest.sh then gives the owner's
+# system a virtual port instead); with none, the card is the owner's as before.
+set -u
+say() { echo "[enclave wifi] $*"; }
+. /usr/lib/enclave/esp.sh
+mkdir -p /run/enclave
+F=$(esp_device) || exit 0
+esp_mount "$F" ro || exit 0
+n=0
+if [ -d "$ESP_MNT/EFI/enclave/wifi" ]; then
+  mkdir -p /var/lib/iwd; chmod 700 /var/lib/iwd
+  for f in "$ESP_MNT"/EFI/enclave/wifi/*.psk; do
+    [ -f "$f" ] && [ "$(wc -c < "$f")" -le 512 ] || continue
+    cp "$f" /var/lib/iwd/ && chmod 600 "/var/lib/iwd/${f##*/}" && n=$((n + 1))
+  done
+fi
+umount "$ESP_MNT"
+[ $n -gt 0 ] || { say "no wireless settings on the boot partition: the wireless card is the owner's"; exit 0; }
+ls /sys/class/ieee80211 2>/dev/null | grep -q . || modprobe -a iwlwifi 2>/dev/null
+i=0; while [ $i -lt 15 ] && ! ls /sys/class/ieee80211 2>/dev/null | grep -q .; do sleep 1; i=$((i + 1)); done
+ls /sys/class/ieee80211 2>/dev/null | grep -q . || { say "wireless settings found but no wireless card the host can drive: the card is the owner's"; exit 0; }
+: > /run/enclave/host-wifi
+systemctl start iwd.service
+i=0; while [ $i -lt 40 ] && ! ip -4 -br addr 2>/dev/null | grep -E '^wl' | grep -q '[0-9]\.[0-9]'; do sleep 1; i=$((i + 1)); done
+if ip -4 -br addr 2>/dev/null | grep -E '^wl' | grep -q '[0-9]\.[0-9]'; then say "the host is on the wireless network ($n known)"; else say "the host has the wireless card but no address yet ($n network(s) known)"; fi
+exit 0

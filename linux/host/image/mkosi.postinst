@@ -23,6 +23,6 @@ for u in systemd-tpm2-setup.service systemd-tpm2-setup-early.service systemd-pcr
 done
 # boot never waits for a network: the host may have none (NucBox, 2026-12-05: two minutes of "waiting for network")
 ln -sf /dev/null "$R/etc/systemd/system/systemd-networkd-wait-online.service"
-systemctl --root="$R" enable systemd-networkd.service systemd-resolved.service systemd-timesyncd.service nftables.service enclave-host-agent.service enclave-lab-selftest.service enclave-owner-guest.service enclave-hostd.service enclave-lab-tenant.service
+systemctl --root="$R" enable systemd-networkd.service systemd-resolved.service systemd-timesyncd.service nftables.service enclave-host-agent.service enclave-lab-selftest.service enclave-owner-guest.service enclave-hostd.service enclave-lab-tenant.service enclave-wifi.service
 # the whole system is the image's initrd: it lives in memory and no file system is mounted at boot
 : > "$R/etc/fstab"

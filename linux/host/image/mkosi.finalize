@@ -8,17 +8,18 @@ R=${BUILDROOT:?mkosi sets BUILDROOT}
 rm -rf "$R/efi" "$R/boot" "$R/var/cache" "$R/var/log" "$R/usr/lib/udev/hwdb.bin" "$R/var/lib/systemd/random-seed"
 rm -f "$R"/usr/lib/systemd/boot/efi/*.signed
 # The full driver set is installed for the wired network drivers a host needs; most of the rest is of no use to a
-# host that shows text on one console and hands every other device to a guest. Dropped: graphics, sound, media,
-# wireless and Bluetooth, and the firmware files for them (a few network cards' firmware is kept).
+# host that shows text on one console and hands every other device to a guest. Dropped: graphics, sound, media and
+# Bluetooth, and the firmware files for them. Kept: wired and wireless network drivers, and firmware for a few
+# wired cards and for Intel wireless cards (other makers' wireless firmware is not in yet).
 for k in "$R"/usr/lib/modules/*/kernel; do
-  rm -rf "$k/sound" "$k/drivers/gpu" "$k/drivers/media" "$k/drivers/staging" "$k/drivers/net/wireless" "$k/net/wireless" \
-         "$k/net/mac80211" "$k/drivers/bluetooth" "$k/net/bluetooth" "$k/drivers/infiniband" "$k/drivers/iio" \
+  rm -rf "$k/sound" "$k/drivers/gpu" "$k/drivers/media" "$k/drivers/staging" \
+         "$k/drivers/bluetooth" "$k/net/bluetooth" "$k/drivers/infiniband" "$k/drivers/iio" \
          "$k/drivers/isdn" "$k/drivers/net/can" "$k/drivers/net/hamradio" "$k/drivers/net/wwan" "$k/drivers/video/fbdev" \
          "$k/drivers/comedi" "$k/drivers/hid" "$k/drivers/input/joystick" "$k/drivers/input/touchscreen" "$k/drivers/nfc" "$k/net/nfc"
 done
 if [ -d "$R/usr/lib/firmware" ]; then
   mkdir -p "$R/usr/lib/firmware.keep"
-  for f in rtl_nic bnx2 bnx2x tigon e100 intel/ice amd-ucode regulatory.db regulatory.db.p7s; do
+  for f in rtl_nic bnx2 bnx2x tigon e100 intel/ice amd-ucode regulatory.db regulatory.db.p7s regulatory.db-debian regulatory.db.p7s-debian $(cd "$R/usr/lib/firmware" && ls -d iwlwifi-* 2>/dev/null); do
     [ -e "$R/usr/lib/firmware/$f" ] && { mkdir -p "$R/usr/lib/firmware.keep/$(dirname "$f")"; mv "$R/usr/lib/firmware/$f" "$R/usr/lib/firmware.keep/$f"; }
   done
   rm -rf "$R/usr/lib/firmware"; mv "$R/usr/lib/firmware.keep" "$R/usr/lib/firmware"
