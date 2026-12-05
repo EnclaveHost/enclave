@@ -1,6 +1,6 @@
 # A Linux host without a confidential processor
 
-Status (2026-12-05): **design, with stages 1 and 2 built as lab code and run on the NucBox. Nothing here is deployed. No relay admits the format,
+Status (2026-12-05): **design, with stages 1 and 2 built as lab code and run on the NucBox, and stage 3 started. Nothing here is deployed. No relay admits the format,
 and no machine is listed through it.** Asked for by Steven on 2026-12-04 so that the NucBox, which now boots Ubuntu,
 can be listed as a host again.
 
@@ -46,7 +46,7 @@ The exchange is the Windows node's (keys, a credential the relay mints for the e
 then the frame), with a domain of its own so neither format's quote verifies as the other.
 
     bound = "enclave-linux-host-bind-v1\n" || spki(44, Ed25519) || nonce(32) || sha256(statement)(32)
-    quote = TPM2_Quote(qualifying data sha256(bound), SHA-256 PCRs {0, 4, 7, 8, 9, 12, 13, 14})
+    quote = TPM2_Quote(qualifying data sha256(bound), SHA-256 PCRs {0, 4, 7, 8, 9, 12, 13, 14, 15})
 
 The relay's checks (`relay/linuxhost-verify.mjs`), every one fail-closed, with no development tier:
 
@@ -62,6 +62,8 @@ The relay's checks (`relay/linuxhost-verify.mjs`), every one fail-closed, with n
    additions) or 14 (shim's key list), and PCR 9 holds only the kernel's own records of the initrd and command
    line it was handed.
 8. The transport key signed the transcript.
+9. PCR 15 is the single extension of the host key the evidence names (stage 3, below): the firmware log never
+   touches PCR 15, and an image that made no key is refused.
 
 A pass says what the Windows node's pass says: technology `linux-tpm-host`, host not excluded, no TEE claim, scope
 "host attach only". It is not yet a tier a tenant can buy; that needs stages 2 to 4.
@@ -179,6 +181,43 @@ Ubuntu renamed (`libtss2-mu0`), so the build used a patched private copy of mkos
   defaults to a signed kernel when its boot loader runs with Secure Boot on (bare metal), so falling back to it
   does not stop at a refused kernel.
 
+## Stage 3, started: reports for the guests a host runs (2026-12-05)
+
+A tenant's guest needs something a verifier can check that says which image a host started for which deployment.
+On SEV-SNP the processor signs that; on a Windows Shield host the hypervisor's identity key does. Here the host
+image does, under a key tied to its boot:
+
+- **The host key.** At every boot the image's host service (`hostd.mjs`) makes an Ed25519 key in memory and
+  extends PCR 15 once with `sha256("enclave-linux-host-key-v1\n" || public key)`, after checking that PCR 15 was
+  empty. The attach quote covers PCR 15, so an admissible attach says: the measured image, in this boot, chose
+  this key. An extension cannot be undone, so nothing that runs later can make the quote name another key. If the
+  key cannot be bound, the boot offers none and signs nothing; the service is never restarted.
+- **The report** (`relay/linuxhost-report.mjs`, 240 bytes): the launch digest, the deployment, 64 bytes of the
+  guest's own, the host key's id and a guest SVN, signed by the host key.
+  `launch = sha256("enclave-linux-host-launch-v1\n" || sha256(kernel) || sha256(initrd) || sha256(command line))`.
+  The host hashes the bytes it boots; the guest says nothing about itself. The deployment is the host's word at
+  launch, as HOST_DATA is on SEV-SNP.
+- **How a guest gets it.** A virtio serial port named `enclave.report`: 64 bytes in, one report out. Which guest
+  is asking is which socket in the host service, never anything the guest sends.
+- **The verifier** (`network/linuxhost-vm-app.mjs`, the counterpart of `shield-vm-app.mjs`): a document
+  `linux-host-vm-v1` is accepted when its report is signed by the host key of an attach the caller authenticated
+  (the key is taken from that verdict and nowhere else), lists a launch digest of the app's version at that
+  entry's SVN or above, names the deployment asked about, and binds this connection's key and nonce.
+
+The gate, "a tenant VM's report verifies under the attached host's key and under no other boot's", holds on
+synthetic TPM worlds (`test/linuxhost-verify.test.mjs`, `test/linuxhost-report.test.mjs`) and in a VM rehearsal:
+the image's host service recorded its key, started a small test guest (`linux/host/lab-guest`) with the host's
+kernel, and `lab-guest-proof.mjs` judged the saved attach record, took the host key from it, verified the guest's
+report and matched its launch digest to the three files handed over. That rehearsal's TPM was software.
+
+Not built yet, and each is needed before a tenant can use this: the app image's own front asking for the report
+(`isolation/vmboot/front`, a third report source beside `sev-snp` and `shield`) and a boot wrapper for this
+platform; the catalog version format listing a Linux host launch (the verifier takes the list as an argument
+today, and the runtime id does not cover it); tenant images, disks and a network path arriving on a host that has
+no network driver yet; QEMU for tenants run unprivileged and confined; and the review stage 4 asks for. The host
+is not excluded: with no memory encryption, what a report proves is which image a measured host started, not that
+the host cannot read it.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).
@@ -190,7 +229,8 @@ Ubuntu renamed (`libtss2-mu0`), so the build used a patched private copy of mkos
    runs its GPU work as a guest.
 3. **Per-app evidence.** Each tenant guest needs a report a verifier can check, signed by a key the host image
    makes at boot and binds into the attach (the role the Windows hypervisor's identity key plays). Gate: a tenant
-   VM's report verifies under the attached host's key and under no other boot's.
+   VM's report verifies under the attached host's key and under no other boot's. Started (above): the gate holds
+   in tests and a VM rehearsal; the app image's front, the catalog format and real tenant launch are not built.
 4. **Admission.** The format in `relay/tunnel.js` behind its own switch, off by default; a published image list;
    the market policy and the site's badge; an independent review of stages 2 and 3, including a test that the
    owner's guest cannot read a tenant guest. Only then is a Linux host listed.

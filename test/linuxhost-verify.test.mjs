@@ -5,9 +5,11 @@
 //   run: node --test test/linuxhost-verify.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, createHash, sign as cryptoSign } from "node:crypto";
-import { verifyLinuxHostEvidence, linuxHostBinding, LINUXHOST_FORMAT, LINUXHOST_BIND_DOMAIN, LINUXHOST_QUOTE_PCRS, LINUXHOST_OMISSIONS } from "../relay/linuxhost-verify.mjs";
+import { randomBytes, createHash, sign as cryptoSign, generateKeyPairSync } from "node:crypto";
+import { verifyLinuxHostEvidence, linuxHostBinding, LINUXHOST_FORMAT, LINUXHOST_BIND_DOMAIN, LINUXHOST_QUOTE_PCRS, LINUXHOST_OMISSIONS, linuxHostKeyPcr } from "../relay/linuxhost-verify.mjs";
 import { hvNodeBinding } from "../relay/hvnode-verify.mjs";
+import { signLinuxHostReport, linuxHostLaunchDigest } from "../relay/linuxhost-report.mjs";
+import { verifyLinuxHostVmProof, linuxHostVmUserData, LINUXHOST_VM_FORMAT } from "../network/linuxhost-vm-app.mjs";
 import { haveOpenssl, tmpdir, makeVbsWorld, buildQuote } from "./fixtures/vbs-synthetic.mjs";
 import { linuxHostBinding as nodeBinding, parseToolOutput, LINUX_HOST_FORMAT, LINUX_HOST_BIND_DOMAIN } from "../linux/host/linuxhost-evidence.mjs";
 
@@ -44,16 +46,19 @@ function linuxLog({ secureBoot = 1, apps = [IMAGE], extra = [], kernelRecords = 
 
 const world = haveOpenssl ? makeVbsWorld(tmpdir("linuxhost-")) : null;
 // One attach as an honest host would send it; hooks bend one input each.
-function attach(w, { log = {}, quote = {}, statement = Buffer.from(JSON.stringify({ stated: true })), policy = {}, mutate = null, quotePcrs = null } = {}) {
+const HOSTKEY = randomBytes(32);   // stands for the image's Ed25519 public key of one boot
+function attach(w, { log = {}, quote = {}, statement = Buffer.from(JSON.stringify({ stated: true })), policy = {}, mutate = null, quotePcrs = null, session = false, hostKey = HOSTKEY, pcr15 = hostKey ? linuxHostKeyPcr(hostKey) : null } = {}) {
   const nonce = randomBytes(32), credential = randomBytes(32);
   const bound = linuxHostBinding(w.transport.spki, nonce, statement);
   const L = linuxLog(log);
+  if (pcr15 && !L.pcrs.has(15)) L.pcrs.set(15, pcr15);   // extended by the running image, so in the TPM and not in the firmware log
   const Q = buildQuote({ aikPriv: w.aik.privateKey, aikName: w.aik.name, pcrs: quotePcrs || L.pcrs, pcr0: w.pcr0, extraData: sha(bound), select: [...LINUXHOST_QUOTE_PCRS], ...quote });
   const evidence = { statement: b64(statement), signature: b64(cryptoSign(null, bound, w.transport.privateKey)), log: b64(L.log),
                      quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential),
-                     ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: w.pcr0.toString("hex") };
+                     ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: w.pcr0.toString("hex"), ...(hostKey ? { hostKey: b64(hostKey) } : {}) };
   const input = { evidence, nonce, transportKeySpki: w.transport.spki, expectedCredential: credential, mintedFor: { ekCert: w.ek.cert, aikName: w.aik.name } };
   if (mutate) mutate(input, { bound, L });
+  if (session) return input;
   return verifyLinuxHostEvidence(input, { ekRoots: w.ca.bundlePem, images: [IMAGE.toString("hex")], ...policy });
 }
 
@@ -128,3 +133,34 @@ test("the TPM, the credential and possession: each refuses alone", { skip: !have
   assert.ok(fails(attach(world, { mutate: (i) => { i.transportKeySpki = other.transport.spki; } }), /extraData == challenge|possession/), "another key cannot ride this quote");
   for (const junk of [null, {}, { evidence: "x" }]) assert.equal(verifyLinuxHostEvidence(junk || undefined, { images: [IMAGE.toString("hex")] }).admissible, false);
 });
+
+test("the host key: the quote must show PCR 15 as the one extension of the key the evidence names", { skip: !haveOpenssl }, () => {
+  const ok = attach(world);
+  assert.equal(ok.admissible, true); assert.equal(ok.boot.hostKey, HOSTKEY.toString("hex"));
+  assert.ok(fails(attach(world, { hostKey: null }), /host key/), "no host key named");
+  assert.equal(attach(world, { hostKey: null, pcr15: null }).admissible, false, "an image that made no key (PCR 15 untouched) is not admissible");
+  const other = randomBytes(32);
+  assert.ok(fails(attach(world, { hostKey: other, pcr15: linuxHostKeyPcr(HOSTKEY) }), /PCR digest/), "the evidence names a key the TPM did not record");
+  const twice = createHash("sha256").update(linuxHostKeyPcr(HOSTKEY)).update(createHash("sha256").update("enclave-linux-host-key-v1\n").update(other).digest()).digest();
+  assert.ok(fails(attach(world, { pcr15: twice }), /PCR digest/), "a second key extended after the first");
+  assert.ok(fails(attach(world, { log: { extra: [{ pcr: 15, type: EV_IPL }] } }), /host key/), "the firmware log itself extends PCR 15");
+  assert.ok(fails(attach(world, { mutate: (i) => { i.evidence.hostKey = b64(Buffer.alloc(31, 1)); } }), /host key/), "a key of the wrong length");
+});
+
+test("stage 3 gate: a guest's report verifies under the attached host's key and under no other boot's", { skip: !haveOpenssl }, () => {
+  const bootKey = () => { const k = generateKeyPairSync("ed25519"); return { privateKey: k.privateKey, publicKey: k.publicKey.export({ type: "spki", format: "der" }).subarray(-32) }; };
+  const thisBoot = bootKey(), otherBoot = bootKey();
+  const launchDigest = linuxHostLaunchDigest({ kernelSha256: sha("k"), initrdSha256: sha("i"), cmdlineSha256: sha("c") });
+  const deploymentId = "0x" + sha("a deployment").toString("hex"), spki = randomBytes(44), nonce = randomBytes(32);
+  const doc = (k) => ({ format: LINUXHOST_VM_FORMAT, report: signLinuxHostReport({ launch: launchDigest, deployment: Buffer.from(deploymentId.slice(2), "hex"), data: linuxHostVmUserData(spki, nonce) }, k.privateKey, k.publicKey).toString("base64") });
+  const policy = { ekRoots: world.ca.bundlePem, images: [IMAGE.toString("hex")] }, launch = [{ launchDigest: launchDigest.toString("hex"), guestSvn: 0 }];
+  const prove = (d, hostSession, p = policy) => verifyLinuxHostVmProof(d, spki, nonce, { deploymentId, launch, hostSession, policy: p });
+  const attached = attach(world, { session: true, hostKey: thisBoot.publicKey });
+  assert.deepEqual(prove(doc(thisBoot), attached), { ok: true, measurement: launchDigest.toString("hex"), guestSvn: 0 });
+  assert.match(prove(doc(otherBoot), attached).reason, /another boot/, "a report from another boot of any host");
+  assert.match(prove(doc(thisBoot), attach(world, { session: true, hostKey: otherBoot.publicKey })).reason, /another boot/, "this report against another boot's attach");
+  assert.match(prove(doc(thisBoot), attach(world, { session: true, hostKey: thisBoot.publicKey, log: { secureBoot: 0 } })).reason, /host boot verification failed/, "a host whose own boot is refused vouches for nothing");
+  assert.match(prove(doc(thisBoot), attached, { ekRoots: world.ca.bundlePem, images: [] }).reason, /admitted host images/);
+  assert.match(prove(doc(thisBoot), null).reason, /host session/);
+});
+

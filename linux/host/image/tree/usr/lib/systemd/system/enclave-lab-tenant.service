@@ -1,0 +1,14 @@
+[Unit]
+Description=Enclave host lab: one tenant guest and its report
+After=enclave-lab-selftest.service enclave-hostd.service
+Before=enclave-owner-guest.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/lib/enclave/lab-tenant.sh
+TimeoutStartSec=150
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

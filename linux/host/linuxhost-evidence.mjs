@@ -48,7 +48,9 @@ export async function buildLinuxHostFrame({ nonce, credentialBlob, secret, spki,
   const act = await tpm(`activate ${Buffer.from(credentialBlob).toString("hex")} ${Buffer.from(secret).toString("hex")}`);
   const q = await tpm(`quote ${sha256(bound).toString("hex")}`);
   const keys = await tpm("keys");
+  const hk = (await tpm("hostkey"))["host-key"];
   const evidence = {
+    ...(hk ? { hostKey: b64(fromHex(hk, "host key")) } : {}),
     proves: LINUX_HOST_PROVES,
     statement: b64(statementBytes),
     signature: b64(edSign(null, bound, privateKey)),

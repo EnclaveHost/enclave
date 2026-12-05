@@ -11,6 +11,7 @@ cp -a "$HERE/mkosi.conf" "$HERE/mkosi.postinst" "$HERE/mkosi.finalize" "$WORK/"
 mkdir -p "$WORK/mkosi.extra"; cp -a "$HERE/tree/." "$WORK/mkosi.extra/"
 install -D -m 755 "$HERE/../tpm-evidence.sh" "$WORK/mkosi.extra/usr/lib/enclave/tpm-evidence.sh"
 install -m 644 "$HERE/../linuxhost-evidence.mjs" "$HERE/../lab-agent.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"
+install -m 644 "$HERE/../../../relay/linuxhost-report.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"   # the host service signs with it
 # lab: the attach script and the verifier it judges with, laid out as in the source tree, for the self-test
 L="$WORK/mkosi.extra/usr/lib/enclave/lab"; mkdir -p "$L/linux/host" "$L/relay/fixtures"
 cp "$HERE/../lab-attach.mjs" "$HERE/../linuxhost-evidence.mjs" "$L/linux/host/"

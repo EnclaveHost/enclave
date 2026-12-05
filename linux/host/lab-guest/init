@@ -1,0 +1,20 @@
+#!/bin/busybox sh
+# The smallest tenant guest (LAB): asks the host for a report over the virtio port "enclave.report", with the 64
+# bytes named on its command line (enclave.data=128 hex digits), prints it on the console and switches off.
+/bin/busybox mkdir -p /dev /proc /sys
+/bin/busybox mount -t devtmpfs dev /dev; /bin/busybox mount -t proc proc /proc; /bin/busybox mount -t sysfs sys /sys
+export PATH=/bin; busybox --install -s /bin
+PORT=; i=0
+while [ -z "$PORT" ] && [ $i -lt 20 ]; do
+  for p in /sys/class/virtio-ports/*; do [ "$(cat "$p/name" 2>/dev/null)" = enclave.report ] && PORT=/dev/${p##*/}; done
+  [ -n "$PORT" ] || { sleep 1; i=$((i + 1)); }
+done
+D=$(sed -n 's/.*enclave\.data=\([0-9a-f]\{128\}\).*/\1/p' /proc/cmdline)
+if [ -z "$PORT" ] || [ -z "$D" ]; then echo "ENCLAVE-ERROR no report port or no enclave.data" > /dev/console; poweroff -f; fi
+E=; i=1; while [ $i -lt 128 ]; do E="$E\\x$(echo "$D" | cut -c$i-$((i + 1)))"; i=$((i + 2)); done
+exec 3<>"$PORT"
+printf "$E" >&3
+R=$(dd bs=1 count=240 <&3 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+echo "ENCLAVE-REPORT $R" > /dev/console
+sleep 1
+poweroff -f

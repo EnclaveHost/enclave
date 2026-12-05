@@ -40,7 +40,14 @@ export const LINUXHOST_TIER = "linux-host";
 export const LINUXHOST_MAX_STATEMENT_BYTES = 16 * 1024;
 export const LINUXHOST_OMISSIONS = Object.freeze(["platform-firmware-unpinned", "option-roms-unpinned"]);
 export const LINUXHOST_SCOPE = "host attach only: a host-attested boot image; never tenant capacity, never an isolation or TEE label";
-export const LINUXHOST_QUOTE_PCRS = Object.freeze([0, 4, 7, 8, 9, 12, 13, 14]);
+export const LINUXHOST_QUOTE_PCRS = Object.freeze([0, 4, 7, 8, 9, 12, 13, 14, 15]);
+// The host key (stage 3): an Ed25519 key the host image makes in memory at every boot, the key its reports for the
+// guests it runs are signed with (relay/linuxhost-report.mjs). The image extends PCR 15 once, with
+// sha256("enclave-linux-host-key-v1\n" || the 32-byte public key), before anything else can, and the firmware never
+// touches PCR 15. So a quote in which PCR 15 is exactly that one extension says: the measured image, in this boot,
+// chose this key. Extensions cannot be undone, so nothing that runs later can make the quote name another key.
+export const LINUXHOST_KEY_PCR = 15, LINUXHOST_KEY_DOMAIN = "enclave-linux-host-key-v1\n";
+export const linuxHostKeyPcr = (publicKey) => createHash("sha256").update(Buffer.alloc(32)).update(createHash("sha256").update(LINUXHOST_KEY_DOMAIN).update(publicKey).digest()).digest();
 export const LINUXHOST_REPLAYED_PCRS = Object.freeze([4, 7, 8, 9, 12, 13, 14]);
 // PCRs that must hold no event at all: 8 is a boot loader's (GRUB commands), 14 is shim's MOK list,
 // 12 and 13 are systemd-stub's command line override, credentials and extension images
@@ -156,6 +163,7 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
 
   // ---- 4. the quote
   let quote = null, pcr0Hex = null;
+  const hostKey = (() => { const k = buf(ev.hostKey, 64); return k && k.length === 32 ? k : null; })();
   const selName = `{${LINUXHOST_QUOTE_PCRS.join(",")}}`;
   {
     const attestRaw = buf(ev.quote && ev.quote.attest, VBS_MAX_ATTEST_BYTES), sigRaw = buf(ev.quote && ev.quote.sig, VBS_MAX_SIG_BYTES);
@@ -173,7 +181,7 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
       pcr0Hex = typeof ev.pcr0 === "string" && /^[0-9a-fA-F]{64}$/.test(ev.pcr0) ? ev.pcr0.toLowerCase() : null;
       if (pcrs && exact) {
         // a PCR the log never extends is all zeros in the TPM; the quote must agree, so an unlogged extension refuses
-        const parts = [...sel].sort((a, b) => a - b).map((p) => (p === 0 ? (pcr0Hex ? Buffer.from(pcr0Hex, "hex") : null) : pcrs.get(p) || ZERO));
+        const parts = [...sel].sort((a, b) => a - b).map((p) => (p === 0 ? (pcr0Hex ? Buffer.from(pcr0Hex, "hex") : null) : p === LINUXHOST_KEY_PCR && hostKey && !pcrs.has(p) ? linuxHostKeyPcr(hostKey) : pcrs.get(p) || ZERO));
         check("4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)", parts.every(Boolean) && eq(sha256(...parts), quote.pcrDigest), parts.every(Boolean) ? "" : "evidence.pcr0 missing");
       } else skip("4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)", pcrs ? "selection unusable" : "log did not replay");
     } else for (const n of ["4 quote: extraData == challenge", `4 quote: PCR selection is exactly the SHA-256 bank over ${selName}`, "4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)"]) skip(n, "quote did not parse");
@@ -207,6 +215,10 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
     for (const p of LINUXHOST_EMPTY_PCRS) skip(`5 log: nothing measured into PCR ${p}`, "log unusable");
   }
 
+  // ---- 6. the host key: the one thing on PCR 15 (the quote's PCR digest above already used the value it implies)
+  check("6 host key: the image's key for this boot is the one extension of PCR 15", !!hostKey && !!events && !events.some((e) => e.pcr === LINUXHOST_KEY_PCR),
+        !hostKey ? "evidence names no host key (32 bytes, Ed25519)" : !events ? "log unusable" : events.some((e) => e.pcr === LINUXHOST_KEY_PCR) ? "the firmware log extends PCR 15" : "");
+
   // ---- 8. possession: the transport key signed OUR transcript
   {
     const sig = buf(ev.signature, 128);
@@ -225,6 +237,6 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
            measurement: null, omissions: [...LINUXHOST_OMISSIONS], reasons, checks, warnings,
            boot: ok ? { image, secureBoot, resetCount: quote ? quote.clockInfo.resetCount : null, pcr0: pcr0Hex,
                         pcrs: Object.fromEntries(LINUXHOST_REPLAYED_PCRS.map((p) => [p, hexOf(pcrs.get(p) || ZERO)])),
-                        ekCertSha256: ekDer ? hexOf(sha256(ekDer)) : null, akName: aikName ? hexOf(aikName) : null } : null,
+                        ekCertSha256: ekDer ? hexOf(sha256(ekDer)) : null, akName: aikName ? hexOf(aikName) : null, hostKey: hostKey ? hexOf(hostKey) : null } : null,
            hostStatement };
 }

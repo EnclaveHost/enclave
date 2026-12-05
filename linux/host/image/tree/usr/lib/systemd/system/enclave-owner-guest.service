@@ -1,6 +1,6 @@
 [Unit]
 Description=Enclave host: the machine owner's own system as a guest
-After=basic.target enclave-lab-selftest.service
+After=basic.target enclave-lab-selftest.service enclave-lab-tenant.service
 
 [Service]
 Type=exec

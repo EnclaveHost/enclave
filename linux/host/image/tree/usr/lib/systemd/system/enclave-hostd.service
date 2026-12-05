@@ -1,0 +1,14 @@
+[Unit]
+Description=Enclave host service (lab: the boot's host key, tenant guests and their reports)
+After=basic.target
+Before=enclave-lab-selftest.service enclave-owner-guest.service
+
+[Service]
+ExecStart=/usr/bin/node /usr/lib/enclave/hostd.mjs
+# never restarted: a second host key could not be recorded in this boot
+Restart=no
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

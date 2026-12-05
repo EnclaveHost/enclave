@@ -33,6 +33,7 @@ mmd -i "$D@@1M" ::/EFI ::/EFI/BOOT ::/EFI/enclave
 mcopy -i "$D@@1M" "$IMG" ::/EFI/BOOT/BOOTX64.EFI
 [ -f "$ST/owner-guest.conf" ] && mcopy -i "$D@@1M" "$ST/owner-guest.conf" ::/EFI/enclave/
 if [ -d "$ST/lab" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab; for f in "$ST"/lab/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/; done; fi
+if [ -d "$ST/lab/tenant" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab/tenant; for f in "$ST"/lab/tenant/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/tenant/; done; fi
 swtpm socket --tpm2 --tpmstate dir="$ST/tpm" --ctrl type=unixio,path="$ST/swtpm.sock" --daemon --pid file="$ST/swtpm.pid"
 # VM_REHEARSE_OWNER=1 gives the VM what the owner guest needs, to rehearse it: an emulated IOMMU, the disk as an
 # NVMe controller and a USB controller (all three get handed to the inner guest), and more memory.

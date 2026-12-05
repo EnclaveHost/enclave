@@ -1,6 +1,6 @@
 [Unit]
 Description=Enclave host image self-test (lab: one attach exchange judged on the machine itself)
-After=basic.target enclave-host-agent.service
+After=basic.target enclave-host-agent.service enclave-hostd.service
 
 [Service]
 Type=oneshot
