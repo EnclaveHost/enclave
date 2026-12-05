@@ -324,6 +324,13 @@ only when all of these exist:
    host's own log cannot be read from outside it, so the refusal itself was not seen; the paymaster's record
    was read from the chain. The paymaster's owner can clear it with `forgetHardware(hardwareId)`; the lease
    service retries by itself, at most every thirty minutes.
+   Cleared and registered the same evening: the owner sent `forgetHardware` from the governance wallet (block
+   66564856), and at its next attempt the host registered `https://api.enclave.host/t/nucbox-linux` through the
+   paymaster to its own key, with no funds on that key. The relay's row is owner-only with that operator. So
+   the operator-signed attach, the sponsorship route and the host's own registration have now run for real.
+   Found by it: the row serves deployments owned by the operator key alone, and that key is an identity that
+   owns nothing. The Shield host on Windows solves this with hosting delegations from the owners it serves
+   (`relay/host-delegation.mjs`); this host was written to take none. It needs them, as Shield has them.
 2. The lease loop: scan the ledger, claim, renew, release, prove. Today that is `supervisor.js` for Linux hosts
    and `windows/node/host.mjs` for the Shield host; neither knows this host type.
    Written and tested as `network/linuxhost-lease-loop.mjs` (`LinuxHostLeases`) over `windows/node/chain.mjs`,
