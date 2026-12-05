@@ -311,6 +311,12 @@ only when all of these exist:
 1. An operator key on the host (the owner's, from the boot partition), a registry entry and gas: the owner's.
 2. The lease loop: scan the ledger, claim, renew, release, prove. Today that is `supervisor.js` for Linux hosts
    and `windows/node/host.mjs` for the Shield host; neither knows this host type.
+   Written and tested as `network/linuxhost-lease-loop.mjs` (`LinuxHostLeases`) over `windows/node/chain.mjs`,
+   which has nothing of Windows in it. It takes a deployment only when its options say
+   `{"isolation":{"require":"linux-host-vm"}}` in so many words (an absent requirement is not consent), in
+   owner-only scope unless the operator chose the market, for a version that lists a Linux host launch, and it
+   gives a lease back at once when the guest does not start or ends. Tested against a stand-in ledger with the
+   real claim policy; never run against the chain, and not in the host image.
 3. The image: fetch by manifest (`rpc/snp/image-fetch.mjs` reads the same artifact names the Linux host wrapper
    writes), check the launch digest against the version's `linuxHost.launch`, start it through the host service.
    Written and tested as `network/linuxhost-app-runner.mjs` (`runLinuxHostApp`): nothing is fetched by a boot that

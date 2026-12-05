@@ -1,0 +1,134 @@
+// A Linux host's lease loop (docs/design/linux-shield-host.md, item 2 of "Hosting apps"; LAB): find work on the
+// ledger this host may take, claim it, start it (linuxhost-app-runner.mjs), keep the lease while the guest runs, prove
+// the time, and give the lease back when the guest is gone. The chain is windows/node/chain.mjs, unchanged: it has
+// nothing of Windows in it, and it is passed in so this file decides policy and nothing else.
+//
+// What this host takes, all of it required:
+//   the opt-in    the deployment's options say {"isolation":{"require":"linux-host-vm"}} in so many words. An absent
+//                 requirement is NOT consent: this host is attested but does not exclude its owner, and a tenant
+//                 runs here only by asking for exactly that. No TEE flag may be set.
+//   the scope     "owner-only" unless the operator set "market": then public deployments, still only with the opt-in.
+//   the version   a whole-VM version that lists a Linux host launch (linuxHostPlan), nothing else.
+//   the ledger    claimableBy, asked last, before the one transaction that costs gas.
+// What it never does: start a guest it holds no lease for, or keep a lease for a guest that is not running.
+//
+// For the network agent a running app leaves <stateDir>/<id>.route.json {deploymentId, appRef, port}, the shape the
+// SNP whole-VM manager leaves; it is removed before the lease is given back.
+import fs from 'node:fs';
+import path from 'node:path';
+import { linuxHostPlan, guestNameFor } from './linuxhost-app-runner.mjs';
+
+export const LINUXHOST_BACKEND = 'linux-host-vm';
+const ZERO = /^0x0*$/;
+
+/** Why this deployment's options do not ask for a Linux host, or null. `raw` is the ledger's options field. */
+export function linuxHostOptInRefusal(raw) {
+  let o; try { o = JSON.parse(String(raw || '').trim() || 'null'); } catch { return 'its options are not readable JSON'; }
+  const iso = o && typeof o === 'object' && !Array.isArray(o) ? o.isolation : null;
+  if (!iso || typeof iso !== 'object' || Array.isArray(iso) || iso.require !== LINUXHOST_BACKEND)
+    return `it does not ask for this kind of host (its options must say {"isolation":{"require":"${LINUXHOST_BACKEND}"}})`;
+  if (iso.cpuTee === true || iso.gpuTee === true) return 'it requires a TEE, and this host has none';
+  return null;
+}
+
+export class LinuxHostLeases {
+  /**
+   * chain: windows/node/chain.mjs (or a stand-in with the same functions)   enclaveId: this host's registry id
+   * run({deploymentId, versionConfig, frontPort}) -> runLinuxHostApp's result   hostd(op, name) -> the host service
+   * owners: addresses served in owner-only scope   slots: guests at once   portBase: first loopback front port
+   */
+  constructor({ chain, enclaveId, run, hostd, stateDir, owners = [], scope = 'owner-only', slots = 1, portBase = 18443, retryMs = 15 * 60_000, renewFallbackMs = 120_000, now = Date.now, log = () => {} }) {
+    if (!chain || !/^0x[0-9a-f]{64}$/.test(enclaveId || '') || typeof run !== 'function' || typeof hostd !== 'function' || !stateDir) throw new Error('the chain, this host\'s id, the runner, the host service and a state directory are required');
+    if (!['owner-only', 'market'].includes(scope)) throw new Error('scope is owner-only or market');
+    Object.assign(this, { chain, enclaveId, run, hostd, stateDir, scope, slots, portBase, retryMs, renewFallbackMs, now, log });
+    this.owners = new Set(owners.map((a) => String(a).toLowerCase()));
+    this.apps = new Map();      // id -> { name, port, appRef, since }
+    this.refused = new Map();   // id -> { reason, until }: not asked again before `until`
+    this.busy = false;
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  }
+  #routeFile(id) { return path.join(this.stateDir, id + '.route.json'); }
+  #refuse(id, reason) { this.refused.set(id, { reason, until: this.now() + this.retryMs }); this.log(`${id.slice(0, 10)}: ${reason}`); return reason; }
+  #mine(d) { return String(d.runner || '').toLowerCase() === this.enclaveId && Number(d.leaseUntil) * 1000 > this.now(); }
+  #port() { const used = new Set([...this.apps.values()].map((a) => a.port)); for (let p = this.portBase; ; p++) if (!used.has(p)) return p; }
+
+  /** Why this host does not take `d` now, or null. Reads the catalog; sends nothing. -> { refusal } | { version } */
+  async consider(d) {
+    const optIn = linuxHostOptInRefusal(d.configCid); if (optIn) return { refusal: optIn };
+    const owned = this.owners.has(String(d.owner || '').toLowerCase());
+    if (this.scope === 'owner-only' ? !owned : !owned && !d.isPublic) return { refusal: 'this host does not serve its owner' };
+    let version; try { version = await this.chain.resolveAppRef(d.appRef); } catch (e) { return { refusal: 'its app version could not be read: ' + e.message }; }
+    try { linuxHostPlan(String(version?.config ?? '')); } catch (e) { return { refusal: e.message }; }
+    const policy = this.chain.claimPolicy(d, { ownerAllow: this.owners, enclaveId: this.enclaveId, scope: this.scope, version, isolationBackend: LINUXHOST_BACKEND, listedAt: 0, privateOk: false, features: null });
+    if (policy) return { refusal: policy };
+    return { version };
+  }
+
+  /** One pass over the ledger: adopt nothing, claim and start what this host may take, up to its slots. */
+  async tick() {
+    if (this.busy) return; this.busy = true;
+    try {
+      const rows = await this.chain.allDeployments();
+      for (const d of rows) {
+        const id = String(d.id).toLowerCase();
+        if (this.apps.has(id) || !d.active) continue;
+        if (this.apps.size >= this.slots) break;
+        const held = this.#mine(d);
+        if (!held && d.runner && !ZERO.test(String(d.runner)) && Number(d.leaseUntil) * 1000 > this.now()) continue;   // another host's
+        const r = this.refused.get(id); if (r && r.until > this.now() && !held) continue;
+        const { refusal, version } = await this.consider(d);
+        if (refusal) { this.#refuse(id, refusal); if (held) await this.#release(id, 'held from before, and no longer taken'); continue; }
+        if (!held) {
+          if (!await this.chain.claimableBy(id, this.enclaveId)) { this.#refuse(id, 'the ledger will not let this host claim it'); continue; }
+          try { await this.chain.claimDeployment(id, this.enclaveId); } catch (e) { this.#refuse(id, 'the claim failed: ' + String(e.shortMessage || e.message).slice(0, 160)); continue; }
+          this.log(`${id.slice(0, 10)}: claimed`);
+        }
+        await this.#start(id, d, version);
+      }
+    } finally { this.busy = false; }
+  }
+  async #start(id, d, version) {
+    const port = this.#port();
+    try {
+      const r = await this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port });
+      this.apps.set(id, { name: r.name, port, appRef: d.appRef, since: this.now() });
+      fs.writeFileSync(this.#routeFile(id), JSON.stringify({ deploymentId: id, appRef: d.appRef, port }) + '\n', { mode: 0o600 });
+      this.log(`${id.slice(0, 10)}: running as ${r.name}, front on ${port}`);
+    } catch (e) {
+      // a lease for a guest that is not running is given back at once: the tenant's money is not held for nothing
+      this.#refuse(id, 'it did not start: ' + String(e.message).slice(0, 200));
+      await this.#release(id, 'the guest did not start');
+    }
+  }
+  async #release(id, why) {
+    const a = this.apps.get(id); this.apps.delete(id);
+    fs.rmSync(this.#routeFile(id), { force: true });
+    try { await this.hostd('stop', a?.name || guestNameFor(id)); } catch { /* gone */ }
+    try { await this.chain.releaseDeployment(id); this.log(`${id.slice(0, 10)}: released (${why})`); }
+    catch (e) { this.log(`${id.slice(0, 10)}: release failed (${String(e.shortMessage || e.message).slice(0, 120)}); the lease lapses by itself`); }
+  }
+
+  /** Keep the leases of guests that still run; give back those of guests that do not, or that the ledger ended. */
+  async renewDue() {
+    if (!this.apps.size) return;
+    const list = await this.hostd('list'), running = new Set((list?.guests || []).map((g) => g.name));
+    for (const [id, a] of [...this.apps]) {
+      if (!running.has(a.name)) { await this.#release(id, 'the guest ended'); continue; }
+      let d; try { d = await this.chain.readDeployment(id); } catch { continue; }
+      if (!d.active || !this.#mine(d)) { await this.#release(id, 'the ledger ended the lease'); continue; }
+      if (linuxHostOptInRefusal(d.configCid) || d.appRef !== a.appRef) { await this.#release(id, 'the deployment changed'); continue; }
+      const lead = await this.chain.renewLeadMs(id, this.renewFallbackMs);
+      if (Number(d.leaseUntil) * 1000 - this.now() > lead) continue;
+      try { await this.chain.renewDeployment(id, { gate: () => (this.apps.has(id) ? null : 'the guest is gone') }); }
+      catch (e) { this.log(`${id.slice(0, 10)}: renewal failed: ${String(e.shortMessage || e.message).slice(0, 160)}`); }
+    }
+  }
+
+  /** Proof of time for every guest the host service still shows. */
+  async prove() {
+    if (!this.apps.size) return [];
+    const list = await this.hostd('list'), running = new Set((list?.guests || []).map((g) => g.name));
+    const items = [...this.apps].filter(([, a]) => running.has(a.name)).map(([id]) => ({ id, enclaveId: this.enclaveId, upto: Math.floor(this.now() / 1000) }));
+    return items.length ? this.chain.checkpointBatch(items) : [];
+  }
+}
