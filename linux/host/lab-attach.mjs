@@ -2,6 +2,10 @@
 // relay: it draws the nonce, mints the credential, and judges the frame with relay/linuxhost-verify.mjs. LAB ONLY: it
 // talks to no relay and admits nothing. The TPM tool runs on the host named by --ssh (as root, through sudo), or here.
 //   node linux/host/lab-attach.mjs [--ssh HOST] [--tool PATH_ON_HOST] [--image SHA256]... [--save FRAME.json]
+//   node linux/host/lab-attach.mjs --agent http://HOST:PORT [--roots LAB_CA.pem] [--image SHA256]...
+// --agent talks to the host image's own lab agent (linux/host/lab-agent.mjs): nobody can log in to that image, so it
+// builds the frame itself and holds the transport key. --roots replaces the pinned TPM roots, for a software TPM whose
+// certificate a lab CA issued; such a TPM still fails the on-die check, so it can never come out admissible.
 // Prints every check and exits 0 only when the evidence is admissible under the given image list.
 import { execFileSync } from "node:child_process";
 import { randomBytes, generateKeyPairSync } from "node:crypto";
@@ -20,20 +24,25 @@ const run = (argv) => execFileSync(ssh ? "ssh" : argv[0], ssh ? ["-oBatchMode=ye
 const tpm = async (cmd) => { if (!/^[a-z]+( [0-9a-f]+)*$/.test(cmd)) throw new Error("bad TPM command"); return parseToolOutput(run(["sudo", "-n", "sh", tool, ...cmd.split(" ")]).toString("utf8")); };
 const readLog = (p) => { if (!/^\/sys\/kernel\/security\/[a-z0-9/_]+$/.test(p)) throw new Error("unexpected log path"); return run(["sudo", "-n", "cat", p]); };
 
+const agent = opt("--agent");
+const post = async (path, body = {}) => { const r = await fetch(new URL(path, agent), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); const j = await r.json(); if (!r.ok) throw new Error(`agent ${path}: ${j.error || r.status}`); return j; };
 const transport = generateKeyPairSync("ed25519");
-const spki = transport.publicKey.export({ type: "spki", format: "der" });
+let spki = transport.publicKey.export({ type: "spki", format: "der" });
 const nonce = randomBytes(32);
 // round 1: the keys, and a credential only that TPM can recover
-const keys = await linuxHostKeys(tpm);
+const keys = agent ? await post("/keys") : await linuxHostKeys(tpm);
 const ekCert = Buffer.from(keys.ek, "base64"), aikName = tpmNameOf(Buffer.from(keys.aikPub, "base64"));
 if (!aikName.equals(Buffer.from(keys.aikName, "base64"))) throw new Error("aikName is not 0x000B || sha256(aikPub)");
 const credential = randomBytes(32);
 const { credentialBlob, secret } = makeCredential(ekPublicFrom(ekCert), aikName, credential);
 // round 2: the frame, judged as the relay would
-const frame = await buildLinuxHostFrame({ nonce, credentialBlob, secret, spki, privateKey: transport.privateKey, tpm, readLog, statement: { stated: true, lab: true } });
+const frame = agent ? await post("/attest", { nonce: nonce.toString("base64"), credentialBlob: credentialBlob.toString("base64"), secret: secret.toString("base64") })
+                    : await buildLinuxHostFrame({ nonce, credentialBlob, secret, spki, privateKey: transport.privateKey, tpm, readLog, statement: { stated: true, lab: true } });
+if (agent) spki = Buffer.from(frame.rad.transportKey, "base64");   // the image's own key: the quote and the signature must both name it
 if (opt("--save")) fs.writeFileSync(opt("--save"), JSON.stringify({ frame, nonce: nonce.toString("hex"), credential: credential.toString("hex"), aikName: aikName.toString("hex") }));
 const res = verifyLinuxHostEvidence({ evidence: JSON.parse(Buffer.from(frame.rad.body, "base64").toString("utf8")), nonce, transportKeySpki: spki, expectedCredential: credential, mintedFor: { ekCert, aikName } },
-                                    { ekRoots: fs.readFileSync(VBS_DEFAULT_EK_ROOTS, "utf8"), images: all("--image") });
+                                    { ekRoots: fs.readFileSync(opt("--roots") || VBS_DEFAULT_EK_ROOTS, "utf8"), images: all("--image") });
+if (res.boot === null) { const m = res.checks.find((c) => /listed image/.test(c.name)); if (m && /is not listed/.test(m.detail)) console.log(`note   the booted image's digest: ${m.detail.replace(/^image | is not listed$/g, "")}`); }
 for (const c of res.checks) console.log(`${c.ok ? "pass  " : c.skipped ? "skip  " : "REFUSE"} ${c.name}${c.detail ? `  [${c.detail}]` : ""}`);
 for (const w of res.warnings) console.log(`warn   ${w}`);
 console.log(res.admissible ? `ADMISSIBLE as ${res.tier} (${res.scope})` : `NOT ADMISSIBLE: ${res.reasons.length} check(s) refused`);

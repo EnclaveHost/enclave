@@ -21,8 +21,10 @@ mkdir -p "$D"; chmod 700 "$D"; cd "$D"
 keys() {
   [ -s ek.ctx ] || tpm2_createek -c ek.ctx -G rsa -u ek.pub >/dev/null
   [ -s ak.ctx ] || tpm2_createak -C ek.ctx -c ak.ctx -G rsa -g sha256 -s rsassa -u ak.tpmt -f tpmt -n ak.name >/dev/null
-  # an on-die firmware TPM keeps no certificate in NV: the maker's service issues it for this EK
-  [ -s ek.crt ] || tpm2_getekcertificate -u ek.pub -o ek.crt >/dev/null 2>&1
+  # the RSA endorsement certificate: from the TPM's own storage when it keeps one (index 0x01c00002), else from the
+  # maker's service, which issues it for this EK (an AMD firmware TPM keeps none)
+  [ -s ek.crt ] || tpm2_nvread -o ek.crt 0x1c00002 >/dev/null 2>&1 || rm -f ek.crt
+  [ -s ek.crt ] || tpm2_getekcertificate -u ek.pub -o ek.crt >/dev/null 2>ek.err || { echo "no endorsement certificate: $(tail -c 200 ek.err)" >&2; rm -f ek.crt; exit 1; }
 }
 case "$1" in
   keys) keys; echo "ek-cert $(hex ek.crt)"; echo "aik-pub $(hex ak.tpmt)"; echo "aik-name $(hex ak.name)";;

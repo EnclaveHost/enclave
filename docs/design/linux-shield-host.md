@@ -1,6 +1,6 @@
 # A Linux host without a confidential processor
 
-Status (2026-12-04): **design, with stage 1 built as lab code. Nothing here is deployed. No relay admits the format,
+Status (2026-12-05): **design, with stage 1 and the first half of stage 2 built as lab code. Nothing here is deployed. No relay admits the format,
 and no machine is listed through it.** Asked for by Steven on 2026-12-04 so that the NucBox, which now boots Ubuntu,
 can be listed as a host again.
 
@@ -85,6 +85,33 @@ Run against the NucBox (AMD Ryzen 9 8945HS, firmware TPM, Ubuntu 24.04, 2026-12-
   log shows shim (PCR 14), GRUB's commands (PCR 8) and GRUB's files (PCR 9) between firmware and kernel.
 
 So the hardware can carry the proof, and the verifier tells an ordinary Ubuntu boot from the boot it wants.
+
+## What was built and run (stage 2, first half: the image in a VM)
+
+- `linux/host/image/`: the host image as an mkosi build (Ubuntu noble): one unified kernel image signed for Secure
+  Boot, an erofs root under dm-verity whose root hash is in the image's embedded command line, no getty, no
+  emergency or rescue shell, root locked, kernel lockdown and module signature enforcement on. `build.sh` builds it
+  and prints the digest a relay would list (`image-digest.py`); `run-vm.sh` boots it in QEMU with Secure Boot on,
+  only the lab certificate trusted, and a software TPM.
+- `linux/host/lab-agent.mjs`: the attach exchange served from inside the image, since nobody can log in to it.
+
+Built on the NucBox and booted there in a VM (2026-12-05):
+
+- The image boots: firmware verifies the signature, the kernel reports Secure Boot and lockdown, the verified root
+  mounts, the agent answers. The console shows no login prompt.
+- The attach passes every boot check with the image's digest listed, and refuses with no digest or another digest
+  listed. The digest firmware measured into PCR 4 equals the one computed from the built file.
+- The one refusal left is the right one: the VM's TPM is software, and the format wants an on-die firmware TPM.
+  (The lab run swaps the pinned roots for the software TPM's own lab authority; the maker check still refuses.)
+- The provisional point about PCR 12 is settled for this systemd (255): the stub records nothing there for an
+  embedded command line, so rule 7 stands as written. PCR 9 held only the kernel's own records.
+
+What this half does not show: the image on real hardware (it needs the lab certificate enrolled in the NucBox's
+firmware, Secure Boot turned on, and a reboot, all at the machine); the owner's Ubuntu as a guest with the PCIe
+switch and five cards passed through; and reproducibility, since two builds of one source were not compared. The
+image is far larger than it should be (about 425 MB, nearly all of it firmware files in the initrd) and carries
+QEMU but starts no guest yet. Build notes: mkosi 20.2 on noble must run as root, needs `bootctl` on its search
+path, and names a package Ubuntu renamed (`libtss2-mu0`), so the build used a patched private copy of mkosi.
 
 ## Stages
 

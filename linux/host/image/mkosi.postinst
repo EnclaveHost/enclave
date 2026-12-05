@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs at build time against the image's tree ($BUILDROOT), never against the build machine: nobody logs in to this
+# system. Refuses to run without a build root so a stray call cannot edit the machine it runs on.
+set -eu
+R=${BUILDROOT:?mkosi sets BUILDROOT}
+[ "$R" != / ]
+# root has no usable password (locked), and no other account can log in
+sed -i 's|^root:[^:]*:|root:!*:|' "$R/etc/shadow"
+grep -q '^root:!\*:' "$R/etc/shadow"
+mkdir -p "$R/etc/systemd/system"
+for u in getty@.service serial-getty@.service console-getty.service container-getty@.service getty.target \
+         emergency.service rescue.service debug-shell.service systemd-ask-password-console.path systemd-ask-password-wall.path; do
+  ln -sf /dev/null "$R/etc/systemd/system/$u"
+done
+systemctl --root="$R" enable systemd-networkd.service systemd-resolved.service enclave-host-agent.service
+# the root is read-only and verified: state lives in memory
+printf 'tmpfs /var tmpfs mode=0755,nosuid,nodev 0 0\ntmpfs /tmp tmpfs mode=1777,nosuid,nodev 0 0\n' > "$R/etc/fstab"

@@ -1,0 +1,13 @@
+[Unit]
+Description=Enclave host agent (lab: answers the attach exchange)
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Environment=ENCLAVE_TPM_DIR=/run/enclave-tpm
+ExecStart=/usr/bin/node /usr/lib/enclave/lab-agent.mjs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
