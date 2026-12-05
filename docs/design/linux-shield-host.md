@@ -315,6 +315,15 @@ only when all of these exist:
    endpoint the registry does not know through the relay's paymaster route, signed by the transport key of this
    boot's attach, and never sends a registration it would pay for. Leases are app-funded when the owner's
    `leased.env` carries the lease gas settings the other hosts use. None of this has run against the relay.
+   Live since 2026-12-05 20:11Z: host image d10a1876 is signed, installed and listed; hosting is on in the
+   NucBox's settings; the host made its operator key (0x49e6ef02…ca1b) and left the address beside it; the live
+   relay carries the operator rule, the Shield rule and the sponsorship change, lists that operator, and the
+   host attaches. **It is not registered.** The paymaster sponsors each TPM once, and this machine's TPM
+   (hardware id 0x86b95e8a766bd60a62c0f2a710a943f38be29c6f8558b87ebbd1e138823d4717) was sponsored before, when the
+   same machine registered as the Windows Shield host; `hardwareSponsored` names that earlier operator. The
+   host's own log cannot be read from outside it, so the refusal itself was not seen; the paymaster's record
+   was read from the chain. The paymaster's owner can clear it with `forgetHardware(hardwareId)`; the lease
+   service retries by itself, at most every thirty minutes.
 2. The lease loop: scan the ledger, claim, renew, release, prove. Today that is `supervisor.js` for Linux hosts
    and `windows/node/host.mjs` for the Shield host; neither knows this host type.
    Written and tested as `network/linuxhost-lease-loop.mjs` (`LinuxHostLeases`) over `windows/node/chain.mjs`,
