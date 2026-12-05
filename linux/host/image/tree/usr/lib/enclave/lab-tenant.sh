@@ -32,7 +32,7 @@ else
 fi
 node /usr/lib/enclave/hostctl.mjs stop lab >/dev/null 2>&1
 if esp_mount "$F" rw; then
-  { echo "$R"; echo "$FRONT"; grep -a "ENCLAVE-" "$G/console.log" 2>/dev/null | tr -d '\r' | tail -n 5; echo "== console (end)"; tail -n 25 "$G/console.log" 2>/dev/null | tr -d '\r'; } > "$ESP_MNT/EFI/enclave/lab/tenant-result.txt"
+  { echo "$R"; echo "$FRONT"; grep -a "ENCLAVE-" "$G/console.log" 2>/dev/null | tr -d '\r' | tail -n 5; echo "== console (end)"; tail -n 25 "$G/console.log" 2>/dev/null | tr -d '\r'; echo "== host service"; journalctl -u enclave-hostd -b --no-pager -n 25 2>/dev/null | cut -c1-300; } > "$ESP_MNT/EFI/enclave/lab/tenant-result.txt"
   [ -s "$G/front.json" ] && cp "$G/front.json" "$ESP_MNT/EFI/enclave/lab/tenant-front.json"
   sync; umount "$ESP_MNT"
 fi

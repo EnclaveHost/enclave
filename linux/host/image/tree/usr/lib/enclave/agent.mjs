@@ -1,0 +1,92 @@
+// /usr/lib/enclave/agent.mjs - the host's connection to a relay (LAB until a relay admits this host type). It opens
+// the relay's tunnel, proves this boot through the TPM ("linux-tpm-host/v1": the keys round, then the quote over
+// the firmware log bound to the relay's nonce and to this process's transport key), and then answers the relay's
+// requests. What a relay learns is what the attach proves: which host image firmware started, with Secure Boot on,
+// and the boot's host key. It is a host; nothing here claims the host cannot read its guests.
+//
+// The relay and the name are the owner's choice and are not measured (EFI/enclave/host.conf on the boot
+// partition: relay=wss://HOST[:PORT]/PATH and name=NAME; ws:// is taken too, for a relay on the owner's own network). Neither can make the attach say anything the TPM did not
+// sign; a relay that is not the one a tenant uses simply lists a host that tenant never sees. With no file the relay
+// is the public one and the name is derived from the TPM's endorsement certificate, so it is the same every boot.
+// The transport key is made here at every start and never leaves this process.
+import { generateKeyPairSync, createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import WebSocket from "ws";
+import { linuxHostKeys, buildLinuxHostFrame, parseToolOutput } from "./linuxhost-evidence.mjs";
+
+const TOOL = "/usr/lib/enclave/tpm-evidence.sh", RUN = "/run/enclave";
+const log = (m) => console.log(`[enclave agent] ${m}`);
+const sha256 = (b) => createHash("sha256").update(b).digest();
+const conf = (() => { try { return fs.readFileSync(`${RUN}/host.conf`, "utf8"); } catch { return ""; } })();
+const pick = (re, dflt) => { const m = re.exec(conf); return m ? m[1] : dflt; };
+const RELAY = pick(/^relay=(wss?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?\/[A-Za-z0-9._\/-]{0,200})$/m, "wss://api.enclave.host/v1/fleet-tunnel");
+
+// one TPM command at a time, in a state directory of this process's own (the lab agent keeps another)
+let busy = Promise.resolve();
+const tpm = (cmd) => (busy = busy.catch(() => {}).then(() => new Promise((res, rej) => {
+  if (!/^[a-z]+( [0-9a-f]+)*$/.test(cmd)) return rej(new Error("bad TPM command"));
+  execFile("/bin/sh", [TOOL, ...cmd.split(" ")], { maxBuffer: 16 << 20, timeout: 60000, env: { ...process.env, ENCLAVE_TPM_DIR: `${RUN}/agent-tpm` } },
+    (e, out, err) => (e ? rej(new Error(`tpm ${cmd.split(" ")[0]}: ${String(err || e.message).trim().slice(0, 300)}`)) : res(parseToolOutput(out))));
+})));
+const readLog = (p) => { if (!/^\/sys\/kernel\/security\/[a-z0-9/_]+$/.test(p)) throw new Error("unexpected log path"); return fs.readFileSync(p); };
+
+const transport = generateKeyPairSync("ed25519");
+const spki = transport.publicKey.export({ type: "spki", format: "der" }), keyFp = sha256(spki).toString("hex");
+let keys = null, name = null, state = { attached: false, since: null, relay: RELAY, last: "starting" };
+
+async function prepare() {
+  // the endorsement certificate the owner's boot partition may carry (fetched once from the TPM maker's service), so a
+  // host with a slow or absent path to that service still has it; the TPM proves it is its own
+  try { fs.mkdirSync(`${RUN}/agent-tpm`, { recursive: true, mode: 0o700 }); if (fs.existsSync(`${RUN}/boot/ek.crt`) && !fs.existsSync(`${RUN}/agent-tpm/ek.crt`)) fs.copyFileSync(`${RUN}/boot/ek.crt`, `${RUN}/agent-tpm/ek.crt`); } catch {}
+  keys = await linuxHostKeys(tpm);   // also warms the TPM keys, so the relay's 15 seconds are for the quote
+  const fromTpm = "lh-" + sha256(Buffer.from(keys.ek, "base64")).toString("hex").slice(0, 12);
+  name = pick(/^name=([A-Za-z0-9_-]{1,64})$/m, fromTpm);
+}
+
+function serve(f) {   // the relay's requests through the tunnel: this host says only what it is
+  const hostKey = (() => { try { return fs.readFileSync(`${RUN}/host-key.pub`).toString("hex"); } catch { return null; } })();
+  const body = f.path.startsWith("/availability") ? { claimEnabled: false, fullService: false, tier: "linux-host", hostExcluded: false, guests: 0 }
+    : f.path.startsWith("/v1/health") ? { ok: true, technology: "linux-tpm-host", tier: "linux-host", hostExcluded: false, hostKey, transportKeyFp: keyFp, since: state.since }
+    : null;
+  return { t: "res", id: f.id, status: body ? 200 : 404, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify(body || { error: "not found" })).toString("base64") };
+}
+
+let backoff = 2000;
+function connect() {
+  const ws = new WebSocket(RELAY, { headers: { "x-metal-name": name, "x-metal-attest": "1" }, handshakeTimeout: 20000, maxPayload: 16 << 20 });
+  let pending = null, lastSeen = Date.now();
+  const watchdog = setInterval(() => { if (Date.now() - lastSeen > 100000) { log("the relay has been silent: reconnecting"); ws.terminate(); } }, 15000);
+  ws.on("message", async (data) => {
+    lastSeen = Date.now();
+    let f; try { f = JSON.parse(data); } catch { return; }
+    try {
+      if (f.t === "challenge") {
+        pending = { nonce: Buffer.from(f.nonce, "base64") };
+        ws.send(JSON.stringify({ t: "vbs-keys", ek: keys.ek, ekChain: [], aikPub: keys.aikPub, aikName: keys.aikName }));
+      } else if (f.t === "vbs-credential" && pending) {
+        const frame = await buildLinuxHostFrame({ nonce: pending.nonce, credentialBlob: Buffer.from(f.credentialBlob, "base64"), secret: Buffer.from(f.secret, "base64"),
+          spki, privateKey: transport.privateKey, tpm, readLog, statement: { agent: "enclave-linux-host/1", name } });
+        ws.send(JSON.stringify(frame));
+      } else if (f.t === "attest-result") {
+        if (f.ok) { state = { ...state, attached: true, since: new Date().toISOString(), last: `attached as ${name} (${f.tier || "?"})` }; backoff = 2000;
+          log(`${state.last} to ${new URL(RELAY).host}`);
+          ws.send(JSON.stringify({ t: "hello", name, mode: "linux-host", transportKeyFp: keyFp })); }
+        else { state = { ...state, attached: false, last: `the relay refused the attach: ${String(f.reason).slice(0, 400)}` }; log(state.last); }
+      } else if (f.t === "ping") ws.send(JSON.stringify({ t: "pong" }));
+      else if (f.t === "req") ws.send(JSON.stringify(serve(f)));
+    } catch (e) { log(`attach step failed: ${String(e.message).slice(0, 300)}`); try { ws.close(); } catch {} }
+  });
+  const again = (why) => { clearInterval(watchdog); if (state.attached) log(`tunnel closed (${why})`); state = { ...state, attached: false };
+    try { fs.writeFileSync(`${RUN}/agent-state.json`, JSON.stringify(state)); } catch {}
+    setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 60000); };
+  let done = false;
+  ws.on("close", (c) => { if (!done) { done = true; again(`code ${c}`); } });
+  ws.on("error", (e) => { if (!done) { done = true; state.last = `cannot reach the relay: ${e.message}`; again(e.message); try { ws.terminate(); } catch {} } });
+  ws.on("open", () => { lastSeen = Date.now(); });
+}
+setInterval(() => { try { fs.writeFileSync(`${RUN}/agent-state.json`, JSON.stringify(state)); } catch {} }, 10000).unref();
+
+for (;;) { try { await prepare(); break; } catch (e) { log(`not ready: ${String(e.message).slice(0, 200)}`); await new Promise((r) => setTimeout(r, 10000)); } }
+log(`this host is ${name}; relay ${new URL(RELAY).host}`);
+connect();

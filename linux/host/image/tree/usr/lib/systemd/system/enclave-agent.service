@@ -1,0 +1,13 @@
+[Unit]
+Description=Enclave host agent: attaches this host to a relay
+After=basic.target enclave-wifi.service enclave-hostd.service enclave-lab-selftest.service
+
+[Service]
+ExecStart=/usr/bin/node /usr/lib/enclave/agent.mjs
+Restart=always
+RestartSec=5
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

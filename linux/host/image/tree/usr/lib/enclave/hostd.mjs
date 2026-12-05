@@ -17,7 +17,11 @@
 //                ("enclave.report"): it writes 64 bytes, it gets a 240-byte report back. Which guest is asking is
 //                which socket, never anything the guest says.
 //   control      /run/enclave/hostd.sock, root only, one JSON line: {"op":"launch"|"stop"|"list","name":...}
-// Not yet: tenant images from the network, disks, a network for the guest, an unprivileged QEMU, resource limits.
+//   confinement  each guest's QEMU runs as a user id of its own (no account, no home, nothing else owned by it), in the
+//                group that may open /dev/kvm, under QEMU's seccomp sandbox (no new privileges, no child processes,
+//                no obsolete or resource-control calls). Its files are that user's alone. A guest is refused when the
+//                host would be left with less than a gigabyte of free memory.
+// Not yet: tenant images from the network, a tenant's own network policy, CPU limits.
 import { generateKeyPairSync, createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -28,7 +32,10 @@ const RUN = "/run/enclave", GUESTS = `${RUN}/guests`, KEY_PCR = 15, KEY_DOMAIN =
 const log = (m) => console.log(`[enclave hostd] ${m}`);
 const sha256 = (...p) => { const h = createHash("sha256"); for (const x of p) h.update(x); return h.digest(); };
 const fileSha256 = (p) => sha256(fs.readFileSync(p));
-fs.mkdirSync(GUESTS, { recursive: true, mode: 0o700 });
+fs.mkdirSync(GUESTS, { recursive: true, mode: 0o711 });
+// a guest's QEMU, as its own user, must be able to walk to its own directory and nowhere else: these two can be
+// passed through and not listed, and everything private beneath them has its own mode
+for (const d of [RUN, GUESTS]) fs.chmodSync(d, 0o711);
 
 // ---- the host key, bound to this boot or not offered
 let key = null;
@@ -47,11 +54,16 @@ try {
 
 // ---- guests
 const guests = new Map();   // name -> { launch, deployment, svn, child, server }
+const KVM_GID = (() => { try { return fs.statSync("/dev/kvm").gid; } catch { return null; } })();
+let nextUid = 61000;         // one user id per guest launch, never reused in a boot
+const SANDBOX = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny";
+const freeMiB = () => { const m = /^MemAvailable:\s+(\d+) kB/m.exec(fs.readFileSync("/proc/meminfo", "utf8")); return m ? Math.floor(Number(m[1]) / 1024) : 0; };
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 function launch(name) {
   if (!key) throw new Error("this boot has no host key");
   if (!NAME.test(name || "")) throw new Error("bad guest name");
   if (guests.has(name)) throw new Error("that guest is running");
+  if (KVM_GID === null) throw new Error("this machine has no KVM");
   const d = `${GUESTS}/${name}`, f = (n) => `${d}/${n}`;
   const cmdline = fs.readFileSync(f("cmdline"), "utf8").replace(/\n+$/, "");
   if (!cmdline || cmdline.length > 4096 || /[^\x20-\x7e]/.test(cmdline)) throw new Error("the command line is 1 to 4096 printable characters");
@@ -71,8 +83,10 @@ function launch(name) {
     c.on("error", () => {});
   });
   g.server.listen(f("report.sock"));
+  const uid = nextUid++;
   const num = (n, lo, hi, dflt) => fs.existsSync(f(n)) ? Math.min(Math.max(Number(fs.readFileSync(f(n), "utf8")) | 0, lo), hi) : dflt;
   const mem = num("memory-mib", 256, 65536, 1024), cpus = num("cpus", 1, 64, 2);
+  if (freeMiB() < mem + 1024) { g.server.close(); throw new Error(`not enough free memory for a ${mem} MiB guest`); }
   const extra = [];
   // the app image's disks: read-only, and what is on them is the guest's to verify (dm-verity under a root hash that
   // is part of the measured command line), not the host's word
@@ -81,13 +95,18 @@ function launch(name) {
                "-drive", `file=${f("root.verity")},if=none,id=rooth,format=raw,readonly=on`, "-device", "virtio-blk-pci,drive=rooth,serial=ROOT-HASH");
   const frontPort = num("front-port", 1024, 65535, 0);
   if (frontPort) extra.push("-netdev", `user,id=n0,hostfwd=tcp:127.0.0.1:${frontPort}-:8443`, "-device", "virtio-net-pci,netdev=n0");
-  g.child = spawn("qemu-system-x86_64", ["-name", `enclave-tenant-${name}`, "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", String(cpus), "-m", `${mem}M`, "-nodefaults", "-display", "none", "-no-reboot",
+  // everything the guest's QEMU may touch becomes that user's, and nothing else is
+  fs.writeFileSync(f("console.log"), "");
+  for (const n of ["kernel.boot", "initrd.boot", "root.img", "root.verity", "console.log", "report.sock"]) if (fs.existsSync(f(n))) { fs.chownSync(f(n), uid, KVM_GID); if (n !== "report.sock") fs.chmodSync(f(n), n === "console.log" ? 0o600 : 0o400); }
+  fs.chownSync(d, uid, 0); fs.chmodSync(d, 0o710);
+  g.child = spawn("qemu-system-x86_64", ["-name", `enclave-tenant-${name}`, "-sandbox", SANDBOX, "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", String(cpus), "-m", `${mem}M`, "-nodefaults", "-display", "none", "-no-reboot",
     "-kernel", f("kernel.boot"), "-initrd", f("initrd.boot"), "-append", cmdline, "-serial", `file:${f("console.log")}`,
     "-device", "virtio-serial-pci", "-chardev", `socket,id=rep,path=${f("report.sock")}`, "-device", "virtserialport,chardev=rep,name=enclave.report", "-device", "virtio-rng-pci", ...extra],
-    { stdio: ["ignore", "inherit", "inherit"] });
+    { stdio: ["ignore", "inherit", "inherit"], uid, gid: KVM_GID, cwd: "/", env: { PATH: "/usr/bin:/bin" } });
   g.child.on("exit", (code) => { log(`guest ${name} ended (${code}) after ${g.reports} report(s)`); g.server.close(); guests.delete(name); });
   guests.set(name, g);
-  log(`guest ${name} started: launch ${g.launch.toString("hex")}, deployment ${dep}`);
+  g.uid = uid;
+  log(`guest ${name} started as user ${uid}, sandboxed: launch ${g.launch.toString("hex")}, deployment ${dep}`);
   return { launch: g.launch.toString("hex"), deployment: dep };
 }
 

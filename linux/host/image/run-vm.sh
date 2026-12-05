@@ -32,6 +32,7 @@ mkfs.fat --offset 2048 -F 32 "$D" 1047535 >/dev/null
 mmd -i "$D@@1M" ::/EFI ::/EFI/BOOT ::/EFI/enclave
 mcopy -i "$D@@1M" "$IMG" ::/EFI/BOOT/BOOTX64.EFI
 [ -f "$ST/owner-guest.conf" ] && mcopy -i "$D@@1M" "$ST/owner-guest.conf" ::/EFI/enclave/
+[ -f "$ST/host.conf" ] && mcopy -i "$D@@1M" "$ST/host.conf" ::/EFI/enclave/
 if [ -d "$ST/lab" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab; for f in "$ST"/lab/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/; done; fi
 if [ -d "$ST/lab/tenant" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab/tenant; for f in "$ST"/lab/tenant/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/tenant/; done; fi
 swtpm socket --tpm2 --tpmstate dir="$ST/tpm" --ctrl type=unixio,path="$ST/swtpm.sock" --daemon --pid file="$ST/swtpm.pid"

@@ -11,6 +11,13 @@ say() { echo "[enclave wifi] $*"; }
 mkdir -p /run/enclave
 F=$(esp_device) || exit 0
 esp_mount "$F" ro || exit 0
+# the owner's other unmeasured settings for this boot, for the parts that read them later: which relay and under
+# what name (host.conf), and the endorsement certificate fetched earlier, if any
+mkdir -p /run/enclave/boot
+for o in host.conf lab/ek.crt; do
+  [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && cp "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
+done
+[ -f /run/enclave/boot/host.conf ] && cp /run/enclave/boot/host.conf /run/enclave/host.conf
 n=0
 if [ -d "$ESP_MNT/EFI/enclave/wifi" ]; then
   mkdir -p /var/lib/iwd; chmod 700 /var/lib/iwd
