@@ -344,8 +344,12 @@ only when all of these exist:
    `enclave-network-agent.service`, which exists only while `apps.conf` names the checkers the operator trusts.
    `prebuild.sh` makes the bundled parts (lease service, signer, network agent, its worker and ingress thread,
    and `enclave-wg`) on a machine with node and Go; `build.sh` takes them from `ENCLAVE_PREBUILT` on one without.
-   Not verified: no image has been built with these parts, the network agent has never run on node 18 (what
-   the image carries) or on this host type, and the image's firewall has not been checked against its circuits.
+   Built on the NucBox with the prebuilt parts (2026-12-05): image 23b03fae, kernel 8d00b60b, signed by nobody
+   and listed by no relay. In a VM with a throwaway operator key it booted as before and the lease service
+   started on the image's own node, read the registry over a public RPC and waited, saying the endpoint is
+   registered to nobody. Not verified: a claim, a fetch, a guest started by the lease service, the operator's
+   signature against a relay, and the network agent, which has never run on node 18 (what the image carries)
+   or on this host type; the image's firewall has not been checked against its circuits.
 6. The market's say: which deployments may run on a host that is attested but not excluded. Enclave Shield
    requires the deployment to ask for its backend; this tier needs the same kind of opt-in, and a catalog version
    that lists a Linux host launch. Both are the owner's to publish.
