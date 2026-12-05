@@ -4,9 +4,11 @@
 // nothing of Windows in it, and it is passed in so this file decides policy and nothing else.
 //
 // What this host takes, all of it required:
-//   the opt-in    the deployment's options say {"isolation":{"require":"linux-host-vm"}} in so many words. An absent
-//                 requirement is NOT consent: this host is attested but does not exclude its owner, and a tenant
-//                 runs here only by asking for exactly that. No TEE flag may be set.
+//   the backend   this host is Enclave Shield on Linux (the owner's direction, 2026-12-05: Shield is one tier across
+//                 platforms). So the rule is the Shield host's (relay/api-relay.js isolationRequireOf): the options
+//                 name no backend, or name Shield's ("hyperv-partition-per-app", the name on the ledger since the
+//                 Windows host, or "linux-host-vm"), and demand no TEE. A deployment that requires an SNP guest or a
+//                 TEE never runs here.
 //   the scope     "owner-only" unless the operator set "market": then public deployments, still only with the opt-in.
 //   the version   a whole-VM version that lists a Linux host launch (linuxHostPlan), nothing else.
 //   the ledger    claimableBy, asked last, before the one transaction that costs gas.
@@ -19,15 +21,19 @@ import path from 'node:path';
 import { linuxHostPlan, guestNameFor } from './linuxhost-app-runner.mjs';
 
 export const LINUXHOST_BACKEND = 'linux-host-vm';
+// the names under which a deployment asks for Enclave Shield; absent asks for it too, as on the Windows host
+export const SHIELD_BACKENDS = Object.freeze(['hyperv-partition-per-app', LINUXHOST_BACKEND]);
 const ZERO = /^0x0*$/;
 
 /** Why this deployment's options do not ask for a Linux host, or null. `raw` is the ledger's options field. */
 export function linuxHostOptInRefusal(raw) {
   let o; try { o = JSON.parse(String(raw || '').trim() || 'null'); } catch { return 'its options are not readable JSON'; }
-  const iso = o && typeof o === 'object' && !Array.isArray(o) ? o.isolation : null;
-  if (!iso || typeof iso !== 'object' || Array.isArray(iso) || iso.require !== LINUXHOST_BACKEND)
-    return `it does not ask for this kind of host (its options must say {"isolation":{"require":"${LINUXHOST_BACKEND}"}})`;
+  if (o === null) return null;   // no options at all: no requirement
+  if (typeof o !== 'object' || Array.isArray(o)) return 'its options are not a JSON object';
+  const iso = 'isolation' in o ? o.isolation : {};
+  if (!iso || typeof iso !== 'object' || Array.isArray(iso)) return 'its isolation option is not readable';
   if (iso.cpuTee === true || iso.gpuTee === true) return 'it requires a TEE, and this host has none';
+  if (iso.require !== undefined && !SHIELD_BACKENDS.includes(iso.require)) return `it requires isolation backend ${String(iso.require).slice(0, 60)}, and this host is Enclave Shield`;
   return null;
 }
 
@@ -61,7 +67,9 @@ export class LinuxHostLeases {
     if (this.scope === 'owner-only' ? !owned : !owned && !d.isPublic) return { refusal: 'this host does not serve its owner' };
     let version; try { version = await this.chain.resolveAppRef(d.appRef); } catch (e) { return { refusal: 'its app version could not be read: ' + e.message }; }
     try { linuxHostPlan(String(version?.config ?? '')); } catch (e) { return { refusal: e.message }; }
-    const policy = this.chain.claimPolicy(d, { ownerAllow: this.owners, enclaveId: this.enclaveId, scope: this.scope, version, isolationBackend: LINUXHOST_BACKEND, listedAt: 0, privateOk: false, features: null });
+    // the node's claim policy compares the required backend by name: this host answers to each of Shield's names
+    let named; try { named = JSON.parse(String(d.configCid || '').trim() || '{}')?.isolation?.require; } catch { named = undefined; }
+    const policy = this.chain.claimPolicy(d, { ownerAllow: this.owners, enclaveId: this.enclaveId, scope: this.scope, version, isolationBackend: SHIELD_BACKENDS.includes(named) ? named : LINUXHOST_BACKEND, listedAt: 0, privateOk: false, features: null });
     if (policy) return { refusal: policy };
     return { version };
   }

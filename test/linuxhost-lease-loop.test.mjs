@@ -32,13 +32,15 @@ function world(rows, over = {}) {
   return { leases, sent, guests, byId, stateDir, tick: (ms) => { clock += ms; } };
 }
 
-test("the opt-in is explicit: absent, another backend or a TEE flag is not consent", () => {
-  assert.equal(linuxHostOptInRefusal(OPT), null);
-  for (const raw of ["", "{}", '{"isolation":{}}', '{"isolation":{"require":"hyperv-partition-per-app"}}', "bafyNotJson"]) assert.match(linuxHostOptInRefusal(raw) || "", /does not ask for this kind of host|not readable JSON/);
+test("the backend rule is Enclave Shield's: no requirement or one of Shield's names, never another backend or a TEE", () => {
+  for (const raw of ["", "{}", '{"isolation":{}}', OPT, '{"isolation":{"require":"hyperv-partition-per-app"}}', '{"network":{}}']) assert.equal(linuxHostOptInRefusal(raw), null, raw);
+  assert.match(linuxHostOptInRefusal('{"isolation":{"require":"snp-guest-per-app"}}'), /requires isolation backend snp-guest-per-app/);
+  assert.match(linuxHostOptInRefusal("bafyNotJson"), /not readable JSON/);
   assert.match(linuxHostOptInRefusal(JSON.stringify({ isolation: { require: LINUXHOST_BACKEND, cpuTee: true } })), /requires a TEE/);
+  assert.match(linuxHostOptInRefusal('{"isolation":{"gpuTee":true}}'), /requires a TEE/);
 });
 
-test("an opted-in owner's deployment is claimed, started, routed, renewed and proved", async () => {
+test("an owner's Shield deployment is claimed, started, routed, renewed and proved", async () => {
   const d = dep(1), w = world([d]);
   await w.leases.tick();
   assert.deepEqual(w.sent, [["claim", d.id]]);
@@ -50,10 +52,10 @@ test("an opted-in owner's deployment is claimed, started, routed, renewed and pr
   await w.leases.tick(); assert.equal(w.sent.filter((s) => s[0] === "claim").length, 1);   // running: not claimed twice
 });
 
-test("nothing is claimed without the opt-in, for a stranger in owner-only scope, for another host's lease, or for a version with no Linux host launch", async () => {
+test("nothing is claimed for another backend, for a stranger in owner-only scope, for another host's lease, or for a version with no Linux host launch", async () => {
   const noLinux = JSON.stringify({ ...JSON.parse(CONFIG), linuxHost: undefined, snp: { measurements: { 2: ["ab".repeat(48)] } } });
   for (const [rows, chain, why] of [
-    [[dep(1, { configCid: "{}" })], {}, /does not ask/], [[dep(1, { owner: STRANGER })], {}, /does not serve its owner/],
+    [[dep(1, { configCid: '{"isolation":{"require":"snp-guest-per-app"}}' })], {}, /requires isolation backend snp-guest-per-app/], [[dep(1, { owner: STRANGER })], {}, /does not serve its owner/],
     [[dep(1)], { resolveAppRef: async () => ({ config: noLinux }) }, /lists no Linux host launch/], [[dep(1)], { claimableBy: async () => false }, /will not let this host claim/]]) {
     const w = world(rows, { chain }); await w.leases.tick();
     assert.deepEqual(w.sent, []); assert.match(w.leases.refused.get(rows[0].id).reason, why);
@@ -78,7 +80,7 @@ test("a lease is never kept for a guest that is not running", async () => {
   w = world([dep(1)]); await w.leases.tick(); w.guests.clear(); await w.leases.renewDue();
   assert.deepEqual(w.sent, [["claim", d.id], ["release", d.id]]);
   assert.deepEqual(await w.leases.prove(), []);
-  w = world([dep(1)]); await w.leases.tick(); w.byId.get(d.id).configCid = "{}"; await w.leases.renewDue();   // the owner withdrew the opt-in
+  w = world([dep(1)]); await w.leases.tick(); w.byId.get(d.id).configCid = '{"isolation":{"require":"snp-guest-per-app"}}'; await w.leases.renewDue();   // the owner now requires another backend
   assert.deepEqual(w.sent.at(-1), ["release", d.id]); assert.equal(w.guests.size, 0);
 });
 
@@ -94,4 +96,11 @@ test("the owner's hosting settings: only https gateways, owner-only unless the m
   assert.deepEqual(c.gateways, ["https://gw.example/ipfs/", "https://other.example:8443/"]);
   assert.equal(c.scope, "market"); assert.equal(c.slots, 16); assert.equal(c.memoryMiB, 4096);
   assert.equal(parseAppsConf("scope=everyone\n").scope, "owner-only");
+});
+
+test("Shield is one tier: a deployment that names no backend, or names Shield's ledger name, is taken here too", async () => {
+  for (const configCid of ["", "{}", '{"isolation":{"require":"hyperv-partition-per-app"}}']) {
+    const d = dep(1, { configCid }), w = world([d]); await w.leases.tick();
+    assert.deepEqual(w.sent, [["claim", d.id]], configCid);
+  }
 });

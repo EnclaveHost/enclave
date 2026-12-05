@@ -90,8 +90,13 @@ export function hostSponsor({ hub, endpointOf, ownerOf, verifierKey, bundlerKey,
   function callerOf(kind, b) {
     const t = hub && hub.info ? hub.info(String(b.name || "")) : null;
     if (!t || !t.spki) return bad(404, "unknown_tunnel", "no attested tunnel by that name");
-    if (t.mode !== "hv-node" || !t.hvNode || !t.hvNode.boot || !/^[0-9a-f]{64}$/.test(String(t.hvNode.boot.ekCertSha256 || "")))
-      return bad(403, "not_hardware_attested", "sponsorship is for a box that proved its hardware (a TPM-attested hv-node) on this relay");
+    // the boot this relay verified at attach: a Shield host's, or a Linux host's (docs/design/linux-shield-host.md), which
+    // proves the same thing about its hardware (the TPM's endorsement certificate under a pinned maker's root, the
+    // credential round trip, a quote over this relay's nonce, Secure Boot). The hub hands a Linux host's claimant over
+    // only when this relay lists that operator.
+    const boot = t.mode === "hv-node" ? t.hvNode && t.hvNode.boot : t.mode === "linux-host" ? t.linuxHost && t.linuxHost.boot : null;
+    if (!boot || !/^[0-9a-f]{64}$/.test(String(boot.ekCertSha256 || "")))
+      return bad(403, "not_hardware_attested", "sponsorship is for a box that proved its hardware (a TPM-attested host) on this relay");
     if (!t.claimant) return bad(403, "no_claimant", "this box attached without naming its operator key (a v2 attach signature), or its name is already registered");
     if (typeof b.nonce !== "string" || !/^[0-9a-f]{32,128}$/.test(b.nonce) || b.nonce.length % 2)
       return bad(400, "bad_nonce", "nonce must be 16..64 bytes lowercase hex");
@@ -107,7 +112,7 @@ export function hostSponsor({ hub, endpointOf, ownerOf, verifierKey, bundlerKey,
     } catch {}
     if (!ok) return bad(403, "bad_signature", "the request is not signed by this tunnel's attested transport key");
     seen.set(b.nonce, Date.now());
-    return { tunnel: t, hardwareId: "0x" + t.hvNode.boot.ekCertSha256, claimant: getAddress(t.claimant) };
+    return { tunnel: t, hardwareId: "0x" + boot.ekCertSha256, claimant: getAddress(t.claimant) };
   }
 
   /** The operation must be the claimant's execute(registry, 0, register(<this box's endpoint>, ...)), within the limits. */

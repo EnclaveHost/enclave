@@ -1494,11 +1494,12 @@ function hostEligibility(epId) {
 // it; it never feeds the relay roster (relayRowOf). The owner's levers: change D's isolation.require (setConfig), let the
 // delegation expire (90 d default, 180 d cap), or transfer/cancel D.
 const HVNODE_BACKEND = "hyperv-partition-per-app";
-// A Linux host row (mode linux-host; docs/design/linux-shield-host.md) is served under the same three conditions with
-// two differences: it serves its operator alone (no delegations, no marketplace), and D's envelope must NAME its backend,
-// isolation.require "linux-host-vm": an absent requirement is never consent to a host that is not excluded.
+// A Linux host row (mode linux-host; docs/design/linux-shield-host.md) is Enclave Shield on Linux (the owner's direction,
+// 2026-12-05: Shield is one tier across platforms), served under the same three conditions and the same envelope rule:
+// D names no backend, or Shield's, under either of its names. One difference remains: it serves its operator alone (no
+// delegations, no marketplace) until this host type has per-app evidence of its own in the marketplace.
 const LINUXHOST_BACKEND = "linux-host-vm";
-const ownerOnlyBackend = (row) => (String(row?.mode || "") === "linux-host" ? LINUXHOST_BACKEND : HVNODE_BACKEND);
+const servesBackend = (row, require) => require === HVNODE_BACKEND || (String(row?.mode || "") === "linux-host" && require === LINUXHOST_BACKEND);
 const isOwnerOnlyRow = (row) => !!(row && row.tunnel && ["hv-node", "linux-host"].includes(String(row.mode || "")) && row.ownerOnly === true
   && Array.isArray(row.served) && /^0x[0-9a-f]{64}$/i.test(String(row.id || "")));
 // 1. the entry that serves this owner now (its expiry: null = the operator), or null
@@ -1532,7 +1533,7 @@ function servesDeploymentUntil(row, d, nowSec = Math.floor(Date.now() / 1000)) {
   }
   const e = servedEntryNow(row, d.owner, nowSec);
   if (!e) return 0;
-  if (isolationRequireOf(d) !== ownerOnlyBackend(row)) return 0;
+  if (!servesBackend(row, isolationRequireOf(d))) return 0;
   return e.expires === null ? lease : Math.min(lease, Number(e.expires));
 }
 // the deployments an owner-only row serves right now, from the cached ledger, each with its `until` (the SNI daemons check it
@@ -1722,7 +1723,7 @@ function ineligibleReason(e) {
   if (e.tunnel) {
     const m = String(e.mode || "");
     if (m === "linux-host") return "host-attested boot state (TPM quote: Secure Boot on, one listed Linux host image); no memory encryption, the host is not excluded; this relay routes no tenant work to it"
-      + (isOwnerOnlyRow(e) ? `; it serves only its own operator's deployments that require ${LINUXHOST_BACKEND} in so many words` : "");
+      + (isOwnerOnlyRow(e) ? `; as Enclave Shield on Linux it serves only its own operator's deployments, those that require no other backend` : "");
     if (m === "hv-node") return "host-attested boot state (TPM quote: Secure Boot on, test signing off); no isolation evidence, the host is not excluded"
       + (isOwnerOnlyRow(e) ? `; it serves only deployments that require ${HVNODE_BACKEND}, of its own operator and of owners who delegated to it` : "");
     if (m === "vbs") return publishedIneligibleReason(e);

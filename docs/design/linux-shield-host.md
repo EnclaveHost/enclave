@@ -356,12 +356,22 @@ only when all of these exist:
 6. The market's say: which deployments may run on a host that is attested but not excluded. Enclave Shield
    requires the deployment to ask for its backend; this tier needs the same kind of opt-in, and a catalog version
    that lists a Linux host launch. Both are the owner's to publish.
-   Decided and written (2026-12-05): the opt-in is `{"isolation":{"require":"linux-host-vm"}}`, named in so many
+   Corrected the same day at the owner's direction: **this host is Enclave Shield on Linux; Shield is one tier
+   across platforms.** A first version of this rule treated it as a tier of its own and demanded that a
+   deployment name `linux-host-vm` in so many words; that was wrong. The rule is now the Shield host's: the
+   deployment names no backend, or Shield's (`hyperv-partition-per-app`, the name on the ledger since the
+   Windows host, or `linux-host-vm`), and demands no TEE. What still differs from the Windows host is narrower
+   than a tier: the attach format and mode name (the evidence is a different platform's), and that it serves
+   its operator alone until it has per-app evidence in the Shield marketplace. The relay's rows and the site
+   still say `linux-host` where they should say Enclave Shield; that naming is not yet changed.
+   The first version, for the record: the opt-in was `{"isolation":{"require":"linux-host-vm"}}`, named in so many
    words, and the host serves its operator alone. The relay half is on main, not on any relay: a registered host
    name takes its operator's signature over the name, the nonce, the transport key and the TPM (the Shield
    host's `enclave-tunnel-attach/2` message), the operator must be in `RELAY_LINUXHOST_OPERATORS` (a list of its
    own, with no wildcard), and then the row is owner-only: routes and certificates only for a deployment that
-   this operator owns, that this host holds the lease of, and that names this backend. Hub tests cover the
+   this operator owns, that this host holds the lease of, and that asks for no other backend.
+   A new host's first registration is sponsored as a Shield host's is (`relay/host-sponsor.mjs`): the paymaster
+   pays it once per TPM, for the operator key its attach named, when the relay lists that operator. Hub tests cover the
    attach; the routing rule shares the Shield host's code path and has no test of its own. The image's agent does
    not sign yet, so once the name is registered on chain today's image would be refused the name.
    The old path that carried an app's TLS through the relay's tunnel is retired on main ("Application connections

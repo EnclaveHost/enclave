@@ -130,3 +130,19 @@ test("a registered name is not taken without its operator's signature, or with a
   assert.equal(a.ok, false); assert.match(a.reason, /registered on chain to/); a.ws.close();
   assert.equal(hub.origins().some((r) => r.name === "linux-host-1"), false);
 });
+
+test("a new Linux host names the operator key that will register it; the relay passes that on only for a listed operator", { skip: !haveOpenssl }, async () => {
+  const op = OPERATOR.address.toLowerCase(), unregistered = { operatorFor: async () => null };
+  let { hub, url } = await hubWith(policy(), { ...unregistered, linuxHostOperators: [op] });
+  let a = await attach(url, world, { operator: OPERATOR });
+  assert.equal(a.ok, true, a.reason);
+  let info = hub.info("linux-host-1");
+  assert.equal(String(info.claimant).toLowerCase(), op); assert.match(info.linuxHost.boot.ekCertSha256, /^[0-9a-f]{64}$/);
+  assert.equal(hub.origins().find((r) => r.name === "linux-host-1").ownerOnly, undefined);   // named, not yet serving anything
+  a.ws.close();
+  ({ hub, url } = await hubWith(policy(), unregistered));
+  a = await attach(url, world, { operator: OPERATOR });
+  assert.equal(a.ok, true, a.reason);
+  assert.equal(hub.info("linux-host-1").claimant, undefined);
+  a.ws.close();
+});

@@ -1020,6 +1020,10 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
     info: (name) => { const t = tunnels.get(name); return t ? { name, mode: t.mode, tier: t.tier || "", keyFp: t.keyFp, spki: t.spki, padKey: t.padKey, ...(t.hvNode ? { hvNode: t.hvNode } : {}),
                                                                 ...(t.mode === "avf" && t.pvmOperator ? { operator: t.pvmOperator } : {}),
                                                                 ...(t.mode === "hv-node" && t.claimant ? { claimant: t.claimant } : {}),
+                                                                // a Linux host under an unregistered name: its boot (the TPM it proved) and the operator key its v2
+                                                                // attach signature named, only when this relay lists that operator (sponsorship asks nothing else)
+                                                                ...(t.mode === "linux-host" && t.linuxHost ? { linuxHost: t.linuxHost } : {}),
+                                                                ...(t.mode === "linux-host" && t.claimant && lhOps.has(String(t.claimant).toLowerCase()) ? { claimant: t.claimant } : {}),
                                                                 // the registered owner that signed this hv-node's attach (owner-only's operator), while it serves
                                                                 ...(t.mode === "hv-node" && t.operator && !t.ownerSuspended ? { hvOperator: t.operator } : {}) } : null; },
     // Verification uses only this live attachment's authenticated boot. A
