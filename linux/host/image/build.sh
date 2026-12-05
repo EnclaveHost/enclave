@@ -7,11 +7,27 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1; KEY=$2; CERT=$3
 mkdir -p "$OUT"
 WORK=$(mktemp -d "$OUT/.build.XXXXXX"); trap 'rm -rf "$WORK"' EXIT
-cp -a "$HERE/mkosi.conf" "$HERE/mkosi.repart" "$HERE/mkosi.postinst" "$WORK/"
+cp -a "$HERE/mkosi.conf" "$HERE/mkosi.postinst" "$HERE/mkosi.finalize" "$WORK/"
 mkdir -p "$WORK/mkosi.extra"; cp -a "$HERE/tree/." "$WORK/mkosi.extra/"
 install -D -m 755 "$HERE/../tpm-evidence.sh" "$WORK/mkosi.extra/usr/lib/enclave/tpm-evidence.sh"
 install -m 644 "$HERE/../linuxhost-evidence.mjs" "$HERE/../lab-agent.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"
+# lab: the attach script and the verifier it judges with, laid out as in the source tree, for the self-test
+L="$WORK/mkosi.extra/usr/lib/enclave/lab"; mkdir -p "$L/linux/host" "$L/relay/fixtures"
+cp "$HERE/../lab-attach.mjs" "$HERE/../linuxhost-evidence.mjs" "$L/linux/host/"
+for f in vbs-credential vbs-verify vbs-tcglog vbs-tcglog-core avf-verify vbs-tpm vbs-policy linuxhost-verify; do cp "$HERE/../../../relay/$f.mjs" "$L/relay/"; done
+cp "$HERE/../../../relay/fixtures/tpm-roots.pem" "$L/relay/fixtures/"
 cd "$WORK"
-SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1764806400} ${MKOSI:-mkosi} --force --secure-boot-key "$KEY" --secure-boot-certificate "$CERT" \
-  ${MKOSI_EXTRA_PATH:+--extra-search-path "$MKOSI_EXTRA_PATH"} --output-dir "$OUT" --cache-dir "$OUT/.cache" --workspace-dir "$OUT" build
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1764806400}
+${MKOSI:-mkosi} --force ${MKOSI_EXTRA_PATH:+--extra-search-path "$MKOSI_EXTRA_PATH"} \
+  --output-dir "$OUT" --cache-dir "$OUT/.cache" --workspace-dir "$OUT" build
+# the file's own build time is the fixed date too, then the one signature
+python3 -I - "$OUT/enclave-host.efi" <<'PY'
+import os, struct, sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(0x3c); pe = struct.unpack("<I", f.read(4))[0]
+    f.seek(pe + 8); f.write(struct.pack("<I", int(os.environ["SOURCE_DATE_EPOCH"])))
+PY
+sbsign --key "$KEY" --cert "$CERT" --output "$OUT/enclave-host.efi.signed" "$OUT/enclave-host.efi" 2>/dev/null
+mv "$OUT/enclave-host.efi.signed" "$OUT/enclave-host.efi"
+sbverify --cert "$CERT" "$OUT/enclave-host.efi" >/dev/null
 echo "image digest (PCR 4 boot application): $(python3 -I "$HERE/image-digest.py" "$OUT/enclave-host.efi")"

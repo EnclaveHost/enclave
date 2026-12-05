@@ -1,7 +1,7 @@
 #!/bin/sh
-# linux/host/image/run-vm.sh IMAGE.raw STATE_DIR DB_CERT.pem - boots the host image in QEMU the way a real machine
+# linux/host/image/run-vm.sh IMAGE.efi STATE_DIR DB_CERT.pem - boots the host image in QEMU the way a real machine
 # would: UEFI firmware with Secure Boot ON and only DB_CERT trusted, a TPM 2.0 (swtpm, with a lab CA's EK
-# certificate), and the image as the only disk. The lab agent's port is forwarded to 127.0.0.1:7411.
+# certificate), and the image as the only boot file on the only disk. The lab agent's port is forwarded to 127.0.0.1:7411.
 # STATE_DIR must be somewhere the distribution lets swtpm write (on Ubuntu: under the home directory or /tmp).
 # LAB: the software TPM's certificate chains to STATE_DIR/ca, never to a real maker.
 set -eu
@@ -23,12 +23,21 @@ if [ ! -s "$ST/vars.fd" ]; then
     --set-pk 8be4df61-93ca-11d2-aa0d-00e098032b8c "$DB" --add-kek 8be4df61-93ca-11d2-aa0d-00e098032b8c "$DB" \
     --add-db 8be4df61-93ca-11d2-aa0d-00e098032b8c "$DB" >/dev/null
 fi
+# the image is one EFI file: give it a disk whose only partition is an ESP holding it as the fallback boot file, plus
+# whatever STATE_DIR/lab holds as EFI/enclave/lab (the self-test's inputs; its record comes back in the same folder,
+# read it with: mcopy -i STATE_DIR/disk.raw@@1M ::/EFI/enclave/lab/report.txt -)
+D="$ST/disk.raw"; rm -f "$D"; truncate -s 1G "$D"
+sgdisk -n 1:2048:0 -t 1:ef00 "$D" >/dev/null
+mkfs.fat --offset 2048 -F 32 "$D" 1047535 >/dev/null
+mmd -i "$D@@1M" ::/EFI ::/EFI/BOOT ::/EFI/enclave
+mcopy -i "$D@@1M" "$IMG" ::/EFI/BOOT/BOOTX64.EFI
+if [ -d "$ST/lab" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab; for f in "$ST"/lab/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/; done; fi
 swtpm socket --tpm2 --tpmstate dir="$ST/tpm" --ctrl type=unixio,path="$ST/swtpm.sock" --daemon --pid file="$ST/swtpm.pid"
 exec qemu-system-x86_64 -name enclave-host-lab -machine q35,accel=kvm,smm=on -cpu host -smp 4 -m 4096 \
   -global driver=cfi.pflash01,property=secure,value=on \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
   -drive if=pflash,format=raw,file="$ST/vars.fd" \
-  -drive if=virtio,format=raw,file="$IMG",snapshot=on \
+  -drive if=virtio,format=raw,file="$D" \
   -chardev socket,id=tpm,path="$ST/swtpm.sock" -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-tis,tpmdev=tpm0 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:7411-:7411 -device virtio-net-pci,netdev=n0 \
   -device virtio-rng-pci -display none -serial file:"$ST/console.log" -monitor unix:"$ST/mon",server,nowait

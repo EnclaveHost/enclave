@@ -1,0 +1,13 @@
+[Unit]
+Description=Enclave host image self-test (lab: one attach exchange judged on the machine itself)
+After=multi-user.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/lib/enclave/lab-selftest.sh
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Last step before the tree is packed: drop what differs from one build to the next and what the host never reads
+# (boot-loader files and a random seed the build leaves under /efi, caches, logs, the compiled hardware database),
+# so one source builds to one digest.
+set -eu
+R=${BUILDROOT:?mkosi sets BUILDROOT}
+[ "$R" != / ]
+rm -rf "$R/efi" "$R/boot" "$R/var/cache" "$R/var/log" "$R/usr/lib/udev/hwdb.bin" "$R/var/lib/systemd/random-seed"
+rm -f "$R"/usr/lib/systemd/boot/efi/*.signed
+mkdir -p "$R/efi" "$R/boot" "$R/var/cache" "$R/var/log"

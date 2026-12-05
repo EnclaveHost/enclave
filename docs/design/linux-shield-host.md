@@ -27,8 +27,10 @@ The same shape as the Windows Shield host, with Linux parts:
 | What the attach proves | a host-attested boot state, host not excluded by the attach itself | the same |
 
 The host image is a unified kernel image: kernel, initrd and command line are sections of one signed file, and the
-command line carries the hash of a read-only, verified root filesystem. Firmware measures that whole file into
-PCR 4 before running it, so one digest names everything the host layer runs. The image has no login, no shell on
+initrd is the whole system, which then lives in memory. Firmware measures that whole file into PCR 4 before running
+it, so one digest names every byte the host layer runs and no disk partition is trusted. (The first lab build kept
+the system on a dm-verity partition named by a hash in the command line; one file is simpler to place, needs no
+partition, and leaves nothing for the initrd to get right.) The image has no login, no shell on
 any console, no SSH, no debug interface and no way to load a module that is not in the verified root. The owner
 gets their machine back as a guest: the NucBox's Ubuntu, with its five cards on the PCIe switch, becomes a VM that
 owns those devices, and it can no more read a tenant's memory than a tenant can read its.
@@ -88,30 +90,44 @@ So the hardware can carry the proof, and the verifier tells an ordinary Ubuntu b
 
 ## What was built and run (stage 2, first half: the image in a VM)
 
-- `linux/host/image/`: the host image as an mkosi build (Ubuntu noble): one unified kernel image signed for Secure
-  Boot, an erofs root under dm-verity whose root hash is in the image's embedded command line, no getty, no
-  emergency or rescue shell, root locked, kernel lockdown and module signature enforcement on. `build.sh` builds it
-  and prints the digest a relay would list (`image-digest.py`); `run-vm.sh` boots it in QEMU with Secure Boot on,
-  only the lab certificate trusted, and a software TPM.
-- `linux/host/lab-agent.mjs`: the attach exchange served from inside the image, since nobody can log in to it.
+- `linux/host/image/`: the host image as an mkosi build (Ubuntu noble): one file, about 150 MB, signed for Secure
+  Boot. No getty, no emergency or rescue shell, root locked, kernel lockdown and module signature enforcement on,
+  and systemd's own TPM set-up masked so nothing but the attach touches the TPM. `build.sh` builds it, signs it in
+  one last step and prints the digest a relay would list (`image-digest.py`); `run-vm.sh` boots it in QEMU with
+  Secure Boot on, only the lab certificate trusted, and a software TPM.
+- **One source builds to one digest.** Two builds on the NucBox gave the same digest once the build-varying files
+  were dropped (`mkosi.finalize`) and mkosi stopped signing: its signatures carry the signing time inside the
+  measured bytes, while the one signature `build.sh` adds is outside them.
+- `linux/host/lab-agent.mjs`: the attach exchange served from inside the image over the network.
+- `lab-selftest.sh` in the image: the same exchange judged on the machine itself at boot, with no network, shown on
+  the screen and recorded on the boot partition in `EFI/enclave/lab` (it does nothing unless that folder exists).
+  The folder is unmeasured and untrusted: it carries a nonce the tester drew before the boot, the digests to list,
+  and the endorsement certificate fetched earlier. `lab-attach.mjs --replay FRAME --expect-nonce N` judges the
+  record again elsewhere. A replay shows what the TPM signed for a nonce chosen before that boot; it is not a live
+  exchange and is a lab instrument only.
 
 Built on the NucBox and booted there in a VM (2026-12-05):
 
-- The image boots: firmware verifies the signature, the kernel reports Secure Boot and lockdown, the verified root
-  mounts, the agent answers. The console shows no login prompt.
-- The attach passes every boot check with the image's digest listed, and refuses with no digest or another digest
-  listed. The digest firmware measured into PCR 4 equals the one computed from the built file.
+- The image boots: firmware verifies the signature, the kernel reports Secure Boot and lockdown, the agent answers.
+  The console shows no login prompt. One press of the power button shuts it down cleanly.
+- The attach passes every boot check (23 checks) with the image's digest listed, and refuses with no digest or
+  another digest listed. The digest firmware measured into PCR 4 equals the one computed from the built file.
 - The one refusal left is the right one: the VM's TPM is software, and the format wants an on-die firmware TPM.
   (The lab run swaps the pinned roots for the software TPM's own lab authority; the maker check still refuses.)
 - The provisional point about PCR 12 is settled for this systemd (255): the stub records nothing there for an
   embedded command line, so rule 7 stands as written. PCR 9 held only the kernel's own records.
 
-What this half does not show: the image on real hardware (it needs the lab certificate enrolled in the NucBox's
-firmware, Secure Boot turned on, and a reboot, all at the machine); the owner's Ubuntu as a guest with the PCIe
-switch and five cards passed through; and reproducibility, since two builds of one source were not compared. The
-image is far larger than it should be (about 425 MB, nearly all of it firmware files in the initrd) and carries
-QEMU but starts no guest yet. Build notes: mkosi 20.2 on noble must run as root, needs `bootctl` on its search
-path, and names a package Ubuntu renamed (`libtss2-mu0`), so the build used a patched private copy of mkosi.
+Prepared for the NucBox itself, not yet run: the image, the lab certificate (`db.cer`) and the self-test's inputs
+are in `EFI/enclave` on the Ubuntu disk's boot partition, with a boot entry after Ubuntu's. Running it needs a
+person at the machine: add the certificate to the firmware's allowed signatures, turn Secure Boot on, start the
+entry. While Secure Boot is on the box's Ubuntu does not start (its kernel is unsigned), so the setting goes back
+off afterwards.
+
+What this half does not show: the image on real hardware; the owner's Ubuntu as a guest with the PCIe switch and
+five cards passed through (the image carries QEMU but starts no guest, and has no driver for the box's wired
+network ports or its Wi-Fi yet); and where a real host's network settings come from, which cannot be the measured
+image. Build notes: mkosi 20.2 on noble must run as root, needs `bootctl` on its search path, and names a package
+Ubuntu renamed (`libtss2-mu0`), so the build used a patched private copy of mkosi.
 
 ## Stages
 
