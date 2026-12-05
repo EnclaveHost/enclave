@@ -1,6 +1,6 @@
 [Unit]
 Description=Enclave host image self-test (lab: one attach exchange judged on the machine itself)
-After=multi-user.target systemd-udev-settle.service
+After=basic.target enclave-host-agent.service
 
 [Service]
 Type=oneshot

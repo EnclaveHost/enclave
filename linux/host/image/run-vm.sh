@@ -31,13 +31,21 @@ sgdisk -n 1:2048:0 -t 1:ef00 "$D" >/dev/null
 mkfs.fat --offset 2048 -F 32 "$D" 1047535 >/dev/null
 mmd -i "$D@@1M" ::/EFI ::/EFI/BOOT ::/EFI/enclave
 mcopy -i "$D@@1M" "$IMG" ::/EFI/BOOT/BOOTX64.EFI
+[ -f "$ST/owner-guest.conf" ] && mcopy -i "$D@@1M" "$ST/owner-guest.conf" ::/EFI/enclave/
 if [ -d "$ST/lab" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab; for f in "$ST"/lab/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/; done; fi
 swtpm socket --tpm2 --tpmstate dir="$ST/tpm" --ctrl type=unixio,path="$ST/swtpm.sock" --daemon --pid file="$ST/swtpm.pid"
-exec qemu-system-x86_64 -name enclave-host-lab -machine q35,accel=kvm,smm=on -cpu host -smp 4 -m 4096 \
+# VM_REHEARSE_OWNER=1 gives the VM what the owner guest needs, to rehearse it: an emulated IOMMU, the disk as an
+# NVMe controller and a USB controller (all three get handed to the inner guest), and more memory.
+DISK="-drive if=virtio,format=raw,file=$D"; MACHINE=q35,accel=kvm,smm=on; MEM=4096; EXTRA=
+if [ -n "${VM_REHEARSE_OWNER-}" ]; then
+  DISK="-drive if=none,id=d0,format=raw,file=$D -device nvme,drive=d0,serial=enclave-lab"; MACHINE=q35,accel=kvm,smm=on,kernel-irqchip=split; MEM=12288
+  EXTRA="-device intel-iommu,intremap=on,caching-mode=on -device qemu-xhci -vga std"
+fi
+exec qemu-system-x86_64 -name enclave-host-lab -machine $MACHINE -cpu host -smp 4 -m $MEM $EXTRA \
   -global driver=cfi.pflash01,property=secure,value=on \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
   -drive if=pflash,format=raw,file="$ST/vars.fd" \
-  -drive if=virtio,format=raw,file="$D" \
+  $DISK \
   -chardev socket,id=tpm,path="$ST/swtpm.sock" -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-tis,tpmdev=tpm0 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:7411-:7411 -device virtio-net-pci,netdev=n0 \
   -device virtio-rng-pci -display none -serial file:"$ST/console.log" -monitor unix:"$ST/mon",server,nowait

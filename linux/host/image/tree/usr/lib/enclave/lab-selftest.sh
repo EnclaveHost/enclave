@@ -6,22 +6,12 @@
 # The record (frame.json) is judged again elsewhere with `lab-attach.mjs --replay`.
 set -u
 say() { echo "[enclave self-test] $*"; }
-V=/sys/firmware/efi/efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
-ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
-udevadm settle --timeout=30 2>/dev/null
-U=$(tail -c +5 "$V" 2>/dev/null | tr -d '\000' | tr A-F a-f)
-case "$U" in *[!0-9a-f-]*|"") U=;; esac
-# the partition the firmware started this image from when the boot stub recorded it, else every EFI system partition
-if [ -n "$U" ] && [ -b "/dev/disk/by-partuuid/$U" ]; then C="/dev/disk/by-partuuid/$U"
-else C=$(lsblk -rno PATH,PARTTYPE | awk -v t="$ESP_TYPE" 'tolower($2) == t { print $1 }'); fi
-M=/run/enclave-esp; mkdir -p "$M"; F=
-for d in $C; do
-  mount -t vfat -o ro,nosuid,nodev,noexec "$d" "$M" 2>/dev/null || continue
-  if [ -d "$M/EFI/enclave/lab" ]; then F=$d; fi
-  umount "$M"; [ -n "$F" ] && break
-done
-[ -n "$F" ] || { say "no EFI/enclave/lab folder on a boot partition: nothing to do"; exit 0; }
-mount -t vfat -o rw,nosuid,nodev,noexec,umask=077 "$F" "$M" || { say "cannot mount the boot partition"; exit 0; }
+. /usr/lib/enclave/esp.sh
+M=$ESP_MNT
+F=$(esp_device) || { say "no EFI/enclave folder on a boot partition: nothing to do"; exit 0; }
+esp_mount "$F" ro || { say "cannot mount the boot partition"; exit 0; }
+[ -d "$M/EFI/enclave/lab" ] || { umount "$M"; say "no EFI/enclave/lab folder: nothing to do"; exit 0; }
+umount "$M"; esp_mount "$F" rw || { say "cannot mount the boot partition"; exit 0; }
 E=$M/EFI/enclave/lab
 if [ -d "$E" ]; then
   export ENCLAVE_TPM_DIR=/run/enclave-tpm; mkdir -p "$ENCLAVE_TPM_DIR"; chmod 700 "$ENCLAVE_TPM_DIR"

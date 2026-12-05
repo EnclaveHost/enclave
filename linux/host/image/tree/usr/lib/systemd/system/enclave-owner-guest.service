@@ -1,0 +1,17 @@
+[Unit]
+Description=Enclave host: the machine owner's own system as a guest
+After=basic.target enclave-lab-selftest.service
+
+[Service]
+Type=exec
+ExecStart=/bin/sh /usr/lib/enclave/owner-guest.sh start
+ExecStop=/bin/sh /usr/lib/enclave/owner-guest.sh stop
+ExecStopPost=/bin/sh /usr/lib/enclave/owner-guest.sh after
+TimeoutStopSec=180
+KillMode=mixed
+LimitMEMLOCK=infinity
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

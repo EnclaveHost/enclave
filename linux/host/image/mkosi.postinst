@@ -21,6 +21,6 @@ for u in systemd-tpm2-setup.service systemd-tpm2-setup-early.service systemd-pcr
          systemd-pcrextend.socket systemd-pcrextend@.service; do
   ln -sf /dev/null "$R/etc/systemd/system/$u"
 done
-systemctl --root="$R" enable systemd-networkd.service systemd-resolved.service enclave-host-agent.service enclave-lab-selftest.service
+systemctl --root="$R" enable systemd-networkd.service systemd-resolved.service enclave-host-agent.service enclave-lab-selftest.service enclave-owner-guest.service
 # the whole system is the image's initrd: it lives in memory and no file system is mounted at boot
 : > "$R/etc/fstab"
