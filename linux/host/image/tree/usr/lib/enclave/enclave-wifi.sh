@@ -30,6 +30,14 @@ if [ -f "$ESP_MNT/EFI/enclave/apps.conf" ] && [ ! -s "$ESP_MNT/EFI/enclave/opera
   fi
   K=
 fi
+# the key's public address beside it, so the owner (and a relay's operator list) can name this host's operator
+# without ever reading the key
+if [ -s "$ESP_MNT/EFI/enclave/operator.key" ] && [ ! -s "$ESP_MNT/EFI/enclave/operator-address.txt" ] && [ -f /usr/lib/enclave/operator-sign.mjs ]; then
+  A=$(printf 'address' | node /usr/lib/enclave/operator-sign.mjs "$ESP_MNT/EFI/enclave/operator.key" 2>/dev/null | sed -n 's/.*"address":"\(0x[0-9a-f]\{40\}\)".*/\1/p')
+  if [ -n "$A" ] && mount -o remount,rw "$ESP_MNT" 2>/dev/null; then
+    printf '%s\n' "$A" > "$ESP_MNT/EFI/enclave/operator-address.txt"; sync; mount -o remount,ro "$ESP_MNT" 2>/dev/null; say "this host's operator is $A"
+  fi
+fi
 for o in operator.key proof.key apps.conf leased.env lab/images; do
   [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && install -m 600 "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
 done
