@@ -98,12 +98,19 @@ So the hardware can carry the proof, and the verifier tells an ordinary Ubuntu b
 - **One source builds to one digest.** Two builds on the NucBox gave the same digest once the build-varying files
   were dropped (`mkosi.finalize`) and mkosi stopped signing: its signatures carry the signing time inside the
   measured bytes, while the one signature `build.sh` adds is outside them.
-- **No signing key is kept.** What the relay trusts is the digest, never the signer; the signature only lets the
-  firmware start the file, and whoever holds a key the firmware trusts can start other files on that machine (which
-  would measure differently and be refused at attach). So the lab image is signed by `sign-once.sh` with a key made
-  in memory, used for that one signature and destroyed: its certificate trusts one file. The first lab keys, which
-  sat on the NucBox's disk, were destroyed on 2026-12-05. For released images the choice is open: a single-use
-  signer per release, or an Enclave release authority whose key lives in a hardware token.
+- **Signing: the Enclave Secure Boot Authority.** One certificate that every Enclave host adds to its firmware once;
+  each image release is signed by a certificate issued under it, so a new release needs no firmware visit. What the
+  relay trusts stays the digest, never the signer: the signature only lets the firmware start the file, and a file
+  signed by a stolen key would measure differently and be refused at attach.
+  The authority's key is stored nowhere (`linux/host/authority/`): each use asks the owner's Trezor for a value only
+  that device computes, recomputes an RSA key from it in memory by a frozen derivation, uses it and wipes it. The
+  wallet's recovery seed restores the authority and no computer holds it. It is RSA because PC firmware verifies
+  little else: in the VM's firmware an image chained to a P-256 root was refused and the same chain under an RSA
+  root booted, so no key a hardware wallet signs with, and no post-quantum key, can sit in the firmware's chain
+  today. The limit of this arrangement: the key is in the owner's computer's memory for the seconds a signing takes.
+  Each release's own key (`image/sign-release.sh`) is made in memory on the build machine, signs one file and is
+  destroyed. Rehearsed end to end with a test secret; **the real authority does not exist until the owner runs it
+  with the device**, and `sign-once.sh` (a single-use self-signed signer) remains for lab images.
 - `linux/host/lab-agent.mjs`: the attach exchange served from inside the image over the network.
 - `lab-selftest.sh` in the image: the same exchange judged on the machine itself at boot, with no network, shown on
   the screen and recorded on the boot partition in `EFI/enclave/lab` (it does nothing unless that folder exists).
