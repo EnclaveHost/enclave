@@ -21,6 +21,10 @@ if [ -n "${ENCLAVE_PREBUILT-}" ]; then
 else
   sh "$HERE/prebuild.sh" "$WORK/mkosi.extra/usr/lib/enclave"
 fi
+# Node is the pinned official build (prebuild.sh), as /usr/bin/node: the distribution's package is not installed
+mkdir -p "$WORK/mkosi.extra/usr/bin"
+if [ -n "${ENCLAVE_PREBUILT-}" ]; then install -m 755 "$ENCLAVE_PREBUILT/node" "$WORK/mkosi.extra/usr/bin/node"
+else mv "$WORK/mkosi.extra/usr/lib/enclave/node" "$WORK/mkosi.extra/usr/bin/node"; fi
 # the tunnel agent's one dependency: the WebSocket client the rest of the platform uses, from this tree's own copy
 mkdir -p "$WORK/mkosi.extra/usr/lib/enclave/node_modules"
 cp -a "$HERE/../../../node_modules/ws" "$WORK/mkosi.extra/usr/lib/enclave/node_modules/ws"

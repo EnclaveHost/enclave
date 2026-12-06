@@ -429,6 +429,25 @@ Not reached, so still never run on this host: the certificate request, the netwo
 Also open: a claim on the real chain is the operator key's own transaction unless app-funded lease gas is configured
 (`leased.env` with `lease-gas.json`, which the next image copies), and that key holds nothing.
 
+### The second round: admitted, renewed, and the network agent did not start (2026-12-06, 00:42Z to 01:16Z)
+
+Still no signature. The installed image cannot be changed, but `leased.env` is the lease service's environment, so for
+one boot it also carried `NODE_TLS_REJECT_UNAUTHORIZED=0`: for that process the effect on the probe is the fix above
+(the report still has to bind the key the connection presented). It is a test setting and was removed with the rest;
+it also stops that process checking its other TLS peers, which is why it is not a way to run.
+
+On the same private fork: the host claimed at 00:47:03Z, the guest was admitted (no release followed), and **the host
+renewed the lease by itself at 01:15:29Z**, the guest having run under it for 28 minutes on the real machine and TPM.
+
+**The network agent never started.** `enclave-network-agent.service` was restarted 112 times and stopped each time at
+`node:stream does not provide an export named 'duplexPair'`: Ubuntu's Node is 18.19 and the agent needs a newer one.
+Fixed in source: the image ships the official Node 22.23.5, pinned by digest (`prebuild.sh`), as `/usr/bin/node`, and
+no longer installs the distribution's. An image built so (`e0f219edd63c…`) was booted in the VM rehearsal: its
+services ran under that Node, the self-test judged the software TPM as before, and the boot script made
+`operator.key`, `proof.key` and the operator's address. It is not signed and not installed.
+
+Not reached: the agent's own work on this host (circuits, the route), and the certificate request.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).
