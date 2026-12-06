@@ -1222,3 +1222,30 @@ test("retention: an order kept after a finalize-side timeout survives a relay re
   assert.equal(r.code, 200, JSON.stringify(r.body)); assert.equal(r.body.ca, "zerossl");
   assert.equal(ca1.calls.newOrder, c.before.o1 + 1, "resumed, not re-ordered"); assert.equal(ca2.calls.newOrder || 0, c.before.o2);
 });
+
+// ---- a Linux host's own request (network/linuxhost-app-serve.mjs), end to end against this handler -------------------
+// The host-side code and this relay-side code had only met through doubles. Here the real request a Linux host builds
+// (the app's name for its deployment, the guest front's own CSR, the operator's signature and no relay key) goes
+// through the real gates and a mock CA, for a row that is served owner-only and is not otherwise an eligible host.
+test("a Linux host's certificate request for a guest it runs is issued: its own client against this handler", async () => {
+  const { certifyLinuxHostApp, appNameFor } = await import("../network/linuxhost-app-serve.mjs");
+  const id = "0x" + "5f".repeat(32), name = appNameFor(id), endpoint = "https://enclave771.example";
+  const key = await genKey(), csrPem = await csrFor(name, { key });
+  const spki = await spkiHashOf(csrPem);
+  const before = rows; rows = [leaseRow({ id, runner: RUNNER })];
+  INELIGIBLE.add(RUNNER.toLowerCase());                       // a host-attested row: never "eligible" by itself
+  const served = [];
+  ctx.ownerServesDeployment = (epId, d) => { served.push([epId, d.id]); return String(d.id).toLowerCase() === id; };
+  let installed = null;
+  const front = async ({ pathName, method = "GET", body }) => pathName === "/.well-known/enclave-csr" ? { status: 200, text: csrPem }
+    : pathName === "/.well-known/enclave-cert" && method === "POST" ? (installed = body, { status: 200, text: JSON.stringify({ installed: true }) }) : { status: 404, text: "" };
+  const relay = async (url, init) => { const res = {}; await handleCerts({ method: init.method, body: JSON.parse(init.body) }, res, new URL(url), ctx);
+    return { status: res.code, json: async () => res.body }; };
+  try {
+    const r = await certifyLinuxHostApp({ port: 1, spkiSha256: spki, name, endpoint, relay: "http://x", sign: (message) => OP.signMessage({ message }),
+      csr: { parse: parseCsr, message: issueMessage }, fetch: relay, request: front });
+    assert.equal(r.installed, true, JSON.stringify(r));
+    assert.match(sanOf(installed), new RegExp(name.replace(/\./g, "\\.")));
+    assert.ok(served.length >= 1, "the owner-only rule was the one that admitted it");
+  } finally { rows = before; INELIGIBLE.delete(RUNNER.toLowerCase()); delete ctx.ownerServesDeployment; }
+});

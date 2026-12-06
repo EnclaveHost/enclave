@@ -482,6 +482,24 @@ without warning at times; whether its firmware TPM counts those is not known.
 
 The release image built from this source is `572d56cf14f4…`; it is not signed and not installed.
 
+### Proof of time, the certificate request and the circuits, each without the owner (2026-12-06, 05:30Z to 05:50Z)
+
+- **Proof of time.** In the VM rehearsal the host, five minutes after its guest was admitted, signed a proof with the
+  proof key it had made and sent `checkpointMany` to the proof-of-time contract on the fork (the real contract's code
+  and state): accepted.
+- **The certificate request.** `test/certs.test.mjs` now runs the host's own client (`certifyLinuxHostApp`) against
+  the relay's real handler and a mock CA, for a row that is served owner-only and is not otherwise an eligible host:
+  the name, the guest's request, the operator's signature and the installed chain agree. The guest front's side of it
+  is the one the SNP whole-VM host already uses.
+- **The circuits.** `test/netns/wg-e2e.sh` passes with the very `enclave-wg` binary the image carries: grants, the
+  outer and inner tunnels, the control circuit, visitors reaching an enclave through an exit, the checker's nine checks.
+- **The platform host policy.** Providers and the relay ask it before they serve a host. The live relay reports it
+  "not activated (the admin has anchored no policy)", so a newly registered host is admitted without a further act.
+
+Still only provable on the real network: the network agent as one process on this host, admitting the guest again
+once its certificate is installed and publishing the route. That code is the SNP whole-VM host's, live on metal0, but
+for the kind of proof it checks.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).
