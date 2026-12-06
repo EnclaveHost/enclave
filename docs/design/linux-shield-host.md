@@ -448,6 +448,40 @@ services ran under that Node, the self-test judged the software TPM as before, a
 
 Not reached: the agent's own work on this host (circuits, the route), and the certificate request.
 
+### The whole flow rehearsed in a VM, with no signature and no gas (2026-12-06, 02:50Z to 03:25Z)
+
+A lab build of the image (`build.sh` with `ENCLAVE_LAB_EK_ROOTS`: the same source, plus a software TPM's authority and
+maker id; another image with another digest, listed by no relay) was booted in QEMU on the NucBox under Secure Boot
+with a throwaway signer, against a private fork of Base and a local copy of the relay's hub and host sponsorship
+(`linux/host/lab-relay-full.mjs`), both reached through unsaved routes on the download host. Owner, operator, sponsor
+verifier and bundler were throwaway keys that meant something only on the fork; all are deleted.
+
+What ran, in the order the real plan has it:
+
+- attach under a name nobody registered; **sponsored registration through the real paymaster contract's code, with
+  the proof key the image had just made**; then, after `forgetHardware` on the fork, **a second registration of the same
+  operator key under a new name**, which is what the NucBox has to do (the relay sponsors no name that is registered
+  already, so `nucbox-linux` can never gain a proof key that way);
+- **the host attached again by itself once registered** (new), so the relay's row served the owner who had signed a
+  hosting delegation, not only the operator;
+- claim of that owner's deployment, image fetch, guest start, **admission by the report with the probe fix and no
+  TLS setting**, "running as ..., front on 18443";
+- the network agent started under Node 22 and stayed up.
+
+Found and fixed on the way: the lease service gave the network agent one chain endpoint and the agent refuses fewer
+than two independent ones (it would have stopped at once on the real box too; now the platform's list unless the
+owner names two); the host did not attach again after registering, so its delegations were unknown to the relay.
+
+What a rehearsal cannot show: the agent's circuits and the route. Run on the workstation with the box's own
+directories and checkers, the agent got as far as the guard providers and was refused for the right reason: "the
+request is not from an active registered host" (the rehearsal's name is registered only on the fork). Also unshown:
+the live relay, which is older than main and hand-patched; a certificate (ACME is real); app-funded lease gas.
+One thing the rig showed about itself: a software TPM that is stopped without a shutdown a few times locks itself
+(`TPM_RC_LOCKOUT` on ActivateCredential) and the host then cannot attach until it clears. The NucBox loses power
+without warning at times; whether its firmware TPM counts those is not known.
+
+The release image built from this source is `572d56cf14f4…`; it is not signed and not installed.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

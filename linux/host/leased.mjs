@@ -59,6 +59,9 @@ async function main() {
   const images = read(`${BOOT}/images`).split(/\s+/).filter((l) => /^[0-9a-f]{64}(:[0-9a-f]{64})?$/.test(l));
   if (!images.length) { log("the operator admits no host image (images): this host takes no leases"); return; }
   const policy = { ekRoots: fs.readFileSync(`${LIB}/lab/relay/fixtures/tpm-roots.pem`, "utf8"), images };
+  // a lab image (build.sh with ENCLAVE_LAB_EK_ROOTS) also carries the software TPM's maker id; a release image has no such file
+  const labMakers = read(`${LIB}/lab/relay/fixtures/lab-tpm-makers`).split(/\s+/).filter((m) => /^[0-9a-f]{8}$/.test(m));
+  if (labMakers.length) { policy.labTpmMakers = labMakers; log(`LAB IMAGE: also admits TPM maker(s) ${labMakers.join(", ")}; this host's proofs mean nothing outside a rehearsal`); }
   let name = ""; for (let i = 0; i < 120 && !(name = read(`${RUN}/host-name`).trim()); i++) await new Promise((r) => setTimeout(r, 5000));
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { log("the tunnel agent has not named this host: no leases"); return; }
   const relay = (/^relay=wss?:\/\/([A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?)\//m.exec(read(`${RUN}/host.conf`)) || [])[1] || "api.enclave.host";
@@ -103,6 +106,9 @@ async function main() {
         const r = await sponsoredRegister({ relayBase: `https://${relay}`, name, transportKey, operator: chain.operatorAccount(), client, registry: chain.addresses.registry, log,
           args: { endpoint, repo: "EnclaveHost/enclave", measurement: "0x" + String(hostProof.current.image).slice(0, 64), cpuPricePerSec6: conf.cpuPricePerSec6, gpuPricePerSec6: 0, proofKey: proof || "0x0000000000000000000000000000000000000000" } });
         log(`registered ${endpoint} to ${address} through the paymaster (${String(r.tx || "").slice(0, 18)}…)`);
+        // the relay learns a host's hosting delegations at attach, and this host attached before it was registered:
+        // attach again, now as a registered operator, so the owners who delegated to it are served from the start
+        await new Promise((res) => execFile("systemctl", ["restart", "enclave-agent.service"], { timeout: 60000 }, (e) => { if (e) log(`the tunnel agent did not restart: ${String(e.message).slice(0, 160)}`); res(); }));
         continue;
       }
     } catch (e) { log(`not registered yet: ${String(e.shortMessage || e.message).slice(0, 240)}`); }
@@ -120,7 +126,7 @@ async function main() {
     if (fs.existsSync(`${BOOT}/ek.crt`) && !fs.existsSync(`${NET}/tpm/ek.crt`)) fs.copyFileSync(`${BOOT}/ek.crt`, `${NET}/tpm/ek.crt`);
     fs.writeFileSync(`${NET}/policy.json`, JSON.stringify(policy), { mode: 0o600 });
     const { config, expectedFiles } = linuxHostAgentConfig({ stateDir: NET, lib: LIB, operatorKeyFile: `${BOOT}/operator.key`, runner: enclaveId, endpoint, relayBase,
-      addressBook: (process.env.ADDRESS_BOOK_ADDRESS || "0xab214342d5A490150A4A977063A2f88E21F80907").trim(), rpc: conf.rpc.length ? conf.rpc : ["https://base-rpc.publicnode.com"], checkers: conf.checkers,
+      addressBook: (process.env.ADDRESS_BOOK_ADDRESS || "0xab214342d5A490150A4A977063A2f88E21F80907").trim(), rpc: conf.rpc.length >= 2 ? conf.rpc : chain.rpcUrls(), checkers: conf.checkers,   // the agent wants independent origins that agree: one is refused
       dns: [{ address: "1.1.1.1:443", serverName: "cloudflare-dns.com", path: "/dns-query" }, { address: "8.8.8.8:443", serverName: "dns.google", path: "/resolve" }],
       policyFile: `${NET}/policy.json`, tpmDir: `${NET}/tpm`, directories: conf.directories, apps });
     for (const f of fs.readdirSync(`${NET}/expected`)) if (!expectedFiles.some(([file]) => file.endsWith("/" + f))) fs.rmSync(`${NET}/expected/${f}`, { force: true });

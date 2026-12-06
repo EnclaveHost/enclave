@@ -34,7 +34,7 @@ mcopy -i "$D@@1M" "$IMG" ::/EFI/BOOT/BOOTX64.EFI
 [ -f "$ST/owner-guest.conf" ] && mcopy -i "$D@@1M" "$ST/owner-guest.conf" ::/EFI/enclave/
 [ -f "$ST/host.conf" ] && mcopy -i "$D@@1M" "$ST/host.conf" ::/EFI/enclave/
 # hosting rehearsals: a throwaway operator key and the owner's hosting settings, as the boot partition would carry them
-for f in operator.key proof.key apps.conf; do [ -f "$ST/$f" ] && mcopy -i "$D@@1M" "$ST/$f" ::/EFI/enclave/; done
+for f in operator.key proof.key apps.conf leased.env lease-gas.json delegations.json; do [ -f "$ST/$f" ] && mcopy -i "$D@@1M" "$ST/$f" ::/EFI/enclave/; done
 if [ -d "$ST/lab" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab; for f in "$ST"/lab/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/; done; fi
 if [ -d "$ST/lab/tenant" ]; then mmd -i "$D@@1M" ::/EFI/enclave/lab/tenant; for f in "$ST"/lab/tenant/*; do [ -f "$f" ] && mcopy -i "$D@@1M" "$f" ::/EFI/enclave/lab/tenant/; done; fi
 swtpm socket --tpm2 --tpmstate dir="$ST/tpm" --ctrl type=unixio,path="$ST/swtpm.sock" --daemon --pid file="$ST/swtpm.pid"

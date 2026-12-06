@@ -33,6 +33,9 @@ L="$WORK/mkosi.extra/usr/lib/enclave/lab"; mkdir -p "$L/linux/host" "$L/relay/fi
 cp "$HERE/../lab-attach.mjs" "$HERE/../linuxhost-evidence.mjs" "$L/linux/host/"
 for f in vbs-credential vbs-verify vbs-tcglog vbs-tcglog-core avf-verify vbs-tpm vbs-policy linuxhost-verify; do cp "$HERE/../../../relay/$f.mjs" "$L/relay/"; done
 cp "$HERE/../../../relay/fixtures/tpm-roots.pem" "$L/relay/fixtures/"
+# LAB ONLY (ENCLAVE_LAB_EK_ROOTS=FILE): a rehearsal image for a VM with a software TPM also trusts that TPM's own
+# authority. It is another image with another digest; no relay lists it and the release build never sets this.
+if [ -n "${ENCLAVE_LAB_EK_ROOTS-}" ]; then cat "$ENCLAVE_LAB_EK_ROOTS" >> "$L/relay/fixtures/tpm-roots.pem"; echo "${ENCLAVE_LAB_TPM_MAKERS:-00001014}" > "$L/relay/fixtures/lab-tpm-makers"; echo "LAB IMAGE: trusts the software TPM authority in $ENCLAVE_LAB_EK_ROOTS"; fi
 cd "$WORK"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1764806400}
 ${MKOSI:-mkosi} --force ${MKOSI_EXTRA_PATH:+--extra-search-path "$MKOSI_EXTRA_PATH"} \

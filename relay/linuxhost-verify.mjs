@@ -114,7 +114,12 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
       if (!pol.trust.pins.length) check("1 ek: chains to a pinned TPM root", false, "no pinned TPM roots in policy: refusing (fail closed)");
       else { const r = verifyEkChain(ekLeaf, extra, pol.trust, pol.now); check("1 ek: chains to a pinned TPM root", r.ok, r.ok ? "" : r.reason); }
       let mfr = null; try { mfr = tpmManufacturerOf(ekDer); } catch (e) { warnings.push(`ek SAN: ${e.message}`); }
-      check("1 ek: on-die firmware TPM (SAN tpmManufacturer AMD/Intel)", !!mfr && !!TPM_MANUFACTURERS_ON_DIE[mfr], mfr ? `id:${mfr}` : "no tcg-at-tpmManufacturer in the SAN");
+      // LAB ONLY: policy.labTpmMakers names further makers (a software TPM's) for a rehearsal in a VM. No relay's
+      // configuration and no release image sets it: the hub's policy is built from two settings (roots, images), and a
+      // host image carries the list only when it was built as a lab image, which is another image with another digest.
+      const labMaker = !!mfr && !TPM_MANUFACTURERS_ON_DIE[mfr] && Array.isArray(policy.labTpmMakers) && policy.labTpmMakers.includes(mfr);
+      if (labMaker) warnings.push(`LAB: TPM maker ${mfr} admitted by the lab policy; this is not an on-die TPM`);
+      check("1 ek: on-die firmware TPM (SAN tpmManufacturer AMD/Intel)", !!mfr && (!!TPM_MANUFACTURERS_ON_DIE[mfr] || labMaker), mfr ? `id:${mfr}${labMaker ? " (LAB maker)" : ""}` : "no tcg-at-tpmManufacturer in the SAN");
       check("1 ek: the certificate the credential was minted for", !!(mintedFor && Buffer.isBuffer(mintedFor.ekCert)) && eq(mintedFor.ekCert, ekDer), mintedFor && mintedFor.ekCert ? "" : "no mint record: refusing (fail closed)");
     } else for (const n of ["1 ek: chains to a pinned TPM root", "1 ek: on-die firmware TPM (SAN tpmManufacturer AMD/Intel)", "1 ek: the certificate the credential was minted for"]) skip(n, "certificate did not parse");
   }

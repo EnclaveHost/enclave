@@ -63,7 +63,7 @@ export function verifyLinuxHostVmProof(doc, spki, nonce, { deploymentId, expecte
   try {
     if (!policy || !Array.isArray(policy.images) || !policy.images.length || !policy.ekRoots) return no('explicit TPM roots and admitted host images are required');
     if (!hostSession) return no('a complete authenticated host session is required');
-    const host = verifyLinuxHostEvidence(hostSession, { ekRoots: policy.ekRoots, ekRootPins: policy.ekRootPins, images: policy.images, now: policy.now });
+    const host = verifyLinuxHostEvidence(hostSession, { ekRoots: policy.ekRoots, ekRootPins: policy.ekRootPins, images: policy.images, now: policy.now, ...(policy.labTpmMakers ? { labTpmMakers: policy.labTpmMakers } : {}) });
     if (!host.ok || !host.admissible || !host.boot?.hostKey) return no('host boot verification failed: ' + host.reasons.join('; '));
     // the key comes only from the attach the TPM checks just authenticated
     return judgeLinuxHostVmReport(doc, spki, nonce, { deploymentId, expected, launch, hostKey: Buffer.from(host.boot.hostKey, 'hex') });

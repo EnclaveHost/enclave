@@ -248,3 +248,18 @@ test("a host proves its own boot to its own agent, and only an admissible one", 
   assert.throws(() => new LinuxHostProof({ ...machine(), policy: { ekRoots: policy.ekRoots, images: [] } }), /explicit policy/);
 });
 
+
+test("a TPM maker that is not on-die is refused, and admitted only by an explicit lab policy naming it", { skip: !haveOpenssl }, async () => {
+  const { issueEk } = await import("./fixtures/vbs-synthetic.mjs");
+  const other = issueEk(world.dir, { manufacturer: "4E544300" }).cert;   // a discrete TPM vendor id, under the same pinned CA
+  const swap = (input) => { input.evidence.ek.cert = Buffer.from(other).toString("base64"); input.mintedFor.ekCert = other; };
+  const refused = attach(world, { mutate: swap });
+  assert.equal(refused.admissible, false);
+  assert.ok(refused.reasons.some((r) => /on-die firmware TPM/.test(r)), refused.reasons.join("; "));
+  const id = /id:([0-9a-fA-F]{8})/.exec(refused.reasons.join(" "))[1];
+  // another maker's name in the lab list changes nothing
+  assert.equal(attach(world, { mutate: swap, policy: { labTpmMakers: ["00000000"] } }).admissible, false);
+  const lab = attach(world, { mutate: swap, policy: { labTpmMakers: [id] } });
+  assert.ok(!lab.reasons.some((r) => /on-die firmware TPM/.test(r)), lab.reasons.join("; "));
+  assert.ok(lab.warnings.some((w) => /^LAB: /.test(w)), "a lab admission says so");
+});
