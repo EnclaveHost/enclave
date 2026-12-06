@@ -12,10 +12,14 @@
 //                                       are not routed (no network agent is started)
 //   rpc=https://HOST/...[,...]          chain RPCs for the network agent (default: one public Base RPC)
 //   directories=https://HOST[,...]      the Enclave network's public directories, as the operator's other hosts name them
+// leased.env (optional) is this service's environment: the app-funded lease gas settings of network/lease-gas-runtime.mjs
+// (ENCLAVE_LEASE_GAS_FILE=/run/enclave/boot/lease-gas.json for the reviewed record left beside it, _DIGEST, _RPCS,
+// _RELAYS), or other chain endpoints (BASE_RPC, BASE_RPCS). Without gas settings a claim is the operator key's own
+// transaction, and that key holds nothing.
 // With checkers it also keeps the network agent (enclave-network-agent.service: network/privacy-agent.mjs, bundled)
 // told which apps run here, and gets each guest's own key a certificate for its name (network/linuxhost-app-serve.mjs).
 //   cpu-price-per-sec6=N                what this host asks per second for the whole machine (default 12)
-// The operator key is this host's own (made at boot when apps.conf first appears) and holds no funds. A host the
+// The operator key and the proof key are this host's own (made at boot when apps.conf first appears); neither holds funds. A host the
 // registry does not know registers itself through the relay's paymaster route (windows/node/sponsor.mjs, as the
 // Shield host on Windows does): once per TPM, for the key its attach named. It never sends a registration it would
 // have to pay for, and it never takes over an endpoint registered to another key.
@@ -88,11 +92,14 @@ async function main() {
   for (let wait = 60_000; ; wait = Math.min(wait * 2, 1800_000)) {
     try {
       const e = await chain.readEnclave(enclaveId), holder = String(e.operator || "").toLowerCase();
-      if (holder === address && e.active !== false) break;
-      if (!/^0x0+$/.test(holder)) log(`${endpoint} is registered to ${holder}, not to this host's key ${address}; waiting`);
+      // the ledger refuses every claim of a host that published no proof key ("no proof key"), so a registration
+      // without this host's own is not one it can work under: register() by the same operator replaces it
+      const proof = chain.proofAddress ? chain.proofAddress() : null, proofPublished = !proof || String(e.proofKey || "").toLowerCase() === String(proof).toLowerCase();
+      if (holder === address && e.active !== false && proofPublished) break;
+      if (!/^0x0+$/.test(holder) && holder !== address) log(`${endpoint} is registered to ${holder}, not to this host's key ${address}; waiting`);
       else {
+        if (holder === address) log(`${endpoint} is registered without this host's proof key ${proof}: registering again through the paymaster, which sponsors a machine once (its owner clears an earlier sponsorship with forgetHardware)`);
         const transportKey = createPrivateKey(fs.readFileSync(`${RUN}/transport.key`));
-        const proof = chain.proofAddress ? chain.proofAddress() : null;
         const r = await sponsoredRegister({ relayBase: `https://${relay}`, name, transportKey, operator: chain.operatorAccount(), client, registry: chain.addresses.registry, log,
           args: { endpoint, repo: "EnclaveHost/enclave", measurement: "0x" + String(hostProof.current.image).slice(0, 64), cpuPricePerSec6: conf.cpuPricePerSec6, gpuPricePerSec6: 0, proofKey: proof || "0x0000000000000000000000000000000000000000" } });
         log(`registered ${endpoint} to ${address} through the paymaster (${String(r.tx || "").slice(0, 18)}…)`);

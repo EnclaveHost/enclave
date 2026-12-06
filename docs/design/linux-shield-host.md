@@ -399,6 +399,36 @@ only when all of these exist:
    The old path that carried an app's TLS through the relay's tunnel is retired on main ("Application connections
    use their own hostname"), so the Enclave network agent is the only data path.
 
+### The first lease the NucBox took: on a private copy of the chain (2026-12-05, 23:30Z to 00:00Z)
+
+No image was signed for this. The image already installed (`d10a1876`) reads `leased.env`, so the lease service was
+pointed, for one boot, at a private fork of Base (anvil on the workstation, reached through an unsaved route on the
+download host that passed only `eth_*` calls) in which a test deployment existed: a version of the small lab app
+(`linux/host/lab-app`) with a Linux host launch, published and funded there with impersonated accounts, owned by the
+host's own operator address. The app image was served by content address from the download host. Nothing was sent to
+the real chain, and the fork, the route, the files and the settings are gone again.
+
+What the real machine did, from its own log (`EFI/enclave/lab/host-log.txt`, written at shutdown):
+
+- it read the ledger, refused every other deployment for the stated reasons, and took the test one;
+- **its first claim was refused by the ledger: "no proof key".** The host had registered without one, and the live
+  ledger takes no claim from such a host. The same would have happened on the real chain. Fixed in source: the boot
+  script makes `proof.key` as it makes `operator.key`, and the lease service registers again when the registry does
+  not carry its proof key. For this machine that needs the paymaster's owner to clear the sponsorship once more
+  (`forgetHardware`), because a machine is sponsored once;
+- with a placeholder proof key set on the fork, **the claim went through, signed by the host's operator key; the
+  image was fetched and checked in about 30 s; the host service started the guest with the launch digest the version
+  lists**;
+- **admission failed: "self-signed certificate".** The probe of a guest the host has just started went through the
+  certificate check of every other local probe, but this guest's key has no certificate until the probe has returned
+  it. The guest was stopped after three minutes and the lease given back, as designed. Fixed in source: this one
+  probe (`localAttestedKey`, a Linux host's loopback probe only) takes nothing from the certificate; the report must
+  bind the key the connection presented, as before (`test/guest-probe-local-attested-key.test.mjs`).
+
+Not reached, so still never run on this host: the certificate request, the network agent, a renewal, a proof of time.
+Also open: a claim on the real chain is the operator key's own transaction unless app-funded lease gas is configured
+(`leased.env` with `lease-gas.json`, which the next image copies), and that key holds nothing.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

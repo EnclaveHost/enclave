@@ -90,7 +90,7 @@ export class LinuxHostLeases {
         if (refusal) { this.#refuse(id, refusal); if (held) await this.#release(id, 'held from before, and no longer taken'); continue; }
         if (!held) {
           if (!await this.chain.claimableBy(id, this.enclaveId)) { this.#refuse(id, 'the ledger will not let this host claim it'); continue; }
-          try { await this.chain.claimDeployment(id, this.enclaveId); } catch (e) { this.#refuse(id, 'the claim failed: ' + String(e.shortMessage || e.message).slice(0, 160)); continue; }
+          try { await this.chain.claimDeployment(id, this.enclaveId); } catch (e) { this.#refuse(id, 'the claim failed: ' + String(e.shortMessage || e.message).replace(/\s+/g, ' ').slice(0, 200)); continue; }
           this.log(`${id.slice(0, 10)}: claimed`);
         }
         await this.#start(id, d, version);

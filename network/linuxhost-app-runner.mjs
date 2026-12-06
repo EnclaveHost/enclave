@@ -10,7 +10,9 @@
 //                 answers with must be the same one. A version that lists no Linux host launch is never started.
 //   the launch    the files are handed to the host service (hostd.mjs) by name; only it starts guests.
 //   admission     probeGuest over the guest's own front with linuxHostVm: the report must verify under the key of this
-//                 boot (LinuxHostProof), for this deployment and a launch the version lists. A guest that is not
+//                 boot (LinuxHostProof), for this deployment and a launch the version lists. The front's key has no
+//                 certificate yet (it is asked for with the key this probe returns), so the probe takes nothing from
+//                 the certificate (localAttestedKey): the report binds the key the connection presented. A guest that is not
 //                 admitted in time is stopped; nothing is returned for it.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -79,7 +81,7 @@ export async function runLinuxHostApp({ deploymentId, versionConfig, frontPort, 
   for (;;) {
     try {
       const hostSession = await hostProof.get();
-      const r = await probe({ deploymentId, hostname: hostname || `${name}.invalid`, expected, openApp: () => open(frontPort), linuxHostVm: { policy, hostSession } });
+      const r = await probe({ deploymentId, hostname: hostname || `${name}.invalid`, expected, openApp: () => open(frontPort), linuxHostVm: { policy, hostSession }, localAttestedKey: true });
       if (r?.verified === true && r.ready === true) return { name, launchDigest, guestSvn: listed.guestSvn, spkiSha256: r.spkiSha256, frontPort };
       last = 'the front is not ready';
     } catch (e) {

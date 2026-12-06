@@ -23,10 +23,15 @@ function get(hostname,address,path,agent,pin,port=443){return new Promise((resol
  req.once('close',()=>clearTimeout(deadline));req.once('timeout',()=>req.destroy(new Error('guest probe timeout')));req.once('error',reject);
 });}
 const GUEST_BUSY=/attestation busy; retry|too many concurrent report requests/,GUEST_BUSY_RETRIES=5;
-export async function probeGuest({deploymentId,hostname,address,port=443,proxy,direct=false,expected,linux,shield,hostSession,pvm,snpVm,shieldVm,linuxHostVm,verifyLinuxHostVm=verifyLinuxHostVmProof,localUpstream,openApp,domainIndependent=false,verifySnp=judge,verifySnpVm=verifySnpVmProof,verifyShieldVm=verifyShieldVmProof,pinnedSpkiSha256=null,startupEgress=false,startupRoute=false,attestationBootstrap=false}){
+export async function probeGuest({deploymentId,hostname,address,port=443,proxy,direct=false,expected,linux,shield,hostSession,pvm,snpVm,shieldVm,linuxHostVm,verifyLinuxHostVm=verifyLinuxHostVmProof,localUpstream,openApp,domainIndependent=false,verifySnp=judge,verifySnpVm=verifySnpVmProof,verifyShieldVm=verifyShieldVmProof,pinnedSpkiSha256=null,startupEgress=false,startupRoute=false,attestationBootstrap=false,localAttestedKey=false}){
  if(startupRoute&&(!/^[0-9a-f]{64}$/.test(pinnedSpkiSha256||'')||expected?.requiresDesktop!==true||expected?.requiresConfigSocketServer!==true||expected?.requiresSecretsV1!==true||(!proxy&&!direct)||openApp||localUpstream||startupEgress||attestationBootstrap))throw new Error('native startup route requires a current attested key and explicit native secret policy');
  if(startupEgress&&(!openApp||proxy||pinnedSpkiSha256||expected.requiresConfigSocketServer!==true||expected.requiresSecretsV1!==true))throw new Error('startup egress requires a local configured secret command proof');
  if([proxy,localUpstream,openApp,direct].filter(Boolean).length!==1)throw new Error('guest probes require exactly one explicit app transport');
+ // A Linux host's first probe of a guest it has just started: the guest's front serves a key no certificate names
+ // yet (the certificate is asked for with the key this probe returns). Nothing is taken from the certificate then:
+ // the host's report must bind the key this very connection presented to our nonce, as for every guest, or the probe
+ // refuses. Only over the host's own loopback transport, and only for that platform's report.
+ if(localAttestedKey&&(!openApp||!linuxHostVm||proxy||direct||localUpstream||pinnedSpkiSha256||startupEgress||startupRoute||attestationBootstrap))throw new Error('a local attested-key probe is a Linux host\'s own first probe of its guest');
  if(attestationBootstrap&&(!direct||!isIP(address)||pinnedSpkiSha256||domainIndependent||startupEgress||
    !hostname||!/^0x[0-9a-f]{64}$/.test(deploymentId)||!expected||
    !/^[0-9a-f]{64}$/.test(expected.appSha256)||!/^[0-9a-f]{64}$/.test(expected.runtimeId)||
@@ -44,7 +49,7 @@ export async function probeGuest({deploymentId,hostname,address,port=443,proxy,d
      if(!key||verifiedKey&&createHash('sha256').update(key).digest('hex')!==verifiedKey)throw new Error('guest TLS key changed');
      observedPeerKeys.set(connection,key);
    }}:{})};
- const agent=(localUpstream||openApp)?new LocalAppHttpsAgent(localUpstream,deploymentId,{openApp,attestationOnly:startupEgress}):direct?new DirectHttpsAgent(routeTls):new SocksHttpsAgent(proxy,routeTls),nonce=randomBytes(32);
+ const agent=(localUpstream||openApp)?new LocalAppHttpsAgent(localUpstream,deploymentId,{openApp,attestationOnly:startupEgress||localAttestedKey}):direct?new DirectHttpsAgent(routeTls):new SocksHttpsAgent(proxy,routeTls),nonce=randomBytes(32);
  address=(localUpstream||openApp)?'127.0.0.1':address;
  try{
   // A route probe for a guest whose current proof bound TLS key K needs no new

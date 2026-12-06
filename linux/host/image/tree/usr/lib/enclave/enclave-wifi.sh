@@ -30,6 +30,16 @@ if [ -f "$ESP_MNT/EFI/enclave/apps.conf" ] && [ ! -s "$ESP_MNT/EFI/enclave/opera
   fi
   K=
 fi
+# the proof key, made the same way and for the same reason: the ledger takes no claim from a host that published none,
+# and the registration (once per machine) is where it is published, so it has to exist before the lease service starts
+if [ -f "$ESP_MNT/EFI/enclave/apps.conf" ] && [ ! -s "$ESP_MNT/EFI/enclave/proof.key" ]; then
+  K=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  if [ "${#K}" -eq 64 ] && mount -o remount,rw "$ESP_MNT" 2>/dev/null; then
+    ( umask 077; printf '0x%s\n' "$K" > "$ESP_MNT/EFI/enclave/proof.key" ); sync
+    mount -o remount,ro "$ESP_MNT" 2>/dev/null; say "made this host's proof key"
+  fi
+  K=
+fi
 # the key's public address beside it, so the owner (and a relay's operator list) can name this host's operator
 # without ever reading the key
 if [ -s "$ESP_MNT/EFI/enclave/operator.key" ] && [ ! -s "$ESP_MNT/EFI/enclave/operator-address.txt" ] && [ -f /usr/lib/enclave/operator-sign.mjs ]; then
@@ -38,7 +48,7 @@ if [ -s "$ESP_MNT/EFI/enclave/operator.key" ] && [ ! -s "$ESP_MNT/EFI/enclave/op
     printf '%s\n' "$A" > "$ESP_MNT/EFI/enclave/operator-address.txt"; sync; mount -o remount,ro "$ESP_MNT" 2>/dev/null; say "this host's operator is $A"
   fi
 fi
-for o in operator.key proof.key apps.conf leased.env delegations.json lab/images; do
+for o in operator.key proof.key apps.conf leased.env lease-gas.json delegations.json lab/images; do
   [ -f "$ESP_MNT/EFI/enclave/$o" ] && [ "$(wc -c < "$ESP_MNT/EFI/enclave/$o")" -le 8192 ] && install -m 600 "$ESP_MNT/EFI/enclave/$o" "/run/enclave/boot/${o##*/}"
 done
 [ -f /run/enclave/boot/host.conf ] && cp /run/enclave/boot/host.conf /run/enclave/host.conf
