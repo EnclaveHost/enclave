@@ -451,8 +451,11 @@ export function appHostVisible(row, nowSec){
 
 // Display-only inventory of owner-authorized work. This never grants marketplace
 // eligibility or adds capacity to pricing/placement. Leases come from the relay.
+// Enclave Shield is one tier on two platforms: a Windows host attaches as "hv-node" and a Linux host as
+// "linux-host" (relay/tunnel.js), and the relay holds both to the same owner-only rule, so both are listed here.
+export const OWNER_HOST_MODES = Object.freeze(["hv-node", "linux-host"]);
 export function ownerHostedDeploymentCount(row, nowSec){
-  if (!row || row.relay === true || row.mode !== "hv-node" || row.ownerOnly !== true
+  if (!row || row.relay === true || !OWNER_HOST_MODES.includes(row.mode) || row.ownerOnly !== true
       || row.eligible !== false || row.availability?.ok === false) return 0;
   const now = Number.isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000);
   const seen = Number(row.lastSeen);

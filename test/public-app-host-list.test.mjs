@@ -133,7 +133,14 @@ test("owner-only inventory counts only fresh, unexpired relay-authorized deploym
   assert.equal(ownerHostedDeploymentCount(row, NOW), 1);
   assert.equal(appHostVisible(row, NOW), false);
   assert.equal(ownerHostedDeploymentCount({ ...row, servesDeployments: [...row.servesDeployments, ...row.servesDeployments] }, NOW), 1);
-  for (const change of [{ ownerOnly: false }, { mode: "vbs" }, { eligible: true }, { relay: true },
+  // Enclave Shield on Linux (the row the relay gives the NucBox's measured Linux host) is listed by the same rule
+  const linux = { ...row, mode: "linux-host", tier: "linux-host" };
+  assert.equal(ownerHostedDeploymentCount(linux, NOW), 1);
+  assert.equal(appHostVisible(linux, NOW), false);
+  assert.equal(appHostVisible({ ...linux, serving: true, eligible: true }, NOW), false, "nor does it reach the public branch");
+  for (const change of [{ ownerOnly: false }, { eligible: true }, { relay: true }, { lastSeen: 0 }, { servesDeployments: [] }])
+    assert.equal(ownerHostedDeploymentCount({ ...linux, ...change }, NOW), 0, "linux-host " + JSON.stringify(change));
+  for (const change of [{ ownerOnly: false }, { mode: "vbs" }, { mode: "snp" }, { mode: "avf" }, { mode: "" }, { eligible: true }, { relay: true },
     { lastSeen: 0 }, { lastSeen: NOW - HOST_STALE_AFTER_SEC - 1 }, { availability: { ok: false } },
     { servesDeployments: [] }, { servesDeployments: [{ id, until: NOW }] },
     { servesDeployments: [{ id: "bad", until: NOW + 60 }] }, { servesDeployments: [{ id }] }]) {
@@ -163,6 +170,10 @@ test("owner-only rows appear only for the operator or a currently delegated wall
   for (const address of [null, undefined, "", "invalid", "0x" + "d".repeat(40), "0x" + "0".repeat(40)])
     assert.equal(ownerHostVisibleTo(row, address, NOW), false);
   assert.equal(ownerHostVisibleTo(row, operator, NOW), true);
+  const linux = { ...row, mode: "linux-host", tier: "linux-host" };
+  assert.equal(ownerHostVisibleTo(linux, operator, NOW), true, "a Shield host on Linux shows to its operator");
+  assert.equal(ownerHostVisibleTo(linux, owner, NOW), true, "and to a wallet whose delegation the relay lists");
+  assert.equal(ownerHostVisibleTo(linux, "0x" + "d".repeat(40), NOW), false);
   assert.equal(ownerHostVisibleTo(row, "0x" + "C".repeat(40), NOW), true);
   for (const expires of [NOW, NOW - 1, null, undefined, "bad"])
     assert.equal(ownerHostVisibleTo({ ...row, served: [{ owner, expires }] }, owner, NOW), false);

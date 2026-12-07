@@ -6,6 +6,8 @@ export const PROTECTION = Object.freeze({
     line: "Your app gets its own SEV-SNP guest: the processor encrypts its memory and keeps the host and its operator out." }),
   "hv-node": Object.freeze({ label: "Enclave Shield (Windows)", cls: "info",
     line: "Your app gets its own VBS-isolated partition: Microsoft's hypervisor keeps Windows out of its memory (our own test of that has not run yet). The hypervisor, the machine's owner and anyone with physical access stay trusted, and its memory is not encrypted." }),
+  "linux-host": Object.freeze({ label: "Enclave Shield (Linux)", cls: "info",
+    line: "Your app gets its own virtual machine on a Linux host that proved, through its TPM, that it booted one listed host image with Secure Boot on. The host system, the machine's owner and anyone with physical access stay trusted, and its memory is not encrypted." }),
   avf: Object.freeze({ label: "Phone protected VM (CPU only)", cls: "warn",
     line: "Your app gets its own protected VM: pKVM keeps Android out of its memory. The hypervisor, Google's attestation chain and the phone's hardware stay trusted." }),
 });

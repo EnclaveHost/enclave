@@ -57,7 +57,7 @@ export const OMISSION_LABELS = {
 //   avf      a phone's protected VM: its Android attestation chain to Google's root (verifyPvmHostWeb)
 //   hv-node  an Enclave Shield host: its TPM-quoted boot, with a credential THIS page mints (verifyShieldHostWeb)
 const VERIFIERS = { snp: "verifyMetalBoxWeb", avf: "verifyPvmHostWeb", "hv-node": "verifyShieldHostWeb" };
-export const TIER_NAMES = { snp: "AMD SEV-SNP", avf: "phone pVM", "hv-node": "Enclave Shield", vbs: "Windows VBS" };
+export const TIER_NAMES = { snp: "AMD SEV-SNP", avf: "phone pVM", "hv-node": "Enclave Shield", "linux-host": "Enclave Shield", vbs: "Windows VBS" };
 // what each check looks at, in a phrase for the "check it yourself" line
 export const EVIDENCE_OF = { snp: "its AMD SEV-SNP report", avf: "its protected VM's Android attestation", "hv-node": "its TPM-attested boot" };
 
@@ -152,6 +152,7 @@ export function verdictBadge(r) {
 export const boxVerifiable = (row) => !!(row && row.name && VERIFIERS[row.mode]);
 export function unverifiableReason(row) {
   const m = row && row.mode;
+  if (m === "linux-host") return "an Enclave Shield host on Linux. The relay verifies its TPM quote and measured host image when it attaches; this page cannot run that check yet.";
   if (m === "vbs") return "a Windows VBS enclave host. The relay verifies its enclave report when it attaches; this page cannot run that check yet.";
   return "a host that attached without hardware evidence the relay verified (a token or operator attach), so there is nothing for this page to challenge.";
 }
