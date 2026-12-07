@@ -111,7 +111,7 @@ test("the hub never lets a hello frame set the attach mode (pinned in source)", 
   const src = read("relay/tunnel.js");
   const hello = between(src, 'if (f.t === "hello") {', "return;\n      }", "relay/tunnel.js")
     .split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");   // code only: the comment names the old defect
-  assert.doesNotMatch(hello, /t\.mode\s*=/, "the hello handler must not assign t.mode: mode is the hub's verdict from bind()");
+  assert.doesNotMatch(hello, /t\.mode\s*=(?!=)/, "the hello handler must not assign t.mode: mode is the hub's verdict from bind()");   // an assignment; reading it (t.mode === ...) is fine
   assert.match(hello, /t\.declaredMode\s*=/, "what the box declares is kept as a declaration, nothing more");
 });
 
