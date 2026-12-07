@@ -9,7 +9,7 @@
 //
 // CAPACITY (eligible): the relay's own verdicts only. The row is a linux-host tunnel whose attach the hub verified
 // (it holds the boot's host key from that verdict), whose name is registered on chain and whose attach was signed by
-// that operator (the hub records `operator` only then), and whose id is that registered endpoint's. The one thing
+// that operator (the hub's row carries `ownerOnly` and `operator` only then), and whose id is that registered endpoint's. The one thing
 // taken from the host's own words narrows: it must say its operator opened it (availability.scope "market").
 //
 // PER APP (servesUntil, certificate): the deployment is public, active, leased to THIS row, names
@@ -58,8 +58,11 @@ export function createLinuxHostMarket({ hub, enabled = false, confirmRow, readCa
   function eligible(row) {
     if (!on || !row || row.tunnel !== true || row.mode !== "linux-host" || !/^0x[0-9a-f]{64}$/i.test(String(row.id || ""))) return false;
     if (!row.availability || row.availability.scope !== "market") return false;
+    // the hub's own row fields (relay/tunnel.js rows): ownerOnly and operator are set only when the name's registered
+    // owner signed this attach and the hub holds it as serving; the same fields the owner-only rule rests on
+    if (row.ownerOnly !== true || !/^0x[0-9a-f]{40}$/.test(String(row.operator || ""))) return false;
     const t = info(row);
-    return !!(t && t.mode === "linux-host" && hostKeyOf(t) && /^0x[0-9a-f]{40}$/.test(String(t.operator || "")));
+    return !!(t && t.mode === "linux-host" && hostKeyOf(t));
   }
   const keyOf = (row, d) => `${row.name}|${String(d.id).toLowerCase()}`;
   function servesUntil(row, d) {

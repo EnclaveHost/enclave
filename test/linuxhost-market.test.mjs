@@ -23,9 +23,10 @@ function world({ enabled = true, key = A, scope = "market", operator = OPERATOR,
     rows: new Map(), tamper: null };
   w.dep = (n, o = {}) => { const d = { id: id(n), runner: HOST, appRef: `catalog://${APP}/1`, configCid: ENV, isPublic: true, cpuMilli: 1000, gpuMilli: 0, active: true,
     owner: "0x" + "e5".repeat(20), leaseUntil: Math.floor(t / 1000) + 3600, ...o }; w.rows.set(d.id, d); return d; };
-  w.row = { name: "box", tunnel: true, mode: "linux-host", id: HOST, availability: { scope } };
+  w.row = { name: "box", tunnel: true, mode: "linux-host", id: HOST, ownerOnly: true, operator, availability: { scope } };
   const hub = {
-    info: (name) => (name === "box" ? { name, mode: "linux-host", keyFp: w.keyFp, operator, linuxHost: { boot: { hostKey: w.hostKey } } } : null),
+    // as relay/tunnel.js info() answers for a Linux host: no operator field (that is the row's)
+    info: (name) => (name === "box" ? { name, mode: "linux-host", keyFp: w.keyFp, linuxHost: { boot: { hostKey: w.hostKey } } } : null),
     fetchJson: async (_origin, path) => {
       w.asked++;
       if (w.fail) throw new Error(w.fail);
@@ -55,7 +56,7 @@ test("capacity is the relay's verdicts: a verified host key, a registered operat
   const w = world(); assert.equal(w.market.eligible(w.row), true);
   assert.equal(world({ scope: "owner-only" }).market.eligible({ ...w.row, availability: { scope: "owner-only" } }), false);
   const noOp = world({ operator: null }); assert.equal(noOp.market.eligible(noOp.row), false);
-  for (const bad of [{ mode: "hv-node" }, { tunnel: false }, { id: "0x12" }, { availability: {} }]) assert.equal(w.market.eligible({ ...w.row, ...bad }), false, JSON.stringify(bad));
+  for (const bad of [{ mode: "hv-node" }, { tunnel: false }, { id: "0x12" }, { availability: {} }, { ownerOnly: false }, { operator: "" }]) assert.equal(w.market.eligible({ ...w.row, ...bad }), false, JSON.stringify(bad));
   w.hostKey = ""; assert.equal(w.market.eligible(w.row), false, "no host key from the attach");
 });
 
