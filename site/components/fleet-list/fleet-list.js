@@ -23,7 +23,7 @@ import { hrevConfigured, hrevTallies, hrevMine, encCall, HREV_SEL, waitReceipt, 
 import { HOST_REVIEWS_ADDRESS } from "../../js/core/config.js";
 import { Enclave } from "../../js/core/api.js";
 import { connectWallet, ensureBaseChain, sendTx } from "../../js/core/wallet.js";
-import { serverSpec, enclavePriceOf, enclaveClassOf, shieldedHostCapacity, computeEligibleOf, appHostVisible, ownerHostedDeploymentCount, ownerHostCpuCapacity, ownerHostVisibleTo, pvmHostVisible, pvmHostVm } from "../../js/core/pricing.js";
+import { serverSpec, enclavePriceOf, enclaveClassOf, shieldedHostCapacity, computeEligibleOf, appHostVisible, ownerHostedDeploymentCount, ownerHostCpuCapacity, ownerHostListed, pvmHostVisible, pvmHostVm } from "../../js/core/pricing.js";
 import { REGISTRY_ADDRESS } from "../../js/core/config.js";
 import { catExplorer } from "../../js/core/chain.js";
 import { cpuPoolBadge, gpuPoolBadge } from "../../js/core/pool-badges.js";
@@ -68,7 +68,7 @@ class FleetList extends EnclaveElement {
     // Marketplace capacity keeps its eligibility gate. Active owner-only hosts
     // get a separate status row with reported capacity, but no rental prices.
     const rows = (this.rows || []).filter((e) => appHostVisible(e));
-    const ownerRows = (this.rows || []).filter(e => ownerHostVisibleTo(e, Enclave.address))
+    const ownerRows = (this.rows || []).filter(e => ownerHostListed(e))
       .map(e => ({ row: e, count: ownerHostedDeploymentCount(e) }));
     // pVM CPU hosts the relay has not put in the market (not registered, or the market off): a status row with the same
     // pool and no price. One the relay holds eligible and serving is a marketplace row above, priced like any other.

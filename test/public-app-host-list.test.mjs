@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { appHostVisible, ownerHostedDeploymentCount, ownerHostCpuCapacity, ownerHostVisibleTo, pvmHostVisible, pvmHostVm, HOST_STALE_AFTER_SEC } from "../site/js/core/pricing.js";
+import { appHostVisible, ownerHostedDeploymentCount, ownerHostCpuCapacity, ownerHostListed, ownerHostVisibleTo, pvmHostVisible, pvmHostVm, HOST_STALE_AFTER_SEC } from "../site/js/core/pricing.js";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const NOW = 1790266080;
@@ -146,6 +146,22 @@ test("owner-only inventory counts only fresh, unexpired relay-authorized deploym
     { servesDeployments: [{ id: "bad", until: NOW + 60 }] }, { servesDeployments: [{ id }] }]) {
     assert.equal(ownerHostedDeploymentCount({ ...row, ...change }, NOW), 0, JSON.stringify(change));
   }
+});
+
+
+test("an owner-only Shield host is listed for every reader as a status row, on either platform, and never as a host for sale", () => {
+  for (const mode of ["hv-node", "linux-host"]) {
+    const row = { ...nucbox, mode, ownerOnly: true, serving: false, eligible: false, servesDeployments: [] };
+    assert.equal(ownerHostListed(row, NOW), true, mode + ": listed with no wallet, even while it hosts nothing");
+    assert.equal(ownerHostedDeploymentCount(row, NOW), 0);
+    assert.equal(appHostVisible(row, NOW), false, mode + ": not in the marketplace branch");
+    for (const change of [{ ownerOnly: false }, { ownerOnly: undefined }, { mode: "snp" }, { mode: "vbs" }, { eligible: true }, { eligible: undefined },
+      { relay: true }, { lastSeen: 0 }, { lastSeen: NOW - HOST_STALE_AFTER_SEC - 1 }, { availability: { ok: false } }])
+      assert.equal(ownerHostListed({ ...row, ...change }, NOW), false, mode + " " + JSON.stringify(change));
+  }
+  const src = fs.readFileSync(path.join(ROOT, "site/components/fleet-list/fleet-list.js"), "utf8");
+  assert.match(src, /const ownerRows = \(this\.rows \|\| \[\]\)\.filter\(e => ownerHostListed\(e\)\)/, "the list takes the shared rule, with no wallet in it");
+  assert.match(src, /Hosting for authorized owners\. Unavailable for general deployments\./);
 });
 
 

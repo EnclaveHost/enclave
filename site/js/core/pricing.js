@@ -454,12 +454,19 @@ export function appHostVisible(row, nowSec){
 // Enclave Shield is one tier on two platforms: a Windows host attaches as "hv-node" and a Linux host as
 // "linux-host" (relay/tunnel.js), and the relay holds both to the same owner-only rule, so both are listed here.
 export const OWNER_HOST_MODES = Object.freeze(["hv-node", "linux-host"]);
-export function ownerHostedDeploymentCount(row, nowSec){
+// Is this an owner-only Shield host the relay has heard from inside the window? Such a host is shown in the public
+// host list as what it is: attached and verified, hosting for the owners it is authorized for, and not for sale. The
+// row is the relay's public /enclaves row, so showing it tells a reader nothing the API does not.
+export function ownerHostListed(row, nowSec){
   if (!row || row.relay === true || !OWNER_HOST_MODES.includes(row.mode) || row.ownerOnly !== true
-      || row.eligible !== false || row.availability?.ok === false) return 0;
+      || row.eligible !== false || row.availability?.ok === false) return false;
   const now = Number.isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000);
   const seen = Number(row.lastSeen);
-  if (!Number.isFinite(seen) || seen <= 0 || now - seen > HOST_STALE_AFTER_SEC) return 0;
+  return Number.isFinite(seen) && seen > 0 && now - seen <= HOST_STALE_AFTER_SEC;
+}
+export function ownerHostedDeploymentCount(row, nowSec){
+  if (!ownerHostListed(row, nowSec)) return 0;
+  const now = Number.isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000);
   const deps = Array.isArray(row.servesDeployments) ? row.servesDeployments : [];
   return new Set(deps.filter(d => /^0x[0-9a-f]{64}$/.test(d?.id || "")
     && Number.isFinite(Number(d.until)) && Number(d.until) > now).map(d => d.id)).size;
