@@ -9,7 +9,7 @@ mkdir -p "$OUT"; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 R=$T/root; mkdir -p "$R/bin" "$R/vm" "$R/www" "$R/etc/ssl/certs" "$R/proc" "$R/sys" "$R/dev" "$R/tmp" "$R/run" "$R/models"
 cp "$BB" "$R/bin/busybox"; for a in sh ip httpd sleep cat echo mount; do ln -s busybox "$R/bin/$a"; done
 cp "$FRONT" "$R/vm/front"; cp "$CA" "$R/etc/ssl/certs/ca.pem"
-printf '<!doctype html><title>Enclave lab app</title><p>Served from inside a whole-VM guest on a Linux host.</p>\n' > "$R/www/index.html"
+printf '<!doctype html><title>Enclave lab app</title><p>Served from inside a whole-VM guest on an Enclave Shield host on Linux.</p>\n' > "$R/www/index.html"
 cat > "$R/vm/start" <<'S'
 #!/bin/sh
 # the app: a web page on the loopback, and the platform's front in front of it
@@ -22,7 +22,7 @@ ip link set lo up
 ip link set eth0 up 2>/dev/null && ip addr add 10.0.2.15/24 dev eth0 && ip route add default via 10.0.2.2
 echo "VMSTART: lab app"
 httpd -p 127.0.0.1:8000 -h /www
-exec /vm/front -report auto -local-name lab-app -zone "" -ca-file /etc/ssl/certs/ca.pem
+exec /vm/front -report auto -local-name lab-app -ca-file /etc/ssl/certs/ca.pem
 S
 chmod 755 "$R/vm/start" "$R/vm/front" "$R/bin/busybox"
 find "$R" -exec touch -h -d @1764806400 {} +
