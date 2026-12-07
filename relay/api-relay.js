@@ -1141,7 +1141,10 @@ const gpuFreeOf = (a) => a.gpuShareFree ?? (a.gpu ? a.maxShare ?? 0 : 0);
 const cpuFreeOf = (a) => a.cpuShareFree ?? (a.gpu ? 0 : a.maxShare ?? 0);
 function pick(want = {}) {
   const { gpuShare = 0, cpuShare = 0 } = want;
-  const pool = servingEnclaves().filter(e => !want.legacy || !isHostOnlyMode(e.mode));   // only boxes that CLAIM can be routed to (a tunnel demo box has no dialable endpoint and takes no work)
+  // a Linux Shield host opened to tenants (relay/linuxhost-market.mjs) is offered only to a request that names its backend:
+  // it takes no other deployment, and its operator is not excluded, so it is never a default answer
+  const pool = servingEnclaves().filter(e => !want.legacy || !isHostOnlyMode(e.mode))
+    .filter(e => (want.isolation === "linux-host-vm") === measuredHostMarket.eligible(e));   // only boxes that CLAIM can be routed to (a tunnel demo box has no dialable endpoint and takes no work)
   if (gpuShare > 0) {
     return pool
       .filter((e) => e.availability.gpu && gpuFreeOf(e.availability) >= gpuShare
@@ -2142,7 +2145,7 @@ async function gateway(u, req, res) {
     }
     if (cheapest && !/^0x[0-9a-f]{64}$/i.test(String(selection.id || "")))
       return json(res, 400, { accepted:false, reason:"A ledger deployment ID is required." }, req);
-    const serving = servingEnclaves();
+    const serving = servingEnclaves().filter((e) => !measuredHostMarket.eligible(e));   // a lane host claims by its own ledger pass; never hinted
     const match = prefer ? serving.filter((e) =>
       String(e.name || "").toLowerCase() === prefer || String(e.endpoint || "").toLowerCase() === prefer) : [];
     const pool = match.length ? match : serving;
@@ -2764,7 +2767,7 @@ async function claimPlacement(id, preferred, deployment, force = false, allowFal
   const pin = pinnedHost(deployment.configCid);
   if (pin) { preferred = pin; allowFallback = false; }
   else allowFallback = true; // The ledger remains authoritative if the preference save was interrupted.
-  const pool = servingEnclaves();
+  const pool = servingEnclaves().filter((e) => !measuredHostMarket.eligible(e));   // never the cheapest-host answer: a lane host takes only what names its backend
   if (!fanoutReserve(pool.length)) return { accepted: false, reason: 'Relay busy; placement will retry shortly.' };
   try {
     const client = await chain(), ledger = DEPLOYMENTS_ADDRESS;
@@ -3106,6 +3109,7 @@ function handleRequest(req, res) {
     const want = {
       gpuShare: parseFloat(u.searchParams.get("gpuShare") ?? u.searchParams.get("share") ?? "0") || 0,
       cpuShare: parseFloat(u.searchParams.get("cpuShare") || "0") || 0,
+      isolation: u.searchParams.get("isolation") || "",
     };
     const c = pick(want);
     if (!c) return json(res, 503, { error: "no_capacity",
