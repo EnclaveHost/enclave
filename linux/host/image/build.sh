@@ -10,7 +10,7 @@ WORK=$(mktemp -d "$OUT/.build.XXXXXX"); trap 'rm -rf "$WORK"' EXIT
 cp -a "$HERE/mkosi.conf" "$HERE/mkosi.postinst" "$HERE/mkosi.finalize" "$WORK/"
 mkdir -p "$WORK/mkosi.extra"; cp -a "$HERE/tree/." "$WORK/mkosi.extra/"
 install -D -m 755 "$HERE/../tpm-evidence.sh" "$WORK/mkosi.extra/usr/lib/enclave/tpm-evidence.sh"
-install -m 644 "$HERE/../linuxhost-evidence.mjs" "$HERE/../lab-agent.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"
+install -m 644 "$HERE/../linuxhost-evidence.mjs" "$HERE/../host-capacity.mjs" "$HERE/../lab-agent.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"
 install -m 644 "$HERE/../../../relay/linuxhost-report.mjs" "$WORK/mkosi.extra/usr/lib/enclave/"   # the host service signs with it
 # the parts that need a bundler and a Go toolchain (prebuild.sh): the lease service, the operator's signer, the Enclave
 # network agent and its WireGuard process. Made here, or taken from ENCLAVE_PREBUILT when the build machine has neither

@@ -15,6 +15,7 @@ import fs from "node:fs";
 import http from "node:http";
 import WebSocket from "ws";
 import { linuxHostKeys, buildLinuxHostFrame, parseToolOutput } from "./linuxhost-evidence.mjs";
+import { availabilityFromText } from "./host-capacity.mjs";
 
 const TOOL = "/usr/lib/enclave/tpm-evidence.sh", RUN = "/run/enclave";
 const log = (m) => console.log(`[enclave agent] ${m}`);
@@ -61,7 +62,9 @@ async function prepare() {
 
 function serve(f) {   // the relay's requests through the tunnel: this host says only what it is
   const hostKey = (() => { try { return fs.readFileSync(`${RUN}/host-key.pub`).toString("hex"); } catch { return null; } })();
-  const body = f.path.startsWith("/availability") ? { claimEnabled: false, fullService: false, tier: "linux-host", hostExcluded: false, guests: 0 }
+  // what the lease service offers and runs (host-capacity.mjs); before it has started, or on a host that takes no leases, nothing
+  const capacity = (() => { try { return availabilityFromText(fs.readFileSync(`${RUN}/capacity.json`, "utf8")); } catch { return {}; } })();
+  const body = f.path.startsWith("/availability") ? { guests: 0, ...capacity, claimEnabled: false, fullService: false, tier: "linux-host", hostExcluded: false }
     : f.path.startsWith("/v1/health") ? { ok: true, technology: "linux-tpm-host", tier: "linux-host", hostExcluded: false, hostKey, transportKeyFp: keyFp, since: state.since }
     : null;
   return { t: "res", id: f.id, status: body ? 200 : 404, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify(body || { error: "not found" })).toString("base64") };

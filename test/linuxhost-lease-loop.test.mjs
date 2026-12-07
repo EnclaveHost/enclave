@@ -91,11 +91,47 @@ test("one slot holds one guest", async () => {
 
 test("the owner's hosting settings: only https gateways, owner-only unless the market is named, bounded numbers", async () => {
   const { parseAppsConf } = await import("../linux/host/leased.mjs");
-  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 12, gateways: [], directories: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
+  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 1, gateways: [], directories: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
   const c = parseAppsConf("gateways=https://gw.example/ipfs/,http://plain.example/ipfs/,https://other.example:8443/\nscope=market\nslots=99\nmemory-mib=4096\n");
   assert.deepEqual(c.gateways, ["https://gw.example/ipfs/", "https://other.example:8443/"]);
   assert.equal(c.scope, "market"); assert.equal(c.slots, 16); assert.equal(c.memoryMiB, 4096);
   assert.equal(parseAppsConf("scope=everyone\n").scope, "owner-only");
+});
+
+test("a host's default price follows what it offers, and the owner's own price wins", async () => {
+  const { parseAppsConf, defaultCpuPricePerSec6 } = await import("../linux/host/leased.mjs");
+  const { DEFAULT_UNIT_PER_HOUR } = await import("../windows/node/price-guide.mjs");
+  // one 2-vCPU, 1 GiB slot: 1 GB x 125 GFLOPS at the guide's unit is under a micro-USDC a second, and the registry takes no zero
+  assert.equal(defaultCpuPricePerSec6({ slots: 1, cpus: 2, memoryMiB: 1024 }), 1);
+  // four 4-vCPU, 8 GiB slots: 32 GB x 1000 GFLOPS
+  const perHour = DEFAULT_UNIT_PER_HOUR.cpu * 32 * 1000;
+  assert.equal(defaultCpuPricePerSec6({ slots: 4, cpus: 4, memoryMiB: 8192 }), Math.round(perHour / 3600 * 1e6));
+  assert.equal(parseAppsConf("slots=4\ncpus=4\nmemory-mib=8192\n").cpuPricePerSec6, 69);
+  assert.equal(parseAppsConf("slots=4\ncpus=4\nmemory-mib=8192\ncpu-price-per-sec6=40\n").cpuPricePerSec6, 40);
+});
+
+test("what a host offers and runs, as its availability says it: the settings' whole offer, what is unleased, the registry's price", async () => {
+  const { capacityRecord, availabilityOf, availabilityFromText } = await import("../linux/host/host-capacity.mjs");
+  const conf = { slots: 2, cpus: 4, memoryMiB: 6144 };
+  assert.deepEqual(availabilityOf(capacityRecord(conf, 0, 12)),
+    { gpu: false, guests: 0, slots: 2, nodeVcpus: 8, nodeRamGb: 12, cpuShareFree: 1, vcpusFree: 8, ramGbFree: 12, askCpuPricePerSec6: 12 });
+  assert.deepEqual(availabilityOf(capacityRecord(conf, 1, 12)),
+    { gpu: false, guests: 1, slots: 2, nodeVcpus: 8, nodeRamGb: 12, cpuShareFree: 0.5, vcpusFree: 4, ramGbFree: 6, askCpuPricePerSec6: 12 });
+  const full = availabilityOf(capacityRecord({ slots: 1, cpus: 2, memoryMiB: 1024 }, 1, null));
+  assert.equal(full.cpuShareFree, 0); assert.equal(full.ramGbFree, 0); assert.equal(full.nodeRamGb, 1); assert.equal("askCpuPricePerSec6" in full, false, "no price until the registry's is read");
+  assert.equal("nodeGflops" in full, false, "no compute figure: nothing measures one");
+  assert.equal(capacityRecord(conf, 9, 12).guests, 2, "never more guests than slots");
+  assert.throws(() => capacityRecord({ slots: 0, cpus: 2, memoryMiB: 1024 }, 0), /out of range/);
+  // the agent passes on only a well-formed record
+  assert.deepEqual(availabilityFromText(JSON.stringify(capacityRecord(conf, 1, 12))).nodeVcpus, 8);
+  for (const bad of ["", "{", "null", "[]", '{"slots":1}', '{"slots":1,"cpus":2,"memoryMiB":1024,"guests":2}', '{"slots":"1","cpus":2,"memoryMiB":1024,"guests":0}',
+    '{"slots":1,"cpus":2,"memoryMiB":1e9,"guests":0}', '{"slots":1.5,"cpus":2,"memoryMiB":1024,"guests":0}'])
+    assert.deepEqual(availabilityFromText(bad), {}, bad);
+  assert.equal("askCpuPricePerSec6" in availabilityFromText('{"slots":1,"cpus":2,"memoryMiB":1024,"guests":0,"cpuPricePerSec6":-5}'), false);
+  // the agent's answer: the record's fields, and what the host says of itself always last
+  const agent = (await import("node:fs")).readFileSync(new URL("../linux/host/image/tree/usr/lib/enclave/agent.mjs", import.meta.url), "utf8");
+  assert.match(agent, /\{ guests: 0, \.\.\.capacity, claimEnabled: false, fullService: false, tier: "linux-host", hostExcluded: false \}/);
+  assert.match((await import("node:fs")).readFileSync(new URL("../linux/host/image/build.sh", import.meta.url), "utf8"), /host-capacity\.mjs/, "the image carries the module the agent imports");
 });
 
 test("Shield is one tier: a deployment that names no backend, or names Shield's ledger name, is taken here too", async () => {

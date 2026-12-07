@@ -40,6 +40,16 @@ import { base } from "viem/chains";
 import { createPrivateKey } from "node:crypto";
 import { sponsoredRegister } from "../../windows/node/sponsor.mjs";
 import { verifyDelegation, MAX_DELEGATIONS } from "../../relay/host-delegation.mjs";
+import { capacityRecord } from "./host-capacity.mjs";
+import { DEFAULT_UNIT_PER_HOUR, perSec6Of } from "../../windows/node/price-guide.mjs";
+
+// What a host charges for its whole offer when its owner names no price: the price guide's default unit for a CPU
+// without a TEE (USDC per hour per GB x GFLOPS, windows/node/price-guide.mjs), times this offer's memory and the
+// fleet's floor figure of 62.5 GFLOPS per vCPU (nothing here measures compute). The registry takes whole micro-USDC
+// per second and no zero, so a small offer lands on 1.
+export const GFLOPS_PER_VCPU = 62.5;
+export const defaultCpuPricePerSec6 = ({ slots, cpus, memoryMiB }) =>
+  perSec6Of(DEFAULT_UNIT_PER_HOUR.cpu * (slots * memoryMiB / 1024) * (slots * cpus * GFLOPS_PER_VCPU));
 
 const RUN = process.env.ENCLAVE_RUN || "/run/enclave", BOOT = `${RUN}/boot`, LIB = process.env.ENCLAVE_LIB || "/usr/lib/enclave";
 const log = (m) => console.log(`[enclave leases] ${m}`);
@@ -48,8 +58,9 @@ export function parseAppsConf(text) {
   const pick = (re, d) => { const m = re.exec(text); return m ? m[1] : d; }, int = (k, d, lo, hi) => Math.min(Math.max(Number(pick(new RegExp(`^${k}=([0-9]{1,6})$`, "m"), d)), lo), hi);
   const gateways = pick(/^gateways=(\S{1,2000})$/m, "").split(",").filter((g) => /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?\/(?:[A-Za-z0-9._-]+\/)*$/.test(g));
   const list = (k, re) => pick(new RegExp(`^${k}=(\\S{1,2000})$`, "m"), "").split(",").filter((x) => re.test(x));
-  return { cpuPricePerSec6: int("cpu-price-per-sec6", 12, 1, 1000000), gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots: int("slots", 1, 1, 16),
-    maxBytes: int("max-image-mib", 2048, 16, 65536) * 1048576, memoryMiB: int("memory-mib", 1024, 256, 65536), cpus: int("cpus", 2, 1, 64) };
+  const slots = int("slots", 1, 1, 16), memoryMiB = int("memory-mib", 1024, 256, 65536), cpus = int("cpus", 2, 1, 64);
+  return { cpuPricePerSec6: int("cpu-price-per-sec6", defaultCpuPricePerSec6({ slots, cpus, memoryMiB }), 1, 1000000), gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots,
+    maxBytes: int("max-image-mib", 2048, 16, 65536) * 1048576, memoryMiB, cpus };
 }
 
 async function main() {
@@ -92,9 +103,11 @@ async function main() {
   // registered, and to this key: otherwise every claim would revert. Nobody's yet: ask the paymaster route, once the
   // tunnel agent has attached with this key's signature (the relay sponsors only the key the attach named).
   const rpcs = conf.rpc.length ? conf.rpc : ["https://base-rpc.publicnode.com"], client = createPublicClient({ chain: base, transport: http(rpcs[0]) });
+  let registryPrice = null;   // what the ledger charges for the whole offer: the registry's figure, never the setting's
   for (let wait = 60_000; ; wait = Math.min(wait * 2, 1800_000)) {
     try {
       const e = await chain.readEnclave(enclaveId), holder = String(e.operator || "").toLowerCase();
+      registryPrice = Number(e.cpuPricePerSec6) || null;
       // the ledger refuses every claim of a host that published no proof key ("no proof key"), so a registration
       // without this host's own is not one it can work under: register() by the same operator replaces it
       const proof = chain.proofAddress ? chain.proofAddress() : null, proofPublished = !proof || String(e.proofKey || "").toLowerCase() === String(proof).toLowerCase();
@@ -119,7 +132,21 @@ async function main() {
   const routed = conf.checkers.length > 0;
   if (!routed) log("apps.conf names no checkers: apps will run here but will not be routed");
   let leases = null;
+  // what this host offers and runs, for the tunnel agent's /availability (host-capacity.mjs)
+  const tellCapacity = () => {
+    try {
+      fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice)), { mode: 0o600 });
+      fs.renameSync(`${RUN}/capacity.json.new`, `${RUN}/capacity.json`);
+    } catch (e) { log(`the capacity record was not written: ${String(e.message).slice(0, 160)}`); }
+  };
+  // the registry holds another price than the owner's setting (or its default): re-price, which is this operator's own
+  // transaction and so needs gas on its key. Tried once a boot; until it lands the host reports the registry's price.
+  if (registryPrice && registryPrice !== conf.cpuPricePerSec6) {
+    try { await chain.setPrices(enclaveId, conf.cpuPricePerSec6, 0); log(`re-priced from ${registryPrice} to ${conf.cpuPricePerSec6} micro-USDC per second for the whole offer`); registryPrice = conf.cpuPricePerSec6; }
+    catch (e) { log(`the registry prices this host at ${registryPrice} micro-USDC per second and its setting is ${conf.cpuPricePerSec6}; re-pricing did not go through (it is this operator's own transaction): ${String(e.shortMessage || e.message).slice(0, 160)}`); }
+  }
   const tellAgent = async () => {
+    tellCapacity();
     if (!routed) return;
     const apps = [...leases.apps].map(([deploymentId, a]) => ({ deploymentId, appRef: a.appRef, configCid: a.configCid, port: a.port, expected: snpVmExpectation(a.versionConfig) }));
     fs.mkdirSync(`${NET}/expected`, { recursive: true, mode: 0o700 }); fs.mkdirSync(`${NET}/tpm`, { recursive: true, mode: 0o700 });
@@ -169,6 +196,7 @@ async function main() {
   leases = new LinuxHostLeases({ chain, enclaveId, hostd, stateDir: `${RUN}/leases`, owners, scope: conf.scope, slots: conf.slots, log, onChange: tellAgent,
     run: (o) => runLinuxHostApp({ ...o, imageDir: `${RUN}/images`, gateways: conf.gateways, maxBytes: conf.maxBytes, memoryMiB: conf.memoryMiB, cpus: conf.cpus, hostd, hostProof, policy, log }) });
   setInterval(async () => { try { leases.owners = new Set((await servedOwners()).map((a) => a.toLowerCase())); } catch {} }, 600_000);
+  tellCapacity();
   log(`serving ${owners.length} owner(s): ${owners.join(", ")}`);
   log(`taking leases as ${endpoint} (${enclaveId.slice(0, 10)}…), operator ${address}, scope ${conf.scope}, ${conf.slots} slot(s)`);
   const every = (ms, what, fn) => { let on = false; const go = async () => { if (on) return; on = true; try { await fn(); } catch (e) { log(`${what} failed: ${String(e.shortMessage || e.message).slice(0, 200)}`); } finally { on = false; } }; go(); setInterval(go, ms); };
