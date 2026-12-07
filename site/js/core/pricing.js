@@ -1,3 +1,4 @@
+import { LINUX_HOST_BACKEND, linuxHostRow, linuxHostMarketRow } from "./isolation-options.js";
 /* ============================================================
    Pricing + share math. The deploy page has exactly TWO dials:
    a GPU/VRAM share and a CPU/RAM share, 0-100% each. An app's
@@ -405,6 +406,13 @@ export function teeCpuOf(row){
 // is real evidence and still not tenant-compute eligibility, which is why this
 // is not simply teeCpuOf(row).real.
 export const CONFIDENTIAL_CPU = new Set(["amd-sev-snp", "intel-tdx"]);
+// The rows a deployment may be ranked, quoted or targeted on. An opened Linux Shield host takes only a record that names
+// its backend (v.isolationRequire, the record's isolation.require), and such a record goes nowhere else; every other
+// deployment never sees a Linux host, whatever its price. The relay's /route and placement hold the same rule.
+function forIsolation(v, rows){
+  const lane = !!v && v.isolationRequire === LINUX_HOST_BACKEND;
+  return (rows || []).filter((e) => lane ? linuxHostMarketRow(e) : !linuxHostRow(e));
+}
 export function computeEligibleOf(row){
   if (!row || row.relay === true) return false;
   if (typeof row.eligible === "boolean") return row.eligible;
@@ -440,7 +448,10 @@ export const HOST_STALE_AFTER_SEC = 3600;
  * a day and a half, under the heading "what can I deploy on right now".
  */
 export function appHostVisible(row, nowSec){
-  if (!row || row.relay === true || row.ownerOnly === true) return false;
+  // an opened Linux Shield host keeps ownerOnly on its row (the edge rule rests on it) and is for sale to the deployments
+  // that name it; its pill says what it is (pool-badges.js)
+  if (!row || row.relay === true || (row.ownerOnly === true && !linuxHostMarketRow(row))) return false;
+  if (linuxHostRow(row) && !linuxHostMarketRow(row)) return false;
   if (row.serving !== true) return false;
   if (computeEligibleOf(row) !== true) return false;
   const seen = Number(row.lastSeen || 0);
@@ -660,7 +671,7 @@ export function hasVolumes(a, want){
 // queued }. The deploy surfaces render this as the target dropdown — the
 // head is the recommended pick, any entry is a valid user choice.
 export function rankEnclavesFor(v, rows){
-  const claiming = (rows || []).filter((e) => e && e.availability && computeEligibleOf(e) && (e.serving != null
+  const claiming = forIsolation(v, rows).filter((e) => e && e.availability && computeEligibleOf(e) && (e.serving != null
     ? e.serving === true   // the relay's explicit verdict (rows since 2026-07-25) outranks the local rule
     : (e.availability.claimEnabled === true || (e.availability.claimEnabled == null && !e.tunnel))));
   const vramMb = Number(v && v.vramMb || 0), gpuGf = Number(v && v.gpuGflops || 0);
@@ -779,7 +790,7 @@ export function leaseHostOf(d, rows, nowMs){
 }
 
 export function pickEnclaveFor(v, rows){
-  const claiming = (rows || []).filter((e) => e && e.availability && computeEligibleOf(e)
+  const claiming = forIsolation(v, rows).filter((e) => e && e.availability && computeEligibleOf(e)
     && (e.availability.claimEnabled === true || (e.availability.claimEnabled == null && !e.tunnel)));
   if (!claiming.length) return { none: "no live enclave is taking work right now" };
   const ranked = rankEnclavesFor(v, rows);
@@ -832,7 +843,7 @@ export function moveTargetsFor(v, rows, currentRunnerId){
 // carries the model).
 export function moveBlockReason(v, rows, currentRunnerId){
   const cur = String(currentRunnerId || "").toLowerCase();
-  const others = (rows || []).filter((e) => e && e.availability && computeEligibleOf(e)
+  const others = forIsolation(v, rows).filter((e) => e && e.availability && computeEligibleOf(e)
     && String((e.id) || "").toLowerCase() !== cur
     && (e.serving != null ? e.serving === true : e.availability.claimEnabled !== false));
   if (!others.length) return "no other enclave is taking work right now";

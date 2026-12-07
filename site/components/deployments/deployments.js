@@ -3856,7 +3856,9 @@ class Deployments extends EnclaveElement {
       try { const o = JSON.parse(String(d.configCid || "") || "{}"); return o && o.gpu && o.gpu.optional === true; }
       catch { return false; }
     })();
-    const targets = moveTargetsFor({ ...spec, depGpuOptional: depSoftGpu, gpuMilli: Number(d.gpuMilli) || 0 }, fleet, currentRunner);
+    // the hosts any deployment may go to, then the opened Linux hosts, which are offered only under the Linux choice below
+    const mvSpec = { ...spec, depGpuOptional: depSoftGpu, gpuMilli: Number(d.gpuMilli) || 0 };
+    const targets = [...moveTargetsFor(mvSpec, fleet, currentRunner), ...moveTargetsFor({ ...mvSpec, isolationRequire: "linux-host-vm" }, fleet, currentRunner)];
     if (here && !targets.some(t => t.name === here.name))
       targets.unshift({ ...here, current: true });
     if (placement?.hostId && !targets.some(t => String(t.row.id).toLowerCase() === placement.hostId)) {
@@ -3873,7 +3875,9 @@ class Deployments extends EnclaveElement {
       + '<fieldset class="enc-pin-requirements"><legend>Hardware requirements</legend>'
       + '<label><input type="checkbox" class="mv-tee-cpu"' + (isolation.cpuTee ? ' checked' : '') + '> Require TEE CPU</label>'
       + '<label><input type="checkbox" class="mv-tee-gpu"' + (isolation.gpuTee ? ' checked' : '') + '> Require TEE GPU</label>'
+      + '<label><input type="checkbox" class="mv-linux-host"' + (isolation.linuxHost ? ' checked' : '') + '> Run on a Linux host (operator not excluded)</label>'
       + '</fieldset>'
+      + '<p class="enc-pin-help">A Linux host is Enclave Shield on Linux: the relay verifies its measured boot and each app’s launch, but it has no memory encryption, so the machine’s operator can read what runs there. It is used only when you choose it here, and only an app version that lists a Linux host launch can run on one; any other waits.</p>'
       + '<p class="enc-pin-help">Unchecked allows either supported isolation implementation. TEE GPU requires confidential GPU hardware; masked GPU offload does not qualify.</p>'
       + '<div class="enc-pin-placement"><div class="enc-pin-host"><label for="' + selId + '">Host</label>'
       + '<select class="eu-sel" id="' + selId + '"></select></div><button class="btn btn-sm btn-primary mv-go">Apply</button></div>'
@@ -3884,27 +3888,31 @@ class Deployments extends EnclaveElement {
       + '<div class="enc-upg-body mv-upg" hidden></div>'
       + '<div class="term enc-move-status" role="status" aria-live="polite"></div></div>';
     const sel = box.querySelector("#" + selId), go = box.querySelector(".mv-go");
-    const cpu = box.querySelector(".mv-tee-cpu"), gpu = box.querySelector(".mv-tee-gpu");
+    const cpu = box.querySelector(".mv-tee-cpu"), gpu = box.querySelector(".mv-tee-gpu"), lin = box.querySelector(".mv-linux-host");
     const notice = box.querySelector(".enc-pin-notice");
     const fallback = box.querySelector(".mv-fallback");
     box._placement = placement;
     box._placementTargets = targets;
     let initialized = false;
     const syncRequirements = () => {
-      const choice = { cpuTee: cpu.checked, gpuTee: gpu.checked };
+      // a Linux host has no TEE to require: the choice clears both and holds them off
+      if (lin.checked) cpu.checked = gpu.checked = false;
+      cpu.disabled = gpu.disabled = lin.checked;
+      const choice = { cpuTee: cpu.checked, gpuTee: gpu.checked, linuxHost: lin.checked };
       box._isolationChoice = { ...choice, original: JSON.stringify(d.configCid || "") };
       const selected = initialized ? sel.value : initialHost;
       initialized = true;
       const eligible = targets.filter(t => hostMeetsTeeRequirements(t.row, choice));
-      sel.innerHTML = '<option value="">Auto — cheapest eligible host</option>'
+      sel.innerHTML = '<option value="">' + (lin.checked ? 'Auto — any open Linux host' : 'Auto — cheapest eligible host') + '</option>'
         + eligible.map(t => '<option value="' + esc(t.name) + '">' + esc(t.name) + (t.current ? ' · current host' : t.unavailable ? ' · currently unavailable' : t.queued ? ' · currently full' : '') + '</option>').join('');
       sel.value = eligible.some(t => t.name === selected) ? selected : "";
-      notice.textContent = eligible.length ? '' : gpu.checked
+      notice.textContent = eligible.length ? '' : lin.checked ? 'No Linux host is open to deployments right now. This choice will keep the app queued.' : gpu.checked
         ? 'No eligible TEE GPU host is currently available. This requirement will keep the app queued.'
         : 'No host currently meets these hardware requirements.';
     };
     cpu.addEventListener("change", () => { syncRequirements(); syncUpg(); });
     gpu.addEventListener("change", () => { syncRequirements(); syncUpg(); });
+    lin.addEventListener("change", () => { syncRequirements(); syncUpg(); });
     syncRequirements();
     const s = stEl();
     const upgWrap = box.querySelector(".mv-upg");
@@ -3963,9 +3971,12 @@ class Deployments extends EnclaveElement {
     go.disabled = true; go.textContent = "Applying…";
     const choice = box._isolationChoice;
     const placementTarget = (box._placementTargets || []).find(t => t.name === target);
-    const hostId = target ? String(placementTarget?.row?.id || '').toLowerCase() : '';
-    const allowFallback = !target || box.querySelector('.mv-fallback')?.checked !== false;
-    if (box._placementTargets && target && !/^0x[0-9a-f]{64}$/.test(hostId)) {
+    // An opened Linux host claims the record by its own ledger pass once the record names its backend: the relay neither
+    // places nor hints it, so that choice saves no pin and sends no hint. The host picked there only keeps a lease it holds.
+    const lane = choice?.linuxHost === true;
+    const hostId = target && !lane ? String(placementTarget?.row?.id || '').toLowerCase() : '';
+    const allowFallback = lane || !target || box.querySelector('.mv-fallback')?.checked !== false;
+    if (box._placementTargets && target && !lane && !/^0x[0-9a-f]{64}$/.test(hostId)) {
       paintLine(s, 'warn', '[x] Reopen Pin to refresh the selected host.');
       go.disabled = false; go.textContent = label; return;
     }
@@ -4086,7 +4097,7 @@ class Deployments extends EnclaveElement {
       // Re-hint while we wait: the first hint can beat the release being
       // visible to the fleet's load-balanced RPC node and get declined, and a
       // funded record with no hint sits until someone's 60s sweep finds it.
-      if (i % 4 === 0){
+      if (i % 4 === 0 && !lane){
         try {
           const h = await Enclave.claimHint(id, target, { strategy: target ? "preferred" : "cheapest" });
           if (h && h.accepted === false && h.reason && h.reason !== lastReason){
@@ -4102,7 +4113,8 @@ class Deployments extends EnclaveElement {
     }
     if (!landed){
       paintLine(s, "warn", "[!] no enclave has claimed it yet");
-      paintLine(s, "dimln", "    the app remains queued. It still needs an eligible host with capacity and funding or free hosting.");
+      paintLine(s, "dimln", lane ? "    the app remains queued for a Linux host, which claims on its own pass and may take a few minutes. It needs an open Linux host with a free slot, a version that lists a Linux host launch, and funding."
+        : "    the app remains queued. It still needs an eligible host with capacity and funding or free hosting.");
     } else {
       const fleet = await Enclave.getEnclaves().catch(() => null);
       const now = leaseHostOf(landed, fleet);
