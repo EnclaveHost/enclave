@@ -500,6 +500,38 @@ Still only provable on the real network: the network agent as one process on thi
 once its certificate is installed and publishing the route. That code is the SNP whole-VM host's, live on metal0, but
 for the kind of proof it checks.
 
+### The NucBox hosts its first app on the real network (2026-12-07, 06:38Z)
+
+`https://856f02e9.app.enclave.host/` answers 200 with a ZeroSSL certificate for that name: a one-page test app
+(catalog `lab-linuxhost` 0.0.2, deployment `0x856f02e9…d0e6`, owned by the governance wallet) served from a whole-VM
+guest on the NucBox, listed as `nucbox` on image `572d56cf14f4…`.
+
+How it got there, in order, each for the first time outside a rehearsal: the owner cleared the old sponsorship and
+signed a hosting delegation; the host registered `nucbox` through the paymaster with the proof key it made; the owner
+published the app and funded the deployment in ETH through the lease-gas reserve (policy: allowlist, the host's
+operator key allowed); the host claimed through app-funded lease gas (settings copied from the workstation host),
+fetched and started the guest, admitted it by its report, and brought up control circuits through real providers; the
+relay issued the certificate; the agent admitted the guest again under that certificate and the name answered.
+
+What the real run found that no rehearsal had, and where each was fixed:
+
+- the relay's read of the registry was older than the host's re-attach after registering, so the row lost its
+  delegations (relay: the claimant attach's delegations are kept and judged at promotion);
+- the test app's front had been built never to ask for a certificate (app build; version 0.0.2);
+- the lease service filed a guest's certificate answer under the deployment, so a new version's guest inherited "asks
+  for none" for an hour (lease service; not in the installed image, cleared by a restart);
+- the relay never learned the host's registry id: its agent's hello states no public URL, and the hub overwrote the
+  one it could derive (relay: a registered Linux host's row carries this relay's own URL for it);
+- the DNS service's fleet view took an owner-only row's served deployments for a Windows Shield host only
+  (`relay/fleet.mjs`: a Linux host's owner-only row too).
+
+The three relay-side fixes are on main and hand-patched into the live relay and DNS service (backups beside them).
+
+Still true afterwards: the site lists only hosts the relay marks as serving the market, and this row is owner-only, so
+`nucbox` is in the API's list and not on the site's; the test app's image is served by the download host, which runs
+on the NucBox itself, so after a restart the first fetch fails and the host claims again 15 minutes later; the
+installed image predates the certificate-memory fix.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

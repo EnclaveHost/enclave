@@ -181,3 +181,23 @@ test("a host that registers after its attach serves the owners whose delegations
   assert.deepEqual(row.served, [{ owner: op, expires: null }, { owner, expires }].sort((x, y) => (x.owner < y.owner ? -1 : 1)), "the valid delegation is served, the one for another box is not");
   a.ws.close();
 });
+
+test("a registered Linux host's row carries this relay's own URL for it, and an unregistered one carries none", { skip: !haveOpenssl }, async () => {
+  // seen on the NucBox (2026-12-07): the relay refused its guest a certificate as "not attached", because nothing gave
+  // the row the registry id its lease is held under
+  const op = OPERATOR.address.toLowerCase();
+  let { hub, url } = await hubWith(policy(), { ...registered, linuxHostOperators: [op], tunnelOrigin: "https://relay.example" });
+  let a = await attach(url, world, { operator: OPERATOR });
+  assert.equal(a.ok, true, a.reason);
+  assert.equal(hub.origins().find((r) => r.name === "linux-host-1").publicUrl, "https://relay.example/t/linux-host-1");
+  // the agent's hello states no URL: the one the hub derived stays
+  a.ws.send(JSON.stringify({ t: "hello", name: "linux-host-1", mode: "linux-host", transportKeyFp: "x" }));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(hub.origins().find((r) => r.name === "linux-host-1").publicUrl, "https://relay.example/t/linux-host-1");
+  a.ws.close();
+  ({ hub, url } = await hubWith(policy(), { operatorFor: async () => null, linuxHostOperators: [op], tunnelOrigin: "https://relay.example" }));
+  a = await attach(url, world, { operator: OPERATOR });
+  assert.equal(a.ok, true, a.reason);
+  assert.equal(hub.origins().find((r) => r.name === "linux-host-1").publicUrl, "");
+  a.ws.close();
+});

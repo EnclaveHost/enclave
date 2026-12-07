@@ -295,6 +295,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
         if (tunnels.get(name) !== t) continue;
         for (const x of judged.refused) console.error(`[tunnel] ${name} hosting delegation #${x.index} NOT honoured: ${x.reason}`);
         t.served = judged.served; t.operator = r.owner; t.delegations = offered; delete t.claimant; delete t.claimantDelegations;
+        if (t.mode === "linux-host" && !t.publicUrl) t.publicUrl = `${String(tunnelOrigin).replace(/\/+$/, "")}/t/${name}`;   // as at attach: registered now
         console.log(`[tunnel] ${name} registered on chain to the key that signed its attach (${r.owner}): it serves owner-only now`);
         try { onChange("owner", name); } catch {}
         continue;
@@ -386,7 +387,11 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
     if (ws.readyState !== ws.OPEN) { try { ws.terminate(); } catch {} return false; }
     const prev = tunnels.get(name);
     if (prev && prev.ws !== ws) { try { prev.ws.terminate(); } catch {} }   // newest wins
-    const t = { ws, pending: new Map(), streams: new Map(), lastSeen: Date.now(), mode: meta.mode || "", publicUrl: "",
+    // A Linux host's agent states no public URL of its own. Where its attach was signed by the key the registry names
+    // for THIS relay's /t/<name> endpoint (meta.operator), that endpoint is its public URL, and the registry id that
+    // certificates and owner-only serving look a lease holder up by follows from it. Nothing a host says is taken here.
+    const t = { ws, pending: new Map(), streams: new Map(), lastSeen: Date.now(), mode: meta.mode || "",
+                publicUrl: meta.mode === "linux-host" && meta.operator ? `${String(tunnelOrigin).replace(/\/+$/, "")}/t/${name}` : "",
                 // HOW this box proved its name: "token" (an allowlisted token hash), "operator" (the name's on-chain
                 // operator key), or "attestation(...)" (a hardware verdict alone). Only the hub sets it.
                 via: meta.via || "",   // fail closed: a bind that says nothing is NOT a trusted identity (enclave-bf)
@@ -443,7 +448,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
         // tenant work on its own word. Eligibility is derived from verified evidence, never from a
         // self-reported string, so the hello's mode is recorded as what it is: a declaration.
         t.declaredMode = f.mode || ""; t.transportKeyFp = f.transportKeyFp || "";
-        t.publicUrl = selfRoutedUrl(f.publicUrl, name, tunnelOrigin);
+        t.publicUrl = selfRoutedUrl(f.publicUrl, name, tunnelOrigin) || (t.mode === "linux-host" && t.operator ? `${String(tunnelOrigin).replace(/\/+$/, "")}/t/${name}` : "");   // a registered Linux host states none: the hub knows it
         if (f.publicUrl && !t.publicUrl)
           console.error(`[tunnel] ${name} claimed publicUrl ${String(f.publicUrl).slice(0, 120)} — IGNORED (not this tunnel's own https://<relay>/t/${name} route); its on-chain runner id stays unstamped`);
         // The attach-time onChange snapshots the registry BEFORE this frame can
