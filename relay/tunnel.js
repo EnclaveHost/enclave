@@ -286,9 +286,15 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
         const r = await ownerRead(name);
         if (tunnels.get(name) !== t || !r.ok || !r.owner) continue;
         if (r.owner !== String(t.claimant).toLowerCase() || !opAllowed(t.mode, r.owner)) { delete t.claimant; continue; }
-        t.served = (await servedList([], { operator: r.owner, box: name })).served;
+        // the hosting delegations its attach offered are judged now, as a registered host's are at attach: a host that
+        // attaches again right after registering can be faster than this relay's read of the registry, and would
+        // otherwise serve nobody but its own key until its next attach (seen on the NucBox, 2026-12-07)
+        const offered = Array.isArray(t.claimantDelegations) ? t.claimantDelegations.slice(0, MAX_DELEGATIONS) : [];
+        const judged = await servedList(offered, { operator: r.owner, box: name, chain: ownerOnly && ownerOnly.chainId,
+                                                   registry: ownerOnly && typeof ownerOnly.registry === "function" ? ownerOnly.registry() : "" });
         if (tunnels.get(name) !== t) continue;
-        t.operator = r.owner; t.delegations = []; delete t.claimant;
+        for (const x of judged.refused) console.error(`[tunnel] ${name} hosting delegation #${x.index} NOT honoured: ${x.reason}`);
+        t.served = judged.served; t.operator = r.owner; t.delegations = offered; delete t.claimant; delete t.claimantDelegations;
         console.log(`[tunnel] ${name} registered on chain to the key that signed its attach (${r.owner}): it serves owner-only now`);
         try { onChange("owner", name); } catch {}
         continue;
@@ -396,7 +402,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
                 // ledger requests, the X25519 pad key receives the pVM's seed
                 spki: meta.spki || "", padKey: meta.padKey || "",
                 // an hv-node attached under a name nobody registered yet: the operator key its v2 signature names
-                claimant: meta.claimant || "",
+                claimant: meta.claimant || "", claimantDelegations: meta.claimantDelegations || [],
                 // mode "hv-node": the boot this attach proved (boot counter, the IDKS a same-boot VM report must
                 // verify under, PCRs, EK and AK), its omissions, and the node's own statement (recorded, never read)
                 hvNode: meta.hvNode || null,
@@ -788,7 +794,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
             // registered id follows.
             const owner = await ownerOf(name);
             const keyFp = spki ? createHash("sha256").update(spki).digest("hex") : "";
-            let operator = "", pvmOperator = "", served = { served: [], refused: [] }, delegations = [], claimant = "";
+            let operator = "", pvmOperator = "", served = { served: [], refused: [] }, delegations = [], claimant = "", claimantDelegations = [];
             if (owner) {
               const signer = await signerOf(attachMessage(name, nonce), f.operatorSig);
               // hv-node: the v2 message binds the operator's consent to THIS transport key on THIS TPM (enclave-bf)
@@ -829,7 +835,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
               const s2 = await signerOf(attachMessageV2(name, nonce.toString("base64"), keyFp,
                                         createHash("sha256").update(vbs.ekCert).digest("hex")), f.operatorSig);
               if (settled) return;
-              if (s2) claimant = s2;
+              if (s2) { claimant = s2; claimantDelegations = Array.isArray(f.rad.delegations) ? f.rad.delegations.slice(0, MAX_DELEGATIONS) : []; }
             }
             const prev = tunnels.get(name);
             if (prev && (!prev.keyFp || prev.keyFp !== keyFp))
@@ -853,7 +859,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
                              hvNode: isHv ? { boot: res.boot, omissions: res.omissions, hostStatement: res.hostStatement, verifiedAt: new Date().toISOString() } : null,
                              ...(operator ? { operator, served: served.served, delegations } : {}),
                              ...(pvmOperator ? { pvmOperator } : {}),
-                             ...(claimant ? { claimant } : {}),
+                             ...(claimant ? { claimant, claimantDelegations } : {}),
                              spki: spki ? spki.toString("base64") : "", padKey,
                              // the pVM CPU admission inputs, pinned at attach (policy included: a hub
                              // without one refuses every report, by the verifier's own first rule)

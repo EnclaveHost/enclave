@@ -162,3 +162,22 @@ test("an owner's hosting delegation to a Linux host's operator is honoured, as o
   assert.deepEqual(hub.origins().find((r) => r.name === "linux-host-1").served, [{ owner: op, expires: null }]);
   a.ws.close();
 });
+
+test("a host that registers after its attach serves the owners whose delegations that attach offered", { skip: !haveOpenssl }, async () => {
+  // seen on the NucBox (2026-12-07): the host attached again seconds after registering, the relay's read of the registry
+  // was older than that, and the row then served the operator alone until a later attach
+  const op = OPERATOR.address.toLowerCase(), owner = STRANGER.address.toLowerCase(), REGISTRY = "0x" + "5e".repeat(20), expires = Math.floor(Date.now() / 1000) + 86400;
+  const sign = async (who, fields) => { const message = delegationText(fields); return { message, signature: await who.signMessage({ message }) }; };
+  const good = await sign(STRANGER, { owner, operator: op, box: "linux-host-1", chain: 8453, registry: REGISTRY, expires });
+  const otherBox = await sign(STRANGER, { owner, operator: op, box: "another-host", chain: 8453, registry: REGISTRY, expires });
+  let registeredTo = null;   // the registry as this relay reads it: nobody yet
+  const { hub, url } = await hubWith(policy(), { operatorFor: async () => registeredTo, linuxHostOperators: [op], ownerOnly: { chainId: 8453, registry: () => REGISTRY }, ownerRecheckMs: 250 });
+  const a = await attach(url, world, { operator: OPERATOR, delegations: [good, otherBox] });
+  assert.equal(a.ok, true, a.reason);
+  assert.equal(hub.origins().find((r) => r.name === "linux-host-1").ownerOnly, undefined, "an unregistered host serves nobody, whatever it offers");
+  registeredTo = op;
+  let row; for (let i = 0; i < 40 && !(row = hub.origins().find((r) => r.name === "linux-host-1" && r.ownerOnly)); i++) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(row, "the row is promoted once the registry names the claimant");
+  assert.deepEqual(row.served, [{ owner: op, expires: null }, { owner, expires }].sort((x, y) => (x.owner < y.owner ? -1 : 1)), "the valid delegation is served, the one for another box is not");
+  a.ws.close();
+});
