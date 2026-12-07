@@ -13,6 +13,7 @@ import { generateKeyPairSync, createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import tls from "node:tls";
 import WebSocket from "ws";
 import { linuxHostKeys, buildLinuxHostFrame, parseToolOutput } from "./linuxhost-evidence.mjs";
 import { availabilityFromText } from "./host-capacity.mjs";
@@ -64,10 +65,44 @@ function serve(f) {   // the relay's requests through the tunnel: this host says
   const hostKey = (() => { try { return fs.readFileSync(`${RUN}/host-key.pub`).toString("hex"); } catch { return null; } })();
   // what the lease service offers and runs (host-capacity.mjs); before it has started, or on a host that takes no leases, nothing
   const capacity = (() => { try { return availabilityFromText(fs.readFileSync(`${RUN}/capacity.json`, "utf8")); } catch { return {}; } })();
-  const body = f.path.startsWith("/availability") ? { guests: 0, ...capacity, claimEnabled: false, fullService: false, tier: "linux-host", hostExcluded: false }
+  // claimEnabled: this host takes other owners' deployments only when its operator opened it (apps.conf scope=market) and a
+  // slot is free; a relay lists it for sale only then, and only a relay that has the Linux host tenant lane on
+  const open = capacity.scope === "market" && capacity.vcpusFree > 0;
+  const body = f.path.startsWith("/availability") ? { guests: 0, ...capacity, claimEnabled: open, fullService: false, tier: "linux-host", hostExcluded: false }
     : f.path.startsWith("/v1/health") ? { ok: true, technology: "linux-tpm-host", tier: "linux-host", hostExcluded: false, hostKey, transportKeyFp: keyFp, since: state.since }
     : null;
   return { t: "res", id: f.id, status: body ? 200 : 404, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify(body || { error: "not found" })).toString("base64") };
+}
+
+// A relay's question about ONE app this host runs (relay/linuxhost-market.mjs): connect to that guest's front on the
+// loopback port the lease service gave it, note the key the connection really presented, ask the guest for a fresh
+// document over the relay's nonce, and hand both back. Nothing is judged here and nothing here is believed: the relay
+// checks the guest's report under the host key of the attach it authenticated, bound to that key and that nonce.
+const answer = (f, status, body) => ({ t: "res", id: f.id, status, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify(body)).toString("base64") });
+let probes = 0;
+async function appEvidence(f) {
+  const q = new URLSearchParams(String(f.path).split("?")[1] || ""), id = String(q.get("deployment") || ""), nonce = String(q.get("nonce") || "");
+  if ((f.method && f.method !== "GET") || !/^0x[0-9a-f]{64}$/.test(id) || !/^[0-9a-f]{64}$/.test(nonce)) return answer(f, 400, { error: "deployment and nonce required" });
+  let port = 0; try { port = Number(JSON.parse(fs.readFileSync(`${RUN}/leases/${id}.route.json`, "utf8")).port); } catch {}
+  if (!(Number.isInteger(port) && port >= 1024 && port <= 65535)) return answer(f, 404, { error: "this host runs no such deployment" });
+  if (probes >= 4) return answer(f, 503, { error: "busy" });
+  probes++;
+  try {
+    const got = await new Promise((res, rej) => {
+      const sock = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] }, () => {
+        let spki; try { spki = sock.getPeerX509Certificate().publicKey.export({ type: "spki", format: "der" }); } catch (e) { sock.destroy(); return rej(new Error("the guest presented no key")); }
+        sock.write(`GET /.well-known/enclave-attestation?nonce=${nonce} HTTP/1.1\r\nHost: guest\r\nConnection: close\r\n\r\n`);
+        let buf = Buffer.alloc(0);
+        sock.on("data", (d) => { buf = Buffer.concat([buf, d]); if (buf.length > 65536) sock.destroy(new Error("the guest's answer is too long")); });
+        sock.on("end", () => { const text = buf.toString("utf8"), body = text.slice(text.indexOf("\r\n\r\n") + 4), j = body.indexOf("{"), k = body.lastIndexOf("}");
+          try { res({ spki: spki.toString("base64"), document: JSON.parse(body.slice(j, k + 1)) }); } catch { rej(new Error("the guest gave no document")); } });
+      });
+      sock.setTimeout(15000, () => sock.destroy(new Error("the guest did not answer in time")));
+      sock.on("error", (e) => rej(e));
+    });
+    return answer(f, 200, got);
+  } catch (e) { return answer(f, 502, { error: String(e.message).slice(0, 160) }); }
+  finally { probes--; }
 }
 
 let backoff = 2000;
@@ -100,7 +135,7 @@ function connect() {
           ws.send(JSON.stringify({ t: "hello", name, mode: "linux-host", transportKeyFp: keyFp })); }
         else { state = { ...state, attached: false, last: `the relay refused the attach: ${String(f.reason).slice(0, 400)}` }; log(state.last); }
       } else if (f.t === "ping") ws.send(JSON.stringify({ t: "pong" }));
-      else if (f.t === "req") ws.send(JSON.stringify(serve(f)));
+      else if (f.t === "req") ws.send(JSON.stringify(String(f.path || "").startsWith("/v1/linuxhost/app-evidence") ? await appEvidence(f) : serve(f)));
     } catch (e) { log(`attach step failed: ${String(e.message).slice(0, 300)}`); try { ws.close(); } catch {} }
   });
   const again = (why) => { clearInterval(watchdog); if (state.attached) log(`tunnel closed (${why})`); state = { ...state, attached: false };

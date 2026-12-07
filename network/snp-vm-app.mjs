@@ -21,6 +21,7 @@ import {createHash} from 'node:crypto';
 import {verifyQuote,seedCertChain} from '../relay/snp-verify.mjs';
 import {vcekTable} from '../isolation/m2/judge.mjs';
 import {validImageIdentity} from '../relay/vbs-image-identity.mjs';
+import {validLinuxHostLaunch} from '../relay/linuxhost-report.mjs';
 
 export const SNP_VM_RUNTIME='sev-snp-vm',SNP_VM_FORMAT='sev-snp-vm-v1';
 const HEX64=/^[0-9a-f]{64}$/,HEX96=/^[0-9a-f]{96}$/;
@@ -46,11 +47,7 @@ export function validShieldLaunch(launch){
 // A version's launch identities on a Linux host without a confidential processor (docs/design/linux-shield-host.md):
 // 1 to 16, each launch digest once with a guest SVN, no field this reader does not know. LAB: no host of that kind is
 // admitted and no version lists one.
-export function validLinuxHostLaunch(launch){
-  return Array.isArray(launch)&&launch.length>=1&&launch.length<=16&&launch.every(e=>e&&typeof e==='object'&&!Array.isArray(e)&&
-    Object.keys(e).sort().join()==='guestSvn,launchDigest'&&typeof e.launchDigest==='string'&&HEX64.test(e.launchDigest)&&
-    Number.isSafeInteger(e.guestSvn)&&e.guestSvn>=0&&e.guestSvn<=0xffffffff)&&new Set(launch.map(e=>e.launchDigest)).size===launch.length;
-}
+export {validLinuxHostLaunch};   // relay/linuxhost-report.mjs: one implementation, shipped with a relay too
 // The runtime identity of a whole-VM app over every platform its version lists. With SEV-SNP alone it is
 // snpVmRuntimeId, and with SEV-SNP and Shield it is the /2 value, so nothing a host or a client holds for today's
 // versions changes; a version that also lists a Linux host launch has a /3 value over all three lists.

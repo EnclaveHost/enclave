@@ -68,6 +68,11 @@ test("nothing is claimed for another backend, for a stranger in owner-only scope
   assert.deepEqual(pending.sent, []); assert.match(pending.leases.refused.get(dep(1).id).reason, /awaiting the catalog owner's approval/);
   const m = world(rows(), { opts: market, chain: { resolveAppRef: async () => ({ config: CONFIG, approval: 1 }) } }); await m.leases.tick();
   assert.deepEqual(m.sent, [["claim", dep(1).id]]);
+  // another owner's deployment that names no backend, or Shield's other name, is not this host's: only its own name opts in
+  const unnamed = () => [dep(1, { owner: STRANGER, configCid: "" }), dep(2, { owner: STRANGER, configCid: '{"isolation":{"require":"hyperv-partition-per-app"}}' }), dep(3, { configCid: "" })];
+  const u = world(unnamed(), { opts: { scope: "market", slots: 3 }, chain: { resolveAppRef: async () => ({ config: CONFIG, approval: 1 }) } }); await u.leases.tick();
+  assert.deepEqual(u.sent, [["claim", dep(3).id]], "its own operator's unnamed deployment is taken as before");
+  for (const n of [1, 2]) assert.match(u.leases.refused.get(dep(n).id).reason, /did not name linux-host-vm/);
 });
 
 test("a lease is never kept for a guest that is not running", async () => {
@@ -114,9 +119,13 @@ test("what a host offers and runs, as its availability says it: the settings' wh
   const { capacityRecord, availabilityOf, availabilityFromText } = await import("../linux/host/host-capacity.mjs");
   const conf = { slots: 2, cpus: 4, memoryMiB: 6144 };
   assert.deepEqual(availabilityOf(capacityRecord(conf, 0, 12)),
-    { gpu: false, guests: 0, slots: 2, nodeVcpus: 8, nodeRamGb: 12, cpuShareFree: 1, vcpusFree: 8, ramGbFree: 12, askCpuPricePerSec6: 12 });
+    { gpu: false, guests: 0, slots: 2, nodeVcpus: 8, nodeRamGb: 12, cpuShareFree: 1, vcpusFree: 8, ramGbFree: 12, askCpuPricePerSec6: 12, scope: "owner-only" });
   assert.deepEqual(availabilityOf(capacityRecord(conf, 1, 12)),
-    { gpu: false, guests: 1, slots: 2, nodeVcpus: 8, nodeRamGb: 12, cpuShareFree: 0.5, vcpusFree: 4, ramGbFree: 6, askCpuPricePerSec6: 12 });
+    { gpu: false, guests: 1, slots: 2, nodeVcpus: 8, nodeRamGb: 12, cpuShareFree: 0.5, vcpusFree: 4, ramGbFree: 6, askCpuPricePerSec6: 12, scope: "owner-only" });
+  // the operator's opening is its own setting, and anything else is owner-only
+  assert.equal(availabilityOf(capacityRecord({ ...conf, scope: "market" }, 0, 12)).scope, "market");
+  assert.equal(availabilityOf(capacityRecord({ ...conf, scope: "everyone" }, 0, 12)).scope, "owner-only");
+  assert.equal(availabilityFromText('{"slots":1,"cpus":2,"memoryMiB":1024,"guests":0,"scope":"Market"}').scope, "owner-only");
   const full = availabilityOf(capacityRecord({ slots: 1, cpus: 2, memoryMiB: 1024 }, 1, null));
   assert.equal(full.cpuShareFree, 0); assert.equal(full.ramGbFree, 0); assert.equal(full.nodeRamGb, 1); assert.equal("askCpuPricePerSec6" in full, false, "no price until the registry's is read");
   assert.equal("nodeGflops" in full, false, "no compute figure: nothing measures one");
@@ -130,7 +139,9 @@ test("what a host offers and runs, as its availability says it: the settings' wh
   assert.equal("askCpuPricePerSec6" in availabilityFromText('{"slots":1,"cpus":2,"memoryMiB":1024,"guests":0,"cpuPricePerSec6":-5}'), false);
   // the agent's answer: the record's fields, and what the host says of itself always last
   const agent = (await import("node:fs")).readFileSync(new URL("../linux/host/image/tree/usr/lib/enclave/agent.mjs", import.meta.url), "utf8");
-  assert.match(agent, /\{ guests: 0, \.\.\.capacity, claimEnabled: false, fullService: false, tier: "linux-host", hostExcluded: false \}/);
+  assert.match(agent, /\{ guests: 0, \.\.\.capacity, claimEnabled: open, fullService: false, tier: "linux-host", hostExcluded: false \}/);
+  // it says it claims only when its operator opened it and a slot is free; never a full-service host, never an excluded one
+  assert.match(agent, /const open = capacity\.scope === "market" && capacity\.vcpusFree > 0;/);
   assert.match((await import("node:fs")).readFileSync(new URL("../linux/host/image/build.sh", import.meta.url), "utf8"), /host-capacity\.mjs/, "the image carries the module the agent imports");
 });
 

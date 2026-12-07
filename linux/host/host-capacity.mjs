@@ -15,11 +15,12 @@ const whole = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 const round1 = (v) => Math.round(v * 10) / 10;
 
 /** The record the lease service writes: its settings, the guests it runs, the registry's price for the whole offer. */
-export function capacityRecord({ slots, cpus, memoryMiB }, guests, cpuPricePerSec6 = null) {
+export function capacityRecord({ slots, cpus, memoryMiB, scope }, guests, cpuPricePerSec6 = null) {
   if (!whole(slots, 1, 16) || !whole(cpus, 1, 64) || !whole(memoryMiB, 256, 65536)) throw new Error("capacity: settings out of range");
   const g = whole(guests, 0, slots) ? guests : Math.min(Math.max(0, Math.trunc(Number(guests) || 0)), slots);
   const price = Number(cpuPricePerSec6);
-  return { slots, cpus, memoryMiB, guests: g, cpuPricePerSec6: Number.isSafeInteger(price) && price > 0 ? price : null };
+  // scope: whose deployments the operator takes (apps.conf scope): "market" only when set so, anything else owner-only
+  return { slots, cpus, memoryMiB, guests: g, cpuPricePerSec6: Number.isSafeInteger(price) && price > 0 ? price : null, scope: scope === "market" ? "market" : "owner-only" };
 }
 
 /** The /availability fields of a record (as read back from the file), or {} for anything that is not one. */
@@ -30,6 +31,8 @@ export function availabilityOf(record) {
   const out = { gpu: false, guests: r.guests, slots: r.slots, nodeVcpus: r.slots * r.cpus, nodeRamGb: ramGb,
     cpuShareFree: Math.round(free / r.slots * 10000) / 10000, vcpusFree: free * r.cpus, ramGbFree: round1(free * r.memoryMiB / 1024) };
   if (Number.isSafeInteger(r.cpuPricePerSec6) && r.cpuPricePerSec6 > 0 && r.cpuPricePerSec6 <= 1e9) out.askCpuPricePerSec6 = r.cpuPricePerSec6;
+  // the operator opened this host to other owners (a relay with the Linux host tenant lane on reads it; it only narrows)
+  out.scope = r.scope === "market" ? "market" : "owner-only";
   return out;
 }
 

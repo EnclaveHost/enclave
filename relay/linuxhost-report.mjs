@@ -54,3 +54,41 @@ export function verifyLinuxHostReport(report, hostKey) {
     return { ok: true, launch: report.subarray(8, 40).toString("hex"), deployment: report.subarray(40, 72).toString("hex"), data: Buffer.from(report.subarray(72, 136)), guestSvn: report.readUInt32LE(168) };
   } catch (e) { return no(e.message); }
 }
+
+// ---- a whole-VM guest's document, judged against a version's launch list (the relay's tenant lane and the agent's
+// verifier, network/linuxhost-vm-app.mjs, share this one implementation) ----
+export const LINUXHOST_VM_FORMAT = "linux-host-vm-v1";
+const HEX64 = /^[0-9a-f]{64}$/, DEPLOYMENT = /^0x[0-9a-f]{64}$/;
+// A version's launch identities on a Linux host: 1 to 16, each launch digest once with a guest SVN, no field this
+// reader does not know.
+export function validLinuxHostLaunch(launch) {
+  return Array.isArray(launch) && launch.length >= 1 && launch.length <= 16 && launch.every((e) => e && typeof e === "object" && !Array.isArray(e) &&
+    Object.keys(e).sort().join() === "guestSvn,launchDigest" && typeof e.launchDigest === "string" && HEX64.test(e.launchDigest) &&
+    Number.isSafeInteger(e.guestSvn) && e.guestSvn >= 0 && e.guestSvn <= 0xffffffff) && new Set(launch.map((e) => e.launchDigest)).size === launch.length;
+}
+// the 64 bytes the guest asks its host to sign
+export function linuxHostVmUserData(spki, nonce) {
+  return Buffer.concat([createHash("sha256").update(spki).update(nonce).digest(), Buffer.alloc(32)]);
+}
+// The document against a launch list, under a host key the CALLER authenticated from a verified host boot.
+// -> { ok: true, measurement, guestSvn } | { ok: false, reason }
+export function judgeLinuxHostLaunchReport(doc, spki, nonce, { deploymentId, launch, hostKey } = {}) {
+  const no = (reason) => ({ ok: false, reason });
+  try {
+    if (!Buffer.isBuffer(spki) || spki.length < 32 || spki.length > 4096 || !Buffer.isBuffer(nonce) || nonce.length !== 32) return no("actual TLS SPKI and fresh nonce required");
+    if (!DEPLOYMENT.test(deploymentId || "") || /^0x0{64}$/.test(deploymentId)) return no("a whole-VM report is judged only against a named deployment");
+    if (!validLinuxHostLaunch(launch)) return no("the version publishes no Linux host launch identity");
+    if (doc?.format !== LINUXHOST_VM_FORMAT) return no("not a Linux host whole-VM document");
+    if (typeof doc.report !== "string" || doc.report.length > 400 || !/^[A-Za-z0-9+/]+={0,2}$/.test(doc.report)) return no("no report");
+    const raw = Buffer.from(doc.report, "base64");
+    if (raw.length !== LINUXHOST_REPORT_BYTES) return no("no report");
+    const r = verifyLinuxHostReport(raw, hostKey);
+    if (!r.ok) return no(r.reason);
+    if ("0x" + r.deployment !== deploymentId) return no("the report is for another deployment");
+    if (!r.data.equals(linuxHostVmUserData(spki, nonce))) return no("the report does not bind this connection and nonce");
+    const entry = launch.find((e) => e.launchDigest === r.launch);
+    if (!entry) return no("the launch digest is not one the version lists");
+    if (!(r.guestSvn >= entry.guestSvn)) return no("guest SVN below the version's");
+    return { ok: true, measurement: r.launch, guestSvn: r.guestSvn };
+  } catch (e) { return no(e.message); }
+}

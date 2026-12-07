@@ -8,7 +8,9 @@ export function isolationOptions(raw = '') {
   if (Object.keys(iso).some(k => !['require', 'cpuTee', 'gpuTee'].includes(k))) throw new Error('Unrecognized isolation options; cannot safely replace them.');
   for (const k of ['cpuTee', 'gpuTee']) if (iso[k] !== undefined && typeof iso[k] !== 'boolean') throw new Error(`isolation.${k} must be true or false.`);
   const required = iso.require ?? '';
-  if (!['', 'snp-guest-per-app', 'hyperv-partition-per-app'].includes(required)) throw new Error('Unrecognized legacy isolation backend; cannot safely replace it.');
+  // 'linux-host-vm': the owner's explicit choice of an Enclave Shield host on Linux, whose operator is not excluded
+  // (relay/linuxhost-market.mjs). Read here so such a record can be shown and edited; it is never a TEE.
+  if (!['', 'snp-guest-per-app', 'hyperv-partition-per-app', 'linux-host-vm'].includes(required)) throw new Error('Unrecognized legacy isolation backend; cannot safely replace it.');
   return { envelope, required, cpuTee: iso.cpuTee === true || required === 'snp-guest-per-app', gpuTee: iso.gpuTee === true };
 }
 export function withIsolationRequirements(raw, { cpuTee, gpuTee }, cap = 4096) {

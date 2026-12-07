@@ -9,7 +9,8 @@
 //                 name no backend, or name Shield's ("hyperv-partition-per-app", the name on the ledger since the
 //                 Windows host, or "linux-host-vm"), and demand no TEE. A deployment that requires an SNP guest or a
 //                 TEE never runs here.
-//   the scope     "owner-only" unless the operator set "market": then public deployments, still only with the opt-in.
+//   the scope     "owner-only" unless the operator set "market": then other owners' public deployments too, each only
+//                 when its options name "linux-host-vm" in so many words (the host is not excluded, so no default).
 //   the version   a whole-VM version that lists a Linux host launch (linuxHostPlan), nothing else.
 //   the ledger    claimableBy, asked last, before the one transaction that costs gas.
 // What it never does: start a guest it holds no lease for, or keep a lease for a guest that is not running.
@@ -65,6 +66,11 @@ export class LinuxHostLeases {
     const optIn = linuxHostOptInRefusal(d.configCid); if (optIn) return { refusal: optIn };
     const owned = this.owners.has(String(d.owner || '').toLowerCase());
     if (this.scope === 'owner-only' ? !owned : !owned && !d.isPublic) return { refusal: 'this host does not serve its owner' };
+    // another owner's deployment (market scope) is taken only when its owner named this backend in so many words: the host
+    // is not excluded here, an unnamed backend means the Shield hosts that isolate an app from their own system, and the
+    // relay's tenant lane (relay/linuxhost-market.mjs) routes nothing else. Claiming it would hold its money for nothing.
+    if (!owned) { let asked; try { asked = JSON.parse(String(d.configCid || '').trim() || '{}')?.isolation?.require; } catch { asked = undefined; }
+      if (asked !== LINUXHOST_BACKEND) return { refusal: `its owner did not name ${LINUXHOST_BACKEND}, and this host serves another owner only then` }; }
     let version; try { version = await this.chain.resolveAppRef(d.appRef); } catch (e) { return { refusal: 'its app version could not be read: ' + e.message }; }
     try { linuxHostPlan(String(version?.config ?? '')); } catch (e) { return { refusal: e.message }; }
     // the node's claim policy compares the required backend by name: this host answers to each of Shield's names

@@ -532,6 +532,38 @@ Still true afterwards: the site lists only hosts the relay marks as serving the 
 on the NucBox itself, so after a restart the first fetch fails and the host claims again 15 minutes later; the
 installed image predates the certificate-memory fix.
 
+## The tenant lane, in source and switched off (2026-12-07)
+
+The owner's decision of 2026-12-07 is to open the NucBox to other owners. What that takes is stage 4 below, and
+this is the part of it that is code. None of it is on a relay, in a host image or on the site yet.
+
+- **The relay** (`relay/linuxhost-market.mjs`, wired in `relay/api-relay.js`; `LINUXHOST_MARKET=1`, off by
+  default). A Linux host is capacity when the hub verified its attach and holds that boot's host key, its name is
+  registered and its attach signed by that operator, and the host says its operator opened it. An app is served
+  when its deployment is public, CPU-only, leased to that host and **names `linux-host-vm` in so many words**, its
+  version is approved and lists a Linux host launch, and the relay itself got the guest's fresh document over its
+  own nonce and judged the report under the attached boot's host key (`judgeLinuxHostLaunchReport`). The verdict lasts
+  ten minutes and is renewed every four; a certificate is issued only for the TLS key in that report. The
+  operator's own apps keep the owner rule, unchanged.
+- **Why by name.** "Shield is one tier" holds for an owner choosing their own host. For a stranger's deployment
+  it does not: a record that names no backend means the Shield hosts that isolate an app from their own system,
+  and this host does not. So the lane never takes a default; the row says `operatorExcluded: false`,
+  `protection: "measured-host"`, and the site's pill reads "operator not excluded".
+- **The host.** `scope=market` in `apps.conf` already existed; a host in that scope now takes another owner's
+  deployment only when it names `linux-host-vm` (the relay routes nothing else, and a claim it cannot route would
+  hold a tenant's money). The agent reports the scope, says `claimEnabled` only when opened with a slot free, and
+  answers the relay's `/v1/linuxhost/app-evidence` by asking the guest on its loopback port and returning the
+  document with the key that connection presented. It judges nothing.
+- **The rows.** An opened host keeps `ownerOnly` in `/enclaves`, because the data-plane daemons splice a Linux
+  host only by its `servesDeployments` list (`relay/fleet.mjs`); the list now carries the lane's deployments too.
+
+Still owed before a Linux host is listed for sale, none of it done: the relay release with the switch on; a host
+image with this agent, signed and installed; `scope=market` and a real offer in the NucBox's `apps.conf` (it
+offers one slot of 2 vCPUs and 1 GB, taken by its own test app); gas on its operator key for claims and its
+price; the site's control that writes `linux-host-vm` for a buyer who chose this host, and a site release; an app
+version in the catalog that lists a Linux host launch; and stage 4's independent review, including the test that
+the owner's guest cannot read a tenant guest. No GPU is offered: the cards are passed to the owner's guest.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

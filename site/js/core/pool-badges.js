@@ -27,6 +27,11 @@ export function cpuPoolBadge(e){
   // Shield marketplace admission is a relay verdict, separate from a CPU TEE.
   const shieldCpu = e.tunnel === true && e.mode === "hv-node" && e.tier === "enclave-shield"
     && e.eligible === true && e.appEvidenceRequired === true;
+  // A Linux Shield host its operator opened to other owners (relay/linuxhost-market.mjs): the relay verified its boot and
+  // verifies each app's launch; its operator is NOT excluded, and the pill never reads "tee".
+  const linuxShieldCpu = e.tunnel === true && e.mode === "linux-host" && e.market === "linux-host-vm"
+    && e.eligible === true && e.appEvidenceRequired === true && e.operatorExcluded === false;
+  if (linuxShieldCpu) return '<span class="ap-badge warn" title="Enclave Shield on Linux: the relay verified this host’s measured boot (TPM quote, Secure Boot, a listed host image) and verifies each app’s launch and guest-held TLS key. There is no memory encryption: the machine’s operator is not excluded and can read what runs here. It takes only deployments whose owner chose linux-host-vm.">cpu · operator not excluded</span>';
   return shieldCpu
     ? '<span class="ap-badge info" title="Enclave Shield: the relay verifies each app’s measured partition and guest-held TLS key. The physical operator and hypervisor remain trusted.">cpu</span>'
     : tc.real && tc.phone && e.eligible === true && e.appEvidenceRequired === true

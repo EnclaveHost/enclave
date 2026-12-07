@@ -111,6 +111,7 @@ import { createShieldAppFresh, appsOn } from "./shield-app-fresh.mjs";
 import { createSnpAppFresh } from "./snp-app-fresh.mjs";
 import { createPvmAppFresh } from "./pvm-app-fresh.mjs";
 import { createPvmMarket } from "./pvm-market.mjs";
+import { createLinuxHostMarket } from "./linuxhost-market.mjs";
 import { createPvmSecretRelease } from "./pvm-secrets.mjs";
 import { claimCheapest, CLAIM_QUOTE_ABI } from "./cheapest-claim.mjs";
 import { createPlacement, pinnedHost } from "./placement.mjs";
@@ -1113,10 +1114,12 @@ async function pollAvailability() {
   live = rows.filter(Boolean);
   // (B) an owner-only row's served deployments are read from the ledger: keep it loaded while such a row is live (the
   // common poll pays nothing; a failed read leaves the last rows, and none at first, which serves nothing: fail closed)
-  if (live.some((e) => e.ownerOnly || pvmMarket.eligible(e))) await ledgerRows().catch(() => null);
+  if (live.some((e) => e.ownerOnly || pvmMarket.eligible(e) || measuredHostMarket.eligible(e))) await ledgerRows().catch(() => null);
   await shieldMarket.refresh(live, _ledger.rows || []).catch(e => console.warn(`[shield-market] ${e.message}`));
   // the pVM market re-verifies each served app's evidence (a fresh AVF certificate per app, paced: relay/pvm-market.mjs)
   pvmMarket.refresh(live, _ledger.rows || []).catch(e => console.warn(`[pvm-market] ${e.message}`));
+  // the Linux Shield host's tenant lane re-verifies each served app's report (relay/linuxhost-market.mjs; off unless LINUXHOST_MARKET=1)
+  measuredHostMarket.refresh(live, _ledger.rows || []).catch(e => console.warn(`[linuxhost-market] ${e.message}`));
   updatedAt = new Date().toISOString();
 }
 
@@ -1472,7 +1475,7 @@ function hostEligibility(epId) {
   const row = live.find((x) => x.id && x.id.toLowerCase() === id);
   if (!row) return { eligible: false, reason: "the host is not attached to this relay right now" };
   const verdict = computeEligible(row) ? { eligible: true, reason: null } : { eligible: false, reason: ineligibleReason(row) };
-  return (row.mode === "hv-node" && shieldMarket.configured(row.name)) || (row.mode === "avf" && pvmMarket.eligible(row))
+  return (row.mode === "hv-node" && shieldMarket.configured(row.name)) || (row.mode === "avf" && pvmMarket.eligible(row)) || (row.mode === "linux-host" && measuredHostMarket.eligible(row))
     ? { ...verdict, appEvidenceRequired: true, plaintextSecrets: false } : verdict;
 }
 // ---- (B) OWNER-ONLY serving on an hv-node row (enclave-87, 2026-09-26) -------------------------------------------------
@@ -1531,6 +1534,16 @@ function servesDeploymentUntil(row, d, nowSec = Math.floor(Date.now() / 1000)) {
   // Once admitted to the marketplace, every app must retain its own evidence.
   if (shieldMarket.eligible(row)) return 0;
   }
+  const owned = ownerRuleUntil(row, d, lease, nowSec);
+  if (owned) return owned;
+  // a Linux Shield host its operator opened to tenants (relay/linuxhost-market.mjs; off unless LINUXHOST_MARKET=1): another
+  // owner's deployment that names this backend, while this relay's own verdict on its guest's report holds. The owner
+  // rule above is untouched by it: an operator's own app is served as before.
+  if (row.mode === "linux-host") { const m = measuredHostMarket.servesUntil(row, d); if (m) return Math.min(lease, m); }
+  return 0;
+}
+// conditions 1 and 3 of the owner rule for a row that holds D's live lease -> the unix second it holds until, or 0
+function ownerRuleUntil(row, d, lease, nowSec = Math.floor(Date.now() / 1000)) {
   const e = servedEntryNow(row, d.owner, nowSec);
   if (!e) return 0;
   if (!servesBackend(row, isolationRequireOf(d))) return 0;
@@ -1703,7 +1716,7 @@ const TENANT_COMPUTE_MODES = new Set(["snp"]);
 const CONFIDENTIAL_CPU = new Set(["amd-sev-snp", "intel-tdx"]);
 function computeEligible(e) {
   if (!e || e.relay) return false;
-  if (e.tunnel) return TENANT_COMPUTE_MODES.has(String(e.mode || "")) || shieldMarket.eligible(e) || pvmMarket.eligible(e);
+  if (e.tunnel) return TENANT_COMPUTE_MODES.has(String(e.mode || "")) || shieldMarket.eligible(e) || pvmMarket.eligible(e) || measuredHostMarket.eligible(e);
   // a dialed row: its own word
   return CONFIDENTIAL_CPU.has(String(e.availability?.teeCpu || ""));
 }
@@ -1723,7 +1736,8 @@ function ineligibleReason(e) {
   if (e.tunnel) {
     const m = String(e.mode || "");
     if (m === "linux-host") return "host-attested boot state (TPM quote: Secure Boot on, one listed Linux host image); no memory encryption, the host is not excluded; this relay routes no tenant work to it"
-      + (isOwnerOnlyRow(e) ? `; as Enclave Shield on Linux it serves only its own operator's deployments, those that require no other backend` : "");
+      + (isOwnerOnlyRow(e) ? `; as Enclave Shield on Linux it serves only its own operator's deployments, those that require no other backend` : "")
+      + (measuredHostMarket.enabled ? "; its operator has not opened it to other owners, or its name is not registered on chain, or its attach was not signed by that operator" : "");
     if (m === "hv-node") return "host-attested boot state (TPM quote: Secure Boot on, test signing off); no isolation evidence, the host is not excluded"
       + (isOwnerOnlyRow(e) ? `; it serves only deployments that require ${HVNODE_BACKEND}, of its own operator and of owners who delegated to it` : "");
     if (m === "vbs") return publishedIneligibleReason(e);
@@ -2552,6 +2566,12 @@ async function registryProofKey(id) {
   const e = await (await chain()).readContract({ address: REGISTRY_ADDRESS, abi: PROOF_GET_ABI, functionName: "get", args: [id] });
   return e?.active ? String(e.proofKey || "").toLowerCase() : null;
 }
+// The Linux Shield host's tenant lane (relay/linuxhost-market.mjs): OFF unless LINUXHOST_MARKET=1. A host its operator opened
+// (scope=market) then takes other owners' deployments that name linux-host-vm, each on this relay's own verdict on its
+// guest's report under the attached boot's host key. The host is not excluded and no row says it is.
+const measuredHostMarket = createLinuxHostMarket({ hub: tunnelHub, enabled: process.env.LINUXHOST_MARKET === "1", confirmRow,
+  readCatalog: catalogReader(catalogClients, catalogAddress) });
+if (measuredHostMarket.enabled) console.log("[linuxhost-market] on: an opened Linux Shield host takes deployments that name linux-host-vm, each on its own report");
 const pvmMarket = createPvmMarket({ hub: tunnelHub, enabled: process.env.PVM_MARKET === "1", pins: PVM_CPU_POLICY, confirmRow, proofKeyOf: registryProofKey,
   readCatalog: catalogReader(catalogClients, catalogAddress), fetchVerified: (cid, max) => predictor().fetchVerified(cid, max) });
 // the pVM operator's allow-lists as a page sees them, on both fresh routes (the host VM's and one app VM's)
@@ -2685,6 +2705,13 @@ const relayCtx = { shieldSecretRelease, pvmSecretRelease, json, cors, clientIp, 
                    beneficialOwner, custodyRefusal, sessionAuth, screenAddress: (a) => screenAddressSafe(a),
                    isSessionVault: async (a) => !!(await (await custody()).vaultOwnerOf(a)),
                    verifyAppCertificate: (epId, d, spki) => { const row = live.find(e => String(e.id).toLowerCase() === String(epId).toLowerCase());
+                     if (row && row.mode === "linux-host") {
+                       // its operator's own app (the owner rule) is certified as before; any other only on the lane's verdict for exactly this key
+                       const lease = Number(d && d.leaseUntil), now = Math.floor(Date.now() / 1000);
+                       if (d && isOwnerOnlyRow(row) && String(d.runner || "").toLowerCase() === String(row.id).toLowerCase() && lease > now && ownerRuleUntil(row, d, lease, now) > 0)
+                         return { ok: true, spkiSha256: spki };
+                       return measuredHostMarket.certificate(row, d, spki);
+                     }
                      return row && row.mode === "avf" ? pvmMarket.certificate(row, d, spki) : shieldMarket.certificate(row, d, spki); },
                    // (B) does this endpoint id's live row serve this ledger deployment NOW (hv-node owner-only: served owner,
                    // this row's live lease, isolation.require = hyperv-partition-per-app)? certs.js 6b and secrets.js has-secrets
@@ -2833,7 +2860,7 @@ const routeEligibility = withDetachGrace({
     },
   },
   // an Enclave Shield host that just (re)attached: its apps keep the grace until the marketplace has a verdict on them
-  pending: (row, d) => row.mode === "hv-node" && shieldMarket.pending(row, d),
+  pending: (row, d) => (row.mode === "hv-node" && shieldMarket.pending(row, d)) || (row.mode === "linux-host" && measuredHostMarket.pending(row, d)),
   fingerprint: deploymentFingerprint,
   rowOf: (d) => live.find(e => String(e.id || "").toLowerCase() === String(d.runner).toLowerCase()),
   rowEligibility: (row, d) => {
@@ -3056,6 +3083,12 @@ function handleRequest(req, res) {
                                       // partition's hardware report, image, runtime and TLS key. Never a statement about the host as a whole.
                                       attestedDeployments: shieldMarket.attested(e, _ledger.rows || []) } : {}),
                                     ...(pvmMarket.eligible(e) ? { appEvidenceRequired: true, protection: "pkvm-protected-vm", servesDeployments: pvmMarket.served(e, _ledger.rows || []) } : {}),
+                                    // a Linux Shield host opened to tenants: still listed with ownerOnly (the data-plane daemons splice only the
+                                    // deployments named in servesDeployments, which now holds the lane's too), and marked as a host for sale whose
+                                    // operator is NOT excluded. attestedDeployments: what this relay verified per app (the launch under the boot's
+                                    // host key and the TLS key), never a statement that the host cannot read it.
+                                    ...(measuredHostMarket.eligible(e) ? { appEvidenceRequired: true, market: "linux-host-vm", protection: "measured-host", operatorExcluded: false,
+                                      attestedDeployments: measuredHostMarket.served(e, _ledger.rows || []) } : {}),
                                     ...(pvmCpuLaneOf(e) ? { lane: pvmCpuLaneOf(e) } : {}) }; });
     const agg = {
       enclaves: live.length, serving: serving.length,
