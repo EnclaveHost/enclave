@@ -139,13 +139,18 @@ async function main() {
     const csr = await import("../../relay/certs.js").then((m) => ({ parse: m.parseCsr, message: m.issueMessage }));
     for (const id of [...certs.keys()]) if (!leases.apps.has(id)) certs.delete(id);
     for (const [id, a] of leases.apps) {
-      const c = certs.get(id) || { renewAt: 0, nextAt: 0 };
+      // what is remembered is about ONE guest key: a deployment that was restarted (a new version, a new lease) has a new
+      // guest, and an answer its predecessor gave ("no certificate request", an installed chain) says nothing about it
+      let c = certs.get(id) || { renewAt: 0, nextAt: 0 };
+      if (c.spki !== a.spkiSha256) c = { renewAt: 0, nextAt: 0 };
       if (Date.now() < c.nextAt || Date.now() < c.renewAt) continue;
       try {
         const r = await certifyLinuxHostApp({ port: a.port, spkiSha256: a.spkiSha256, name: appNameFor(id), endpoint, relay: relayBase, sign: (message) => account.signMessage({ message }), csr });
-        if (r.installed) { certs.set(id, { renewAt: r.renewAt, nextAt: 0 }); log(`${id.slice(0, 10)}: its guest serves a certificate for ${appNameFor(id)}`); }
-        else certs.set(id, { renewAt: 0, nextAt: Date.now() + (r.none ? 3600_000 : r.retryMs) });
-      } catch (e) { certs.set(id, { renewAt: 0, nextAt: Date.now() + 120_000 }); log(`${id.slice(0, 10)}: no certificate yet: ${String(e.message).slice(0, 200)}`); }
+        if (r.installed) { certs.set(id, { spki: a.spkiSha256, renewAt: r.renewAt, nextAt: 0 }); log(`${id.slice(0, 10)}: its guest serves a certificate for ${appNameFor(id)}`); }
+        else { certs.set(id, { spki: a.spkiSha256, renewAt: 0, nextAt: Date.now() + (r.none ? 3600_000 : r.retryMs) });
+          if (r.none) log(`${id.slice(0, 10)}: its guest asks for no certificate (its front has no zone): it cannot be routed by name`);
+          else log(`${id.slice(0, 10)}: its certificate is ordered; asking again in ${Math.round(r.retryMs / 1000)} s`); }
+      } catch (e) { certs.set(id, { spki: a.spkiSha256, renewAt: 0, nextAt: Date.now() + 120_000 }); log(`${id.slice(0, 10)}: no certificate yet: ${String(e.message).slice(0, 200)}`); }
     }
   };
   // whose deployments this host serves: its operator's (a key that owns nothing) and those of every owner who signed a
