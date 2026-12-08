@@ -120,6 +120,13 @@ async function main() {
   chain.setLeaseJournal(`${RUN}/leases/releases.json`);
   const address = String(operator?.address || operator || "").toLowerCase();
   await hostProof.get();   // a boot this operator does not admit registers and takes nothing
+  // measured before anything is offered. Once more ten minutes later, keeping the higher figure: the first run shares
+  // the machine with the owner's system starting up, and what is stated is what the offered vCPUs can do.
+  let compute = await measureHostCompute(conf, { log }), tellCapacity = () => {};
+  setTimeout(async () => {
+    const again = await measureHostCompute(conf, { log });
+    if (again && (!compute || again.gflops > compute.gflops)) { compute = again; tellCapacity(); }
+  }, 600_000).unref();
   // registered, and to this key: otherwise every claim would revert. Nobody's yet: ask the paymaster route, once the
   // tunnel agent has attached with this key's signature (the relay sponsors only the key the attach named).
   const rpcs = conf.rpc.length ? conf.rpc : ["https://base-rpc.publicnode.com"], client = createPublicClient({ chain: base, transport: http(rpcs[0]) });
@@ -152,9 +159,8 @@ async function main() {
   const routed = conf.checkers.length > 0;
   if (!routed) log("apps.conf names no checkers: apps will run here but will not be routed");
   let leases = null;
-  const compute = await measureHostCompute(conf, { log });
   // what this host offers and runs, for the tunnel agent's /availability (host-capacity.mjs)
-  const tellCapacity = () => {
+  tellCapacity = () => {
     try {
       fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice, compute)), { mode: 0o600 });
       fs.renameSync(`${RUN}/capacity.json.new`, `${RUN}/capacity.json`);
