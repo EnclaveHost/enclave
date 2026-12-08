@@ -583,10 +583,16 @@ on purpose: a re-price is the operator's own transaction, and a figure that move
 The image gains two files, so it is another image with another digest: the official wasmtime v51.0.0 for x86_64
 Linux, pinned by digest in `prebuild.sh`, as `/usr/bin/wasmtime`, and `flops-probe.wasm` beside the lease service.
 
-Checked: the unit tests; and the bundled lease service (`image/bundle.mjs`), with the probe beside it, measuring on a
-development machine under its own wasmtime 51.0.0 (345.4 GFLOPS for 12 copies). Not done: an image build, wasmtime
-running inside the image (kernel lockdown, a system that lives in memory), the measurement on the NucBox, a signed
-image, its digest on a relay's list, and the restart that installs it.
+Checked before release: the unit tests; the bundled lease service (`image/bundle.mjs`) measuring on a development
+machine; and a lab build of the image (`ff712356…`) booted in the VM rehearsal on the NucBox, where the lease service
+logged "compute measured: 157.5 GFLOPS for 4 copies, 39.4 each" under the image's own wasmtime.
+
+**Live, 2026-12-08 05:33Z.** Image `2d58bec10320b815d7b8344931d169631ea867f121fce2d53e85c7432f7c3f76` (kernel
+`8d00b60b…`, unchanged) is signed under the authority, on the live relay's list and installed on the NucBox, with
+65c38fbe kept as the previous image. After the restart the row says `nodeGflops: 364.6`, `cpuGflopsFree: 364.6` and
+`computeMeasure: {source: "measured", gflops: 364.6, perVcpu: 30.4, copies: 12}`, and https://enclave.host/host reads
+"$0.04/hr for 48 GB / 365 gflops of CPU" with no site release. The record is `ops/linuxhost-gflops-image-20261207/`.
+Not looked at: the second measurement ten minutes after start, and the figure with the owner's system busy.
 
 ## Stages
 
