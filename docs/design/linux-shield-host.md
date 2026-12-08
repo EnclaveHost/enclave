@@ -566,6 +566,28 @@ price; the site's control that writes `linux-host-vm` for a buyer who chose this
 version in the catalog that lists a Linux host launch; and stage 4's independent review, including the test that
 the owner's guest cannot read a tenant guest. No GPU is offered: the cards are passed to the owner's guest.
 
+## The host's compute figure, in source (2026-12-07)
+
+The opened NucBox's row read "— gflops": `host-capacity.mjs` stated no compute figure because nothing measured one.
+The lease service now measures one at start (`leased.mjs` `measureHostCompute`), before it offers anything: the
+fleet's `flops-probe` (`metal/compute-measure.mjs`, the probe pinned by its digest) under wasmtime, one copy for every
+vCPU the host offers (slots x cpus) at once, or one per CPU of the machine when the offer is larger. The capacity
+record carries the result and `/availability` states `nodeGflops`, `cpuGflopsFree` (the unleased slots' share) and
+`computeMeasure`, the fields the host list already reads. A measurement that cannot run leaves the row as it was: no
+figure, never the 62.5-per-vCPU convention.
+
+What the figure is and is not: it is measured on the host, beside whatever the owner's guest and the apps are doing
+at that moment, and not inside a tenant guest; it is taken once a boot. The default price still uses the convention,
+on purpose: a re-price is the operator's own transaction, and a figure that moves with each boot must not move it.
+
+The image gains two files, so it is another image with another digest: the official wasmtime v51.0.0 for x86_64
+Linux, pinned by digest in `prebuild.sh`, as `/usr/bin/wasmtime`, and `flops-probe.wasm` beside the lease service.
+
+Checked: the unit tests; and the bundled lease service (`image/bundle.mjs`), with the probe beside it, measuring on a
+development machine under its own wasmtime 51.0.0 (345.4 GFLOPS for 12 copies). Not done: an image build, wasmtime
+running inside the image (kernel lockdown, a system that lives in memory), the measurement on the NucBox, a signed
+image, its digest on a relay's list, and the restart that installs it.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).

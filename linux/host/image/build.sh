@@ -16,7 +16,7 @@ install -m 644 "$HERE/../../../relay/linuxhost-report.mjs" "$WORK/mkosi.extra/us
 # network agent and its WireGuard process. Made here, or taken from ENCLAVE_PREBUILT when the build machine has neither
 # tool; either way the files are in the image and so in the digest a relay lists.
 if [ -n "${ENCLAVE_PREBUILT-}" ]; then
-  for f in leased.bundle.mjs operator-sign.mjs privacy-agent.mjs windows-circuit-worker.mjs ingress-thread.mjs; do install -m 644 "$ENCLAVE_PREBUILT/$f" "$WORK/mkosi.extra/usr/lib/enclave/$f"; done
+  for f in leased.bundle.mjs operator-sign.mjs privacy-agent.mjs windows-circuit-worker.mjs ingress-thread.mjs flops-probe.wasm; do install -m 644 "$ENCLAVE_PREBUILT/$f" "$WORK/mkosi.extra/usr/lib/enclave/$f"; done
   install -m 755 "$ENCLAVE_PREBUILT/enclave-wg" "$WORK/mkosi.extra/usr/lib/enclave/enclave-wg"
 else
   sh "$HERE/prebuild.sh" "$WORK/mkosi.extra/usr/lib/enclave"
@@ -25,6 +25,9 @@ fi
 mkdir -p "$WORK/mkosi.extra/usr/bin"
 if [ -n "${ENCLAVE_PREBUILT-}" ]; then install -m 755 "$ENCLAVE_PREBUILT/node" "$WORK/mkosi.extra/usr/bin/node"
 else mv "$WORK/mkosi.extra/usr/lib/enclave/node" "$WORK/mkosi.extra/usr/bin/node"; fi
+# wasmtime, the pinned official build (prebuild.sh), as /usr/bin/wasmtime: the compute measurement runs under it
+if [ -n "${ENCLAVE_PREBUILT-}" ]; then install -m 755 "$ENCLAVE_PREBUILT/wasmtime" "$WORK/mkosi.extra/usr/bin/wasmtime"
+else mv "$WORK/mkosi.extra/usr/lib/enclave/wasmtime" "$WORK/mkosi.extra/usr/bin/wasmtime"; fi
 # the tunnel agent's one dependency: the WebSocket client the rest of the platform uses, from this tree's own copy
 mkdir -p "$WORK/mkosi.extra/usr/lib/enclave/node_modules"
 cp -a "$HERE/../../../node_modules/ws" "$WORK/mkosi.extra/usr/lib/enclave/node_modules/ws"

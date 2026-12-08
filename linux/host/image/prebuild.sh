@@ -18,4 +18,14 @@ curl -fsSL --max-time 300 -o "$T/node.tar.xz" "https://nodejs.org/dist/$NODE_V/n
 echo "$NODE_SHA  $T/node.tar.xz" | sha256sum -c - >/dev/null
 tar -xJf "$T/node.tar.xz" -C "$T" "node-$NODE_V-linux-x64/bin/node"
 install -m 755 "$T/node-$NODE_V-linux-x64/bin/node" "$OUT/node"
-(cd "$OUT" && sha256sum node leased.bundle.mjs operator-sign.mjs privacy-agent.mjs windows-circuit-worker.mjs ingress-thread.mjs enclave-wg)
+# wasmtime, for the one thing this host runs under it: the compute measurement (leased.mjs measureHostCompute), with
+# the fleet's probe beside the lease service. The official release build, pinned by digest.
+WT_V=v51.0.0; WT_SHA=a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32
+curl -fsSL --max-time 300 -o "$T/wasmtime.tar.xz" "https://github.com/bytecodealliance/wasmtime/releases/download/$WT_V/wasmtime-$WT_V-x86_64-linux.tar.xz"
+echo "$WT_SHA  $T/wasmtime.tar.xz" | sha256sum -c - >/dev/null
+tar -xJf "$T/wasmtime.tar.xz" -C "$T" "wasmtime-$WT_V-x86_64-linux/wasmtime"
+install -m 755 "$T/wasmtime-$WT_V-x86_64-linux/wasmtime" "$OUT/wasmtime"
+PROBE_SHA=20deffce2d6f5d747ded48899e58d81bb290775cc59c2e7ad5e7be8341c71c36
+install -m 644 "$HERE/../../../metal/flops-probe.wasm" "$OUT/flops-probe.wasm"
+echo "$PROBE_SHA  $OUT/flops-probe.wasm" | sha256sum -c - >/dev/null
+(cd "$OUT" && sha256sum node wasmtime flops-probe.wasm leased.bundle.mjs operator-sign.mjs privacy-agent.mjs windows-circuit-worker.mjs ingress-thread.mjs enclave-wg)

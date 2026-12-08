@@ -41,15 +41,35 @@ import { createPrivateKey } from "node:crypto";
 import { sponsoredRegister } from "../../windows/node/sponsor.mjs";
 import { verifyDelegation, MAX_DELEGATIONS } from "../../relay/host-delegation.mjs";
 import { capacityRecord } from "./host-capacity.mjs";
+import os from "node:os";
+import { measureGflops } from "../../metal/compute-measure.mjs";
 import { DEFAULT_UNIT_PER_HOUR, perSec6Of } from "../../windows/node/price-guide.mjs";
 
 // What a host charges for its whole offer when its owner names no price: the price guide's default unit for a CPU
 // without a TEE (USDC per hour per GB x GFLOPS, windows/node/price-guide.mjs), times this offer's memory and the
-// fleet's floor figure of 62.5 GFLOPS per vCPU (nothing here measures compute). The registry takes whole micro-USDC
+// fleet's floor figure of 62.5 GFLOPS per vCPU (the price is set before, and apart from, the measurement below: a
+// re-price is the operator's own transaction, and a figure that moves with each boot must not move it). The registry takes whole micro-USDC
 // per second and no zero, so a small offer lands on 1.
 export const GFLOPS_PER_VCPU = 62.5;
 export const defaultCpuPricePerSec6 = ({ slots, cpus, memoryMiB }) =>
   perSec6Of(DEFAULT_UNIT_PER_HOUR.cpu * (slots * memoryMiB / 1024) * (slots * cpus * GFLOPS_PER_VCPU));
+
+// This host's compute, MEASURED once at start, before anything is offered: the fleet's flops-probe (an exactly counted
+// f32x4 multiply-add workload, metal/compute-measure.mjs) under the image's own wasmtime, one copy for every vCPU the
+// host offers (slots x cpus) all at once, or one per CPU of the machine when it offers more than it has. It runs on the
+// host, beside whatever the owner's guest and the apps are doing at that moment, and not inside a guest. A measurement
+// that cannot run leaves no figure: this host never states the 62.5-per-vCPU convention as its compute.
+export const WASMTIME = "/usr/bin/wasmtime";
+export async function measureHostCompute({ slots, cpus }, { measure = measureGflops, machineCpus = os.availableParallelism(), wasmtime = process.env.WASMTIME_BIN || WASMTIME, log = () => {} } = {}) {
+  const copies = Math.max(1, Math.min(slots * cpus, machineCpus));
+  try {
+    const m = await measure({ wasmtime, instances: copies });
+    if (!(m.gflops > 0) || !(m.perInstance > 0)) throw new Error("the measurement gave no figure");
+    log(`compute measured: ${m.gflops} GFLOPS for ${copies} copies, ${m.perInstance} each (${m.wallMs} ms, ${m.runs} runs; flops-probe under this image's wasmtime, on the host)`
+      + (copies < slots * cpus ? `; the offer is ${slots * cpus} vCPUs and the machine has ${machineCpus} CPUs` : ""));
+    return { gflops: m.gflops, perVcpu: m.perInstance, copies };
+  } catch (e) { log(`compute NOT measured (${String(e.message).slice(0, 200)}): this host states no GFLOPS`); return null; }
+}
 
 const RUN = process.env.ENCLAVE_RUN || "/run/enclave", BOOT = `${RUN}/boot`, LIB = process.env.ENCLAVE_LIB || "/usr/lib/enclave";
 const log = (m) => console.log(`[enclave leases] ${m}`);
@@ -132,10 +152,11 @@ async function main() {
   const routed = conf.checkers.length > 0;
   if (!routed) log("apps.conf names no checkers: apps will run here but will not be routed");
   let leases = null;
+  const compute = await measureHostCompute(conf, { log });
   // what this host offers and runs, for the tunnel agent's /availability (host-capacity.mjs)
   const tellCapacity = () => {
     try {
-      fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice)), { mode: 0o600 });
+      fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice, compute)), { mode: 0o600 });
       fs.renameSync(`${RUN}/capacity.json.new`, `${RUN}/capacity.json`);
     } catch (e) { log(`the capacity record was not written: ${String(e.message).slice(0, 160)}`); }
   };
