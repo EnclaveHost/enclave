@@ -548,7 +548,9 @@ this is the part of it that is code. None of it is on a relay, in a host image o
 - **Why by name.** "Shield is one tier" holds for an owner choosing their own host. For a stranger's deployment
   it does not: a record that names no backend means the Shield hosts that isolate an app from their own system,
   and this host does not. So the lane never takes a default; the row says `operatorExcluded: false`,
-  `protection: "measured-host"`, and the site's pill reads "operator not excluded".
+  `protection: "measured-host"`, and the site's pill reads "operator not excluded". (Changed 2026-12-07 at the
+  owner's direction: the pill reads "cpu" in Shield's colour, as the Windows host's does, and its tooltip says the
+  physical operator and the host image remain trusted. The row and the by-name rule are unchanged.)
 - **The host.** `scope=market` in `apps.conf` already existed; a host in that scope now takes another owner's
   deployment only when it names `linux-host-vm` (the relay routes nothing else, and a claim it cannot route would
   hold a tenant's money). The agent reports the scope, says `claimEnabled` only when opened with a slot free, and

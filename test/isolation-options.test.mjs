@@ -49,7 +49,7 @@ test('a config override is judged by the hosts that could claim the deployment, 
  assert.equal(hostsTakeConfig(fleet,'{"isolation":{"gpuTee":true}}'),false);
 });
 
-test("linux-host-vm is a known backend the owner may have chosen, never a TEE; the opened host's pill says its operator is not excluded", async () => {
+test("linux-host-vm is a known backend the owner may have chosen, never a TEE; the opened host's pill is Shield's cpu, with the trusted operator in its tooltip", async () => {
   const { isolationOptions: read } = await import("../site/js/core/isolation-options.js");
   const o = read('{"isolation":{"require":"linux-host-vm"}}');
   assert.equal(o.required, "linux-host-vm"); assert.equal(o.cpuTee, false); assert.equal(o.gpuTee, false);
@@ -57,7 +57,8 @@ test("linux-host-vm is a known backend the owner may have chosen, never a TEE; t
   const { cpuPoolBadge } = await import("../site/js/core/pool-badges.js");
   const row = { tunnel: true, mode: "linux-host", market: "linux-host-vm", eligible: true, appEvidenceRequired: true, operatorExcluded: false, availability: {} };
   const pill = cpuPoolBadge(row);
-  assert.match(pill, /operator not excluded/); assert.doesNotMatch(pill, />tee cpu</);
+  assert.match(pill, /class="ap-badge info"[^>]*>cpu</); assert.match(pill, /Enclave Shield on Linux/);
+  assert.match(pill, /physical operator and the host image remain trusted/); assert.doesNotMatch(pill, /tee cpu|operator not excluded/);
   for (const off of [{ market: undefined }, { eligible: false }, { operatorExcluded: undefined }, { mode: "hv-node" }])
-    assert.doesNotMatch(cpuPoolBadge({ ...row, ...off }), /operator not excluded/, JSON.stringify(off));
+    assert.doesNotMatch(cpuPoolBadge({ ...row, ...off }), /Enclave Shield on Linux/, JSON.stringify(off));
 });

@@ -28,10 +28,12 @@ export function cpuPoolBadge(e){
   const shieldCpu = e.tunnel === true && e.mode === "hv-node" && e.tier === "enclave-shield"
     && e.eligible === true && e.appEvidenceRequired === true;
   // A Linux Shield host its operator opened to other owners (relay/linuxhost-market.mjs): the relay verified its boot and
-  // verifies each app's launch; its operator is NOT excluded, and the pill never reads "tee".
+  // verifies each app's launch. It reads the same iris "cpu" as the Windows Shield host, because the claim is the same:
+  // the owner's own system is kept out by the measured host layer, the physical operator stays trusted, and the absence
+  // of "tee" is the signal. What differs (no memory encryption, taken only by name) is in the tooltip.
   const linuxShieldCpu = e.tunnel === true && e.mode === "linux-host" && e.market === "linux-host-vm"
     && e.eligible === true && e.appEvidenceRequired === true && e.operatorExcluded === false;
-  if (linuxShieldCpu) return '<span class="ap-badge warn" title="Enclave Shield on Linux: the relay verified this host’s measured boot (TPM quote, Secure Boot, a listed host image) and verifies each app’s launch and guest-held TLS key. There is no memory encryption: the machine’s operator is not excluded and can read what runs here. It takes only deployments whose owner chose linux-host-vm.">cpu · operator not excluded</span>';
+  if (linuxShieldCpu) return '<span class="ap-badge info" title="Enclave Shield on Linux: the relay verified this host’s measured boot (TPM quote, Secure Boot, a listed host image) and verifies each app’s launch and guest-held TLS key. The owner’s own system runs as a guest of that image and is kept out of an app’s VM. There is no memory encryption: the physical operator and the host image remain trusted. It takes only deployments whose owner chose linux-host-vm.">cpu</span>';
   return shieldCpu
     ? '<span class="ap-badge info" title="Enclave Shield: the relay verifies each app’s measured partition and guest-held TLS key. The physical operator and hypervisor remain trusted.">cpu</span>'
     : tc.real && tc.phone && e.eligible === true && e.appEvidenceRequired === true
