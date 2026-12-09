@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, createHash, sign as cryptoSign, generateKeyPairSync } from "node:crypto";
-import { verifyLinuxHostEvidence, linuxHostBinding, LINUXHOST_FORMAT, LINUXHOST_BIND_DOMAIN, LINUXHOST_QUOTE_PCRS, LINUXHOST_OMISSIONS, linuxHostKeyPcr } from "../relay/linuxhost-verify.mjs";
+import { verifyLinuxHostEvidence, linuxHostBinding, LINUXHOST_FORMAT, LINUXHOST_BIND_DOMAIN, LINUXHOST_QUOTE_PCRS, LINUXHOST_QUOTE_PCRS_WITH_ROMS, LINUXHOST_OMISSIONS, linuxHostKeyPcr } from "../relay/linuxhost-verify.mjs";
 import { hvNodeBinding } from "../relay/hvnode-verify.mjs";
 import { signLinuxHostReport, linuxHostLaunchDigest } from "../relay/linuxhost-report.mjs";
 import { verifyLinuxHostVmProof, linuxHostVmUserData, LINUXHOST_VM_FORMAT } from "../network/linuxhost-vm-app.mjs";
@@ -57,11 +57,12 @@ function linuxLog({ secureBoot = 1, apps = [IMAGE], extra = [], kernelRecords = 
 const world = haveOpenssl ? makeVbsWorld(tmpdir("linuxhost-")) : null;
 // One attach as an honest host would send it; hooks bend one input each.
 const HOSTKEY = randomBytes(32);   // stands for the image's Ed25519 public key of one boot
-function attach(w, { log = {}, quote = {}, statement = Buffer.from(JSON.stringify({ stated: true })), policy = {}, mutate = null, quotePcrs = null, session = false, hostKey = HOSTKEY, pcr15 = hostKey ? linuxHostKeyPcr(hostKey) : null } = {}) {
+function attach(w, { log = {}, quote = {}, statement = Buffer.from(JSON.stringify({ stated: true })), policy = {}, mutate = null, romsPcr2 = null, quotePcrs = null, session = false, hostKey = HOSTKEY, pcr15 = hostKey ? linuxHostKeyPcr(hostKey) : null } = {}) {
   const nonce = randomBytes(32), credential = randomBytes(32);
   const bound = linuxHostBinding(w.transport.spki, nonce, statement);
   const L = linuxLog(log);
   if (pcr15 && !L.pcrs.has(15)) L.pcrs.set(15, pcr15);   // extended by the running image, so in the TPM and not in the firmware log
+  if (romsPcr2) L.pcrs.set(2, romsPcr2);   // the option ROMs' value in the TPM (not replayed from the log)
   const Q = buildQuote({ aikPriv: w.aik.privateKey, aikName: w.aik.name, pcrs: quotePcrs || L.pcrs, pcr0: w.pcr0, extraData: sha(bound), select: [...LINUXHOST_QUOTE_PCRS], ...quote });
   const evidence = { statement: b64(statement), signature: b64(cryptoSign(null, bound, w.transport.privateKey)), log: b64(L.log),
                      quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential),
@@ -263,3 +264,28 @@ test("a TPM maker that is not on-die is refused, and admitted only by an explici
   assert.ok(!lab.reasons.some((r) => /on-die firmware TPM/.test(r)), lab.reasons.join("; "));
   assert.ok(lab.warnings.some((w) => /^LAB: /.test(w)), "a lab admission says so");
 });
+
+test("an image that quotes the option ROMs too (PCR 2): admitted, and PCR 2 recorded beside PCR 0", { skip: !haveOpenssl }, () => {
+  const world2 = world, pcr2 = randomBytes(32);
+  const v = attachWithRoms(world2, pcr2, pcr2);
+  assert.equal(v.admissible, true, v.reasons.join("; "));
+  assert.equal(v.boot.pcr2, pcr2.toString("hex"));
+  assert.equal(v.boot.pcr0, world2.pcr0.toString("hex"));
+  // the value the evidence states must be what the TPM quoted
+  const wrong = attachWithRoms(world2, pcr2, randomBytes(32));
+  assert.equal(wrong.admissible, false);
+  assert.ok(wrong.reasons.some((r) => /PCR digest/.test(r)), wrong.reasons.join("; "));
+  const missing = attachWithRoms(world2, pcr2, null);
+  assert.equal(missing.admissible, false);
+  assert.ok(missing.reasons.some((r) => /pcr2 missing/.test(r)), missing.reasons.join("; "));
+  // an image that does not quote PCR 2 still attaches, with no PCR 2 recorded
+  const old = attach(world2);
+  assert.equal(old.admissible, true, old.reasons.join("; "));
+  assert.equal(old.boot.pcr2, null);
+});
+
+// one attach over the selection with PCR 2: tpmPcr2 is what the TPM holds and quotes, stated what the evidence says
+function attachWithRoms(w, tpmPcr2, stated) {
+  return attach(w, { quote: { select: [...LINUXHOST_QUOTE_PCRS_WITH_ROMS] }, romsPcr2: tpmPcr2,
+    mutate: (input) => { if (stated) input.evidence.pcr2 = stated.toString("hex"); else delete input.evidence.pcr2; } });
+}

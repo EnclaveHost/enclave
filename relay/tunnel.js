@@ -25,6 +25,7 @@ import { AVF_PAD_FORMAT, avfPadBinding } from "./avf-binding.mjs";
 import { tpmNameOf, VBS_MAX_CERT_BYTES, VBS_MAX_CHAIN_CERTS, VBS_MAX_TPMT_PUBLIC_BYTES } from "./vbs-verify.mjs";
 import { HVNODE_FORMAT, HVNODE_TIER, verifyHvNodeEvidence, retiredFormat } from "./hvnode-verify.mjs";
 import { LINUXHOST_FORMAT, LINUXHOST_TIER, verifyLinuxHostEvidence } from "./linuxhost-verify.mjs";
+import { omissionsAfterPin } from "./linuxhost-firmware-pin.mjs";
 import { ekPublicFrom, makeCredential } from "./vbs-credential.mjs";
 import { boxOrigin } from "./boxhost.js";
 import { verifyDelegation, attachMessageV2, MAX_DELEGATIONS, MAX_DELEGATION_BYTES } from "./host-delegation.mjs";
@@ -775,6 +776,12 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
               res = verifyLinuxHostEvidence(lhSession, attest.linuxHost);
               if (!res.ok || !res.admissible || !res.boot || !res.boot.hostKey) return deny(res.reasons.join("; ") || "linux-host evidence invalid");
               res.measurement = res.boot.image;   // the row's "measurement" is the host image firmware started
+              // the firmware pin: this TPM's platform firmware and option ROMs as at its first attach, or no attach
+              if (attest.linuxHost.firmwarePins) {
+                const fw = attest.linuxHost.firmwarePins.judge(res.boot, name);
+                if (!fw.ok) return deny(fw.reason);
+                res.firmware = fw.pinned; res.omissions = omissionsAfterPin(res.omissions, fw.pinned);
+              }
             } else {
               if (!/sev-snp-guest/.test(f.rad.format || "")) return deny(`format ${f.rad.format} not SEV-SNP, AVF, hv-node or linux-host`);
               const report = Buffer.from(f.rad.body, "base64");
@@ -859,7 +866,7 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
                              snpChip, hvAppSession, referral,
                              // a Linux host: what the attach proved (the image, the boot's host key a guest's report
                              // must verify under), and the session a per-app check re-judges it from
-                             linuxHost: isLh ? { boot: res.boot, omissions: res.omissions, hostStatement: res.hostStatement, verifiedAt: new Date().toISOString() } : null,
+                             linuxHost: isLh ? { boot: res.boot, omissions: res.omissions, hostStatement: res.hostStatement, firmware: res.firmware || null, verifiedAt: new Date().toISOString() } : null,
                              lhSession,
                              hvNode: isHv ? { boot: res.boot, omissions: res.omissions, hostStatement: res.hostStatement, verifiedAt: new Date().toISOString() } : null,
                              ...(operator ? { operator, served: served.served, delegations } : {}),
@@ -1186,7 +1193,9 @@ export function createTunnelHub({ allow = [], attest = null, reqTimeoutMs = 3000
       ...(ownerOnlyMode(t.mode) && t.operator && t.served.length && !t.ownerSuspended ? { ownerOnly: true, operator: t.operator, served: t.served.map((e) => ({ ...e })) } : {}),
       // mode linux-host: what the attach proved, stated as such (the host image and the boot's public host key)
       ...(t.mode === "linux-host" && t.linuxHost ? { linuxHost: { hostExcluded: false, tee: null, omissions: t.linuxHost.omissions,
-          image: t.linuxHost.boot?.image ?? null, hostKey: t.linuxHost.boot?.hostKey ?? null, secureBoot: t.linuxHost.boot?.secureBoot === 1, verifiedAt: t.linuxHost.verifiedAt } } : {}),
+          image: t.linuxHost.boot?.image ?? null, hostKey: t.linuxHost.boot?.hostKey ?? null, secureBoot: t.linuxHost.boot?.secureBoot === 1,
+          firmware: t.linuxHost.firmware ? { pinned: true, optionRoms: t.linuxHost.firmware.optionRoms, pinnedAt: t.linuxHost.firmware.pinnedAt } : { pinned: false },
+          verifiedAt: t.linuxHost.verifiedAt } } : {}),
       ...(t.mode === "hv-node" && t.hvNode ? { hvNode: { hostExcluded: false, tee: null, omissions: t.hvNode.omissions,
           bootCounter: t.hvNode.boot?.bootCounter ?? null, idksModulusSha256: t.hvNode.boot?.idksModulusSha256 ?? null, verifiedAt: t.hvNode.verifiedAt } } : {}),
     })),

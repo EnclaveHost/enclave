@@ -9,7 +9,7 @@
 # State (key contexts, never private key material: both keys live in the TPM) is in $ENCLAVE_TPM_DIR.
 set -eu
 D=${ENCLAVE_TPM_DIR:-/run/enclave-tpm}
-PCRS=sha256:0,4,7,8,9,12,13,14,15
+PCRS=sha256:0,2,4,7,8,9,12,13,14,15
 LOG=/sys/kernel/security/tpm0/binary_bios_measurements
 hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 # hex -> bytes with octal escapes only (a POSIX printf has no \x)
@@ -40,7 +40,8 @@ case "$1" in
     keys
     tpm2_quote -c ak.ctx -l "$PCRS" -q "$2" -m attest.bin -s sig.bin -f plain >/dev/null
     echo "attest $(hex attest.bin)"; echo "sig $(hex sig.bin)"; echo "aik-pub $(hex ak.tpmt)"
-    echo "pcr0 $(tpm2_pcrread sha256:0 | sed -n 's/.*0x\([0-9A-Fa-f]*\)$/\1/p' | tr A-F a-f)";;
+    echo "pcr0 $(tpm2_pcrread sha256:0 | sed -n 's/.*0x\([0-9A-Fa-f]*\)$/\1/p' | tr A-F a-f)"
+    echo "pcr2 $(tpm2_pcrread sha256:2 | sed -n 's/.*0x\([0-9A-Fa-f]*\)$/\1/p' | tr A-F a-f)";;
   log) echo "log $LOG";;
   # the host key's public half, as the image's host service left it for this boot (nothing on an ordinary system)
   hostkey) [ -s /run/enclave/host-key.pub ] && echo "host-key $(hex /run/enclave/host-key.pub)" || echo "host-key";;

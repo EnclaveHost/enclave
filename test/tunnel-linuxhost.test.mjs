@@ -9,7 +9,11 @@ import { createHash, randomBytes, sign as edSign } from "node:crypto";
 import WebSocket from "ws";
 import { createTunnelHub } from "../relay/tunnel.js";
 import { activateCredential } from "../relay/vbs-credential.mjs";
-import { LINUXHOST_FORMAT, LINUXHOST_QUOTE_PCRS, linuxHostBinding, linuxHostKeyPcr } from "../relay/linuxhost-verify.mjs";
+import { LINUXHOST_FORMAT, LINUXHOST_QUOTE_PCRS, LINUXHOST_QUOTE_PCRS_WITH_ROMS, linuxHostBinding, linuxHostKeyPcr } from "../relay/linuxhost-verify.mjs";
+import { createFirmwarePins } from "../relay/linuxhost-firmware-pin.mjs";
+import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
 import { HVNODE_FORMAT } from "../relay/hvnode-verify.mjs";
 import { haveOpenssl, tmpdir, makeVbsWorld, buildQuote } from "./fixtures/vbs-synthetic.mjs";
 
@@ -43,7 +47,7 @@ async function hubWith(attest, extra = {}) {
 }
 const waitFor = async (fn, ms = 8000) => { const t = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t > ms) return null; await new Promise((r) => setTimeout(r, 15)); } };
 // the host's side, as the image's agent runs it
-async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT, logOpts = {}, keysFrame = "vbs-keys", operator = null, delegations = null } = {}) {
+async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT, logOpts = {}, keysFrame = "vbs-keys", operator = null, delegations = null, pcr0 = w.pcr0, pcr2 = null } = {}) {
   const ws = new WebSocket(url, { headers: { "x-metal-name": name, "x-metal-attest": "1" } });
   const frames = []; ws.on("message", (d) => { try { frames.push(JSON.parse(d)); } catch {} }); ws.on("error", () => {});
   const chal = await waitFor(() => frames.find((f) => f.t === "challenge"));
@@ -54,9 +58,10 @@ async function attach(url, w, { name = "linux-host-1", format = LINUXHOST_FORMAT
   const nonce = Buffer.from(chal.nonce, "base64"), statement = Buffer.from(JSON.stringify({ stated: true }));
   const credential = activateCredential(w.ek.privateKey, w.aik.name, Buffer.from(cred.credentialBlob, "base64"), Buffer.from(cred.secret, "base64"));
   const bound = linuxHostBinding(w.transport.spki, nonce, statement), L = log(logOpts);
-  const Q = buildQuote({ aikPriv: w.aik.privateKey, aikName: w.aik.name, pcrs: L.pcrs, pcr0: w.pcr0, extraData: sha(bound), select: [...LINUXHOST_QUOTE_PCRS] });
+  if (pcr2) L.pcrs.set(2, pcr2);
+  const Q = buildQuote({ aikPriv: w.aik.privateKey, aikName: w.aik.name, pcrs: L.pcrs, pcr0, extraData: sha(bound), select: [...(pcr2 ? LINUXHOST_QUOTE_PCRS_WITH_ROMS : LINUXHOST_QUOTE_PCRS)] });
   const body = { statement: b64(statement), signature: b64(edSign(null, bound, w.transport.privateKey)), log: b64(L.log), hostKey: b64(HOSTKEY),
-                 quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential), ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: w.pcr0.toString("hex") };
+                 quote: { attest: b64(Q.attest), sig: b64(Q.sig), aikPub: b64(w.aik.tpmtPublic) }, credential: b64(credential), ek: { cert: b64(w.ek.cert), chain: [b64(w.ca.inter)] }, pcr0: pcr0.toString("hex"), ...(pcr2 ? { pcr2: pcr2.toString("hex") } : {}) };
   // the operator's consent to this name on THIS transport key and THIS TPM (relay/host-delegation.mjs attachMessageV2)
   const operatorSig = operator ? await operator.signMessage({ message: attachMessageV2(name, chal.nonce, sha(w.transport.spki).toString("hex"), sha(w.ek.cert).toString("hex")) }) : undefined;
   ws.send(JSON.stringify({ t: "attest", ...(operatorSig ? { operatorSig } : {}), rad: { ...(delegations ? { delegations } : {}), format, transportKey: b64(w.transport.spki), body: b64(Buffer.from(JSON.stringify(body))) } }));
@@ -72,7 +77,7 @@ test("a listed Linux host image attaches as mode linux-host and is listed as wha
   assert.equal(a.result.tier, "linux-host"); assert.equal(a.result.hostExcluded, false); assert.equal(a.result.measurement, IMAGE.toString("hex"));
   const row = hub.origins().find((r) => r.name === "linux-host-1");
   assert.equal(row.mode, "linux-host"); assert.equal(row.tier, "linux-host"); assert.equal(row.attach, "attestation");
-  assert.deepEqual({ ...row.linuxHost, verifiedAt: "" }, { hostExcluded: false, tee: null, omissions: row.linuxHost.omissions, image: IMAGE.toString("hex"), hostKey: HOSTKEY.toString("hex"), secureBoot: true, verifiedAt: "" });
+  assert.deepEqual({ ...row.linuxHost, verifiedAt: "" }, { hostExcluded: false, tee: null, omissions: row.linuxHost.omissions, image: IMAGE.toString("hex"), hostKey: HOSTKEY.toString("hex"), secureBoot: true, firmware: { pinned: false }, verifiedAt: "" });
   assert.ok(row.linuxHost.omissions.length, "the row states what the attach does not pin");
   assert.equal(row.hvNode, undefined); assert.equal(row.attestedKeys, undefined);
   a.ws.close();
@@ -200,4 +205,27 @@ test("a registered Linux host's row carries this relay's own URL for it, and an 
   assert.equal(a.ok, true, a.reason);
   assert.equal(hub.origins().find((r) => r.name === "linux-host-1").publicUrl, "");
   a.ws.close();
+});
+
+test("the firmware pin: pinned at the first attach, a reflashed BIOS or card ROM refuses the next", { skip: !haveOpenssl }, async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "lh-fwpin-")), "pins.json");
+  const firmwarePins = createFirmwarePins({ file });
+  const { hub, url } = await hubWith({ linuxHost: { ekRoots: world.ca.bundlePem, images: [listed], firmwarePins } });
+  const ROMS = sha("option ROMs"), OTHER_ROMS = sha("reflashed card ROM");
+  const first = await attach(url, world, { name: "lh-pin", pcr2: ROMS });
+  assert.equal(first.ok, true, first.reason);
+  const row = hub.origins().find((r) => r.name === "lh-pin");
+  assert.equal(row.linuxHost.firmware.pinned, true); assert.equal(row.linuxHost.firmware.optionRoms, true);
+  assert.deepEqual(row.linuxHost.omissions, [], "the pin covers what the verifier left unpinned");
+  first.ws.close();
+  await waitFor(() => !hub.origins().some((r) => r.name === "lh-pin"));
+  const same = await attach(url, world, { name: "lh-pin", pcr2: ROMS });
+  assert.equal(same.ok, true, same.reason); same.ws.close();
+  await waitFor(() => !hub.origins().some((r) => r.name === "lh-pin"));
+  const bios = await attach(url, world, { name: "lh-pin", pcr0: sha("reflashed BIOS"), pcr2: ROMS });
+  assert.equal(bios.ok, false); assert.match(bios.reason, /PCR 0\) changed/); bios.ws.close();
+  const rom = await attach(url, world, { name: "lh-pin", pcr2: OTHER_ROMS });
+  assert.equal(rom.ok, false); assert.match(rom.reason, /option ROMs \(PCR 2\) changed/); rom.ws.close();
+  const older = await attach(url, world, { name: "lh-pin" });
+  assert.equal(older.ok, false); assert.match(older.reason, /does not quote the option ROMs/); older.ws.close();
 });

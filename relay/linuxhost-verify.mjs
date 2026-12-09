@@ -23,9 +23,10 @@
 // digest names everything the host runs. PCR 11 (systemd-stub and later user-space extensions) is not quoted: the
 // firmware log cannot replay it, and it adds nothing PCR 4 does not already fix.
 //
-// There is no development tier and no relaxation. PCR 0 is quoted and recorded but not pinned ("platform-firmware-
-// unpinned"), and PCR 2 (option ROMs) is not quoted ("option-roms-unpinned": with Secure Boot on they are signed code,
-// but not code this policy chose).
+// There is no development tier and no relaxation. PCR 0 (platform firmware) is quoted and recorded, and an image that
+// also quotes PCR 2 (option ROMs: code on add-in cards the firmware runs) has that recorded too. This verifier pins
+// neither ("platform-firmware-unpinned", "option-roms-unpinned"): a relay pins them per host, at the host's first admitted
+// attach (relay/linuxhost-firmware-pin.mjs), so a reflashed BIOS or card ROM refuses that host's next attach.
 import { createHash, createPublicKey, verify as cryptoVerify, X509Certificate, constants } from "node:crypto";
 import { rsaKeyFromModulus, verifyEkChain, loadTpmRoots } from "./vbs-verify.mjs";
 import { parseTpmtPublic, tpmNameWith, parseTpmsAttest, tpmManufacturerOf, AIK_REQUIRED_ATTRIBUTES, TPMA_DECRYPT, TPM_ALG_SHA256, TPM_ALG_RSASSA,
@@ -41,6 +42,9 @@ export const LINUXHOST_MAX_STATEMENT_BYTES = 16 * 1024;
 export const LINUXHOST_OMISSIONS = Object.freeze(["platform-firmware-unpinned", "option-roms-unpinned"]);
 export const LINUXHOST_SCOPE = "host attach only: a host-attested boot image; never tenant capacity, never an isolation or TEE label";
 export const LINUXHOST_QUOTE_PCRS = Object.freeze([0, 4, 7, 8, 9, 12, 13, 14, 15]);
+// the selection of an image that quotes the option ROMs too (PCR 2); either selection is admitted, nothing else
+export const LINUXHOST_QUOTE_PCRS_WITH_ROMS = Object.freeze([0, 2, 4, 7, 8, 9, 12, 13, 14, 15]);
+const QUOTE_SELECTIONS = [LINUXHOST_QUOTE_PCRS, LINUXHOST_QUOTE_PCRS_WITH_ROMS];
 // The host key (stage 3): an Ed25519 key the host image makes in memory at every boot, the key its reports for the
 // guests it runs are signed with (relay/linuxhost-report.mjs). The image extends PCR 15 once, with
 // sha256("enclave-linux-host-key-v1\n" || the 32-byte public key), before anything else can, and the firmware never
@@ -167,9 +171,9 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
   }
 
   // ---- 4. the quote
-  let quote = null, pcr0Hex = null;
+  let quote = null, pcr0Hex = null, pcr2Hex = null;
   const hostKey = (() => { const k = buf(ev.hostKey, 64); return k && k.length === 32 ? k : null; })();
-  const selName = `{${LINUXHOST_QUOTE_PCRS.join(",")}}`;
+  const selName = QUOTE_SELECTIONS.map((s) => `{${s.join(",")}}`).join(" or ");
   {
     const attestRaw = buf(ev.quote && ev.quote.attest, VBS_MAX_ATTEST_BYTES), sigRaw = buf(ev.quote && ev.quote.sig, VBS_MAX_SIG_BYTES);
     try { if (!attestRaw) throw new Error("quote.attest missing or oversized"); quote = parseTpmsAttest(attestRaw); check("4 quote: TPMS_ATTEST parses (TPM_GENERATED, TPM_ST_ATTEST_QUOTE)", true); }
@@ -181,13 +185,18 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
     if (quote) {
       check("4 quote: extraData == challenge", !!challenge && eq(quote.extraData, challenge), challenge ? "" : "no challenge (the transcript failed)");
       const sel = quote.pcrSelect.length === 1 && quote.pcrSelect[0].hash === TPM_ALG_SHA256 ? quote.pcrSelect[0].pcrs : null;
-      const exact = !!sel && sel.length === LINUXHOST_QUOTE_PCRS.length && LINUXHOST_QUOTE_PCRS.every((p) => sel.includes(p));
+      const exact = !!sel && QUOTE_SELECTIONS.some((want) => sel.length === want.length && want.every((p) => sel.includes(p)));
       check(`4 quote: PCR selection is exactly the SHA-256 bank over ${selName}`, exact, `selected ${sel ? `{${sel.join(",")}}` : "(not a single SHA-256 selection)"}`);
       pcr0Hex = typeof ev.pcr0 === "string" && /^[0-9a-fA-F]{64}$/.test(ev.pcr0) ? ev.pcr0.toLowerCase() : null;
+      // PCR 2 is read from the TPM like PCR 0 (the option ROMs' events are not replayed here); only a quote that selects it
+      const romsQuoted = !!sel && sel.includes(2);
+      pcr2Hex = romsQuoted && typeof ev.pcr2 === "string" && /^[0-9a-fA-F]{64}$/.test(ev.pcr2) ? ev.pcr2.toLowerCase() : null;
       if (pcrs && exact) {
         // a PCR the log never extends is all zeros in the TPM; the quote must agree, so an unlogged extension refuses
-        const parts = [...sel].sort((a, b) => a - b).map((p) => (p === 0 ? (pcr0Hex ? Buffer.from(pcr0Hex, "hex") : null) : p === LINUXHOST_KEY_PCR && hostKey && !pcrs.has(p) ? linuxHostKeyPcr(hostKey) : pcrs.get(p) || ZERO));
-        check("4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)", parts.every(Boolean) && eq(sha256(...parts), quote.pcrDigest), parts.every(Boolean) ? "" : "evidence.pcr0 missing");
+        const parts = [...sel].sort((a, b) => a - b).map((p) => (p === 0 ? (pcr0Hex ? Buffer.from(pcr0Hex, "hex") : null) : p === 2 ? (pcr2Hex ? Buffer.from(pcr2Hex, "hex") : null)
+          : p === LINUXHOST_KEY_PCR && hostKey && !pcrs.has(p) ? linuxHostKeyPcr(hostKey) : pcrs.get(p) || ZERO));
+        check("4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)", parts.every(Boolean) && eq(sha256(...parts), quote.pcrDigest),
+              parts.every(Boolean) ? "" : (pcr0Hex ? "evidence.pcr2 missing" : "evidence.pcr0 missing"));
       } else skip("4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)", pcrs ? "selection unusable" : "log did not replay");
     } else for (const n of ["4 quote: extraData == challenge", `4 quote: PCR selection is exactly the SHA-256 bank over ${selName}`, "4 quote: PCR digest == sha256(PCR0 || the log's replay of every other quoted PCR)"]) skip(n, "quote did not parse");
   }
@@ -240,7 +249,7 @@ export function verifyLinuxHostEvidence({ evidence, nonce, transportKeySpki = nu
   const ok = !reasons.length;
   return { ok, admissible: ok, scope: LINUXHOST_SCOPE, format: LINUXHOST_FORMAT, tier: ok ? LINUXHOST_TIER : null, technology: LINUXHOST_TECHNOLOGY, hostExcluded: false, teeCpu: null,
            measurement: null, omissions: [...LINUXHOST_OMISSIONS], reasons, checks, warnings,
-           boot: ok ? { image, secureBoot, resetCount: quote ? quote.clockInfo.resetCount : null, pcr0: pcr0Hex,
+           boot: ok ? { image, secureBoot, resetCount: quote ? quote.clockInfo.resetCount : null, pcr0: pcr0Hex, pcr2: pcr2Hex,
                         pcrs: Object.fromEntries(LINUXHOST_REPLAYED_PCRS.map((p) => [p, hexOf(pcrs.get(p) || ZERO)])),
                         ekCertSha256: ekDer ? hexOf(sha256(ekDer)) : null, akName: aikName ? hexOf(aikName) : null, hostKey: hostKey ? hexOf(hostKey) : null } : null,
            hostStatement };

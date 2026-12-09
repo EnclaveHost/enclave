@@ -112,6 +112,7 @@ import { createSnpAppFresh } from "./snp-app-fresh.mjs";
 import { createPvmAppFresh } from "./pvm-app-fresh.mjs";
 import { createPvmMarket } from "./pvm-market.mjs";
 import { createLinuxHostMarket } from "./linuxhost-market.mjs";
+import { createFirmwarePins } from "./linuxhost-firmware-pin.mjs";
 import { createPvmSecretRelease } from "./pvm-secrets.mjs";
 import { claimCheapest, CLAIM_QUOTE_ABI } from "./cheapest-claim.mjs";
 import { createPlacement, pinnedHost } from "./placement.mjs";
@@ -198,8 +199,13 @@ const HVNODE_ATTEST = /^(1|true|yes|on)$/i.test(String(process.env.RELAY_HVNODE_
 // measured Linux host image. OFF unless RELAY_LINUXHOST_ATTACH is set AND RELAY_LINUXHOST_IMAGES lists at least one
 // image (comma or space separated, each IMAGE or IMAGE:KERNEL, 64 hex digits): a relay that lists none admits none.
 const LINUXHOST_IMAGES = String(process.env.RELAY_LINUXHOST_IMAGES || "").split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter((x) => /^[0-9a-f]{64}(:[0-9a-f]{64})?$/.test(x));
+// RELAY_LINUXHOST_FIRMWARE_PINS (a file): each host's platform firmware and option ROMs are pinned at its first attach
+// and must not change (relay/linuxhost-firmware-pin.mjs); a secrets release to a Linux Shield guest requires the pin.
+const LINUXHOST_FIRMWARE_PINS = LINUXHOST_IMAGES.length && String(process.env.RELAY_LINUXHOST_FIRMWARE_PINS || "").trim()
+  ? createFirmwarePins({ file: String(process.env.RELAY_LINUXHOST_FIRMWARE_PINS).trim(), log: console.log }) : null;
 const LINUXHOST_ATTEST = /^(1|true|yes|on)$/i.test(String(process.env.RELAY_LINUXHOST_ATTACH || "").trim()) && LINUXHOST_IMAGES.length
-  ? { ekRoots: fs.readFileSync(process.env.RELAY_LINUXHOST_EK_ROOTS || VBS_DEFAULT_EK_ROOTS, "utf8"), images: LINUXHOST_IMAGES } : null;   // RELAY_LINUXHOST_EK_ROOTS: tests and labs only
+  ? { ekRoots: fs.readFileSync(process.env.RELAY_LINUXHOST_EK_ROOTS || VBS_DEFAULT_EK_ROOTS, "utf8"), images: LINUXHOST_IMAGES,   // RELAY_LINUXHOST_EK_ROOTS: tests and labs only
+      ...(LINUXHOST_FIRMWARE_PINS ? { firmwarePins: LINUXHOST_FIRMWARE_PINS } : {}) } : null;
 if (/^(1|true|yes|on)$/i.test(String(process.env.RELAY_LINUXHOST_ATTACH || "").trim()) && !LINUXHOST_IMAGES.length)
   console.warn("[relay] RELAY_LINUXHOST_ATTACH is set but RELAY_LINUXHOST_IMAGES lists no host image: the Linux host attach stays off");
 // modes whose attach proves a host's boot state and nothing more: never tenant capacity, never the control plane
