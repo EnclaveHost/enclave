@@ -67,3 +67,21 @@ volume, wrapped for a Linux Shield host and rehearsed locally first (kit `~/encl
 Known: the catalog description still describes the native GPU profile; this version has no GPU and keeps nothing
 between starts. The image sits on the NucBox itself, so after a restart the first fetch may fail and the host claims
 again on a later pass. A Moonlight stream (pairing, picture) was not tried.
+
+## KVM Box 0.10.1: a sign-in page instead of the browser prompt (2026-12-09 10:37Z)
+
+The owner signed in through the browser's Basic prompt and it kept asking again with no reason given ("it should tell
+me"). enclave-apps `8fbe412` (`kvm-box/guest/signin.go`, its test, `helper.go`; committed in the build checkout, NOT
+pushed: the push to enclave-apps main was refused by this session's permission check) gives browsers a page with a
+password field: a wrong password is answered on the page, the right one sets a session cookie (HttpOnly, Secure,
+SameSite=Strict, 12 hours, in memory) and returns where the owner was going; after five wrong passwords in ten minutes
+attempts are spaced two seconds apart. A client that sends the password in an Authorization header still works; no
+response asks for the browser prompt.
+
+- Image: root 2a6d987e…, launch b5b027d9… at SVN 1 (kernel and initrd unchanged), manifest bafkreig4sp62…, on the
+  same download host. Rehearsed locally with the sign-in flow run against the live guest.
+- Owner transactions: publishVersion 0.10.1 (index 4, with a description of this version: no GPU, software rendering,
+  nothing kept between starts) 0x8d6e3ddb…, setAppRef 0xdab815e9….
+- 10:38:09Z started on the NucBox. Live: a browser opening /vnc.html is sent to /signin; a wrong password gets 401 with
+  "That password is not right"; the right one gets a session; /vnc.html 200, / goes to the desktop with autoconnect,
+  the noVNC websocket upgrades, Sunshine's serverinfo answers by name.
