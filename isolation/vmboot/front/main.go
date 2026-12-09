@@ -56,6 +56,7 @@ import (
 	"sync"
 	"time"
 
+	"enclave.host/isolation/m2/release"
 	"enclave.host/isolation/m2/tunnel"
 	"enclave.host/isolation/m2/vsock"
 )
@@ -361,6 +362,7 @@ func main() {
 	caFile := flag.String("ca-file", "/etc/ssl/certs/ca-certificates.crt", "the roots a delivered chain must lead to")
 	tsm := flag.String("tsm", "/sys/kernel/config/tsm/report", "the kernel's report interface")
 	virtioPorts := flag.String("virtio-ports", "/sys/class/virtio-ports", "where the kernel lists virtio serial ports (a Linux host's report port is one)")
+	secretsListen := flag.String("secrets-listen", "127.0.0.1:9447", "Linux host: serve the deployment's secrets to the app here (secrets.go); empty = no")
 	flag.Parse()
 	log.SetFlags(0)
 	_, portText, err := net.SplitHostPort(*upstream)
@@ -397,6 +399,23 @@ func main() {
 		log.Fatalf("vmfront: %v", err)
 	}
 	log.Printf("vmfront: %s, serving %s, app name %q, root %s", src.Platform(), *listen, f.appName, f.rootHash)
+	// the app's secrets, on a Linux Shield host: the guest asks the relay itself (secrets.go)
+	if *secretsListen != "" && src.Platform() == "linux-host" && f.deployment != "" {
+		keys, kerr := release.PinnedRelayKeys()
+		relayRoots, rerr := release.RelayRoots()
+		if kerr != nil || rerr != nil {
+			log.Fatalf("vmfront: the pinned relay keys or roots: %v %v", kerr, rerr)
+		}
+		svc := newSecretsService(src.Report, f.deployment, release.RelayHost, relayRoots, keys)
+		if sl, err := net.Listen("tcp", *secretsListen); err != nil {
+			log.Printf("vmfront: no secrets listener: %v", err)
+		} else {
+			log.Printf("vmfront: serving the deployment's secrets to the app on %s", *secretsListen)
+			go func() {
+				log.Printf("vmfront: secrets listener: %v", (&http.Server{Handler: svc, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}).Serve(sl))
+			}()
+		}
+	}
 	if *vsockPort != 0 {
 		// The same image runs where the host reaches the guest over a network (QEMU's forward) and where it has only
 		// sockets (Hyper-V). A boot without the socket family serves TCP alone and says so.
