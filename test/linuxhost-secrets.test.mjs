@@ -101,6 +101,34 @@ test("the version must be approved, whole-VM and list a Linux launch; off unless
   assert.throws(() => off.relay.challenge({ id: ID }), /not enabled/);
 });
 
+test("the lease holder is found by the registry id a claim records, in the relay's live rows, not the hub's tunnel id", async () => {
+  // the hub's own rows name a tunnel "tunnel:<name>"; the deployment's runner is the registry endpoint id
+  const w = world(), live = [{ name: "nucbox", mode: "linux-host", id: HOST_ID }];
+  const make = (o) => createLinuxHostSecretRelease({ hub: { origins: () => [{ name: "nucbox", mode: "linux-host", id: "tunnel:nucbox" }], info: () => w.info },
+    confirmRow: async () => ({ ...w.dep }), readCatalog: async () => ({ app: { active: true }, version: { ...w.version } }), servesOwner: (row) => row === live[0],
+    signingKey: () => RELEASE_KEY, enabled: true, now: w.now, log: () => {}, ...o });
+  const go = async (relay) => { const { challenge } = relay.challenge({ id: ID }), seal = generateKeyPairSync("x25519"), sealKey = rawPublicOf(seal.privateKey);
+    const report = signLinuxHostReport({ launch: Buffer.from(LAUNCH, "hex"), deployment: Buffer.from(ID.slice(2), "hex"),
+      data: linuxHostReleaseData({ id: ID, challenge: Buffer.from(challenge, "base64"), sealKey }), guestSvn: 1 }, host.privateKey, HOSTKEY);
+    return relay.release({ id: ID, challenge, sealKey: sealKey.toString("base64"), report: report.toString("base64") }, w.readSecrets); };
+  await assert.rejects(go(make({})), /not leased to a Linux Shield host/);   // the hub's rows alone never match a runner
+  assert.ok((await go(make({ rows: () => live }))).sealed);                  // the live rows do, and the owner check sees that row
+});
+
+test("the version's config is read through the config reader: the catalog reader states none", async () => {
+  // measurement-predict.mjs catalogReader returns {cid, memMb, ports, approval, yanked} and no config
+  const w = world(), bare = { approval: 1 };
+  const make = (o) => createLinuxHostSecretRelease({ hub: { origins: () => [w.row], info: () => w.info }, confirmRow: async () => ({ ...w.dep }),
+    readCatalog: async () => ({ app: { active: true }, version: { ...bare } }), servesOwner: () => true, signingKey: () => RELEASE_KEY, enabled: true, now: w.now, log: () => {}, ...o });
+  const go = async (relay) => { const { challenge } = relay.challenge({ id: ID }), seal = generateKeyPairSync("x25519"), sealKey = rawPublicOf(seal.privateKey);
+    const report = signLinuxHostReport({ launch: Buffer.from(LAUNCH, "hex"), deployment: Buffer.from(ID.slice(2), "hex"),
+      data: linuxHostReleaseData({ id: ID, challenge: Buffer.from(challenge, "base64"), sealKey }), guestSvn: 1 }, host.privateKey, HOSTKEY);
+    return relay.release({ id: ID, challenge, sealKey: sealKey.toString("base64"), report: report.toString("base64") }, w.readSecrets); };
+  await assert.rejects(go(make({})), /not a whole-VM app/);
+  assert.ok((await go(make({ readConfig: async () => ({ config: w.version.config }) }))).sealed);
+  await assert.rejects(go(make({ readConfig: async () => { throw new Error("quorum"); } })), /config could not be read/);
+});
+
 test("a host that attaches again, or a deployment that changes, during the release stops it", async () => {
   const w = world(), q = await ask(w);
   const hub = { origins: () => [w.row], info: (() => { let n = 0; return () => (n++ ? { ...w.info, keyFp: "k2" } : w.info); })() };

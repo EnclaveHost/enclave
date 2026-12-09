@@ -42,11 +42,14 @@ export function linuxHostReleaseData({ id, challenge, sealKey }) {
 }
 
 /**
- * hub: the tunnel hub (origins(), info(name)); confirmRow(id): the deployment through agreeing RPCs; readCatalog(appId, index)
+ * hub: the tunnel hub (info(name)); rows(): the relay's live rows, whose id is the registry endpoint id a claim records as
+ * the deployment's runner (the hub's own rows say "tunnel:<name>", so they are only a fallback for tests); confirmRow(id):
+ * the deployment through agreeing RPCs; readConfig(appId, index) -> {config}: the version's config through agreeing RPCs
+ * (measurement-predict.mjs versionConfigReader; catalogReader states no config); readCatalog(appId, index)
  * -> {app, version}; servesOwner(row, owner): the host serves that owner as its own now; custodyStateFor(id) / custodyRefusal(row):
  * the custody gates; enabled: off unless the relay's operator sets it.
  */
-export function createLinuxHostSecretRelease({ hub, confirmRow, readCatalog, servesOwner = () => false, custodyStateFor = null, custodyRefusal = async () => null,
+export function createLinuxHostSecretRelease({ hub, rows = () => hub.origins(), confirmRow, readCatalog, readConfig = null, servesOwner = () => false, custodyStateFor = null, custodyRefusal = async () => null,
   signingKey = () => releaseConfig().signingKey, enabled = false, now = Date.now, log = console.log } = {}) {
   const challenges = new Map();   // challenge (base64) -> { id, exp }
   const sweep = () => { const t = now(); for (const [k, c] of challenges) if (c.exp <= t) challenges.delete(k); };
@@ -83,7 +86,7 @@ export function createLinuxHostSecretRelease({ hub, confirmRow, readCatalog, ser
     if (!d || d.active !== true) throw err("the deployment is not active");
     if (Number(d.leaseUntil) * 1000 <= now()) throw err("the deployment holds no live lease");
     const runner = String(d.runner || "").toLowerCase();
-    const row = (hub.origins() || []).find((r) => r && r.mode === "linux-host" && String(r.id || "").toLowerCase() === runner);
+    const row = (rows() || []).find((r) => r && r.mode === "linux-host" && r.name && String(r.id || "").toLowerCase() === runner);
     if (!row) throw err("the deployment is not leased to a Linux Shield host attached to this relay");
     const t = hub.info(row.name), hostKey = hostKeyOf(t);
     if (!t || t.mode !== "linux-host" || !hostKey) throw err("the lease holder's attach states no host key");
@@ -103,7 +106,9 @@ export function createLinuxHostSecretRelease({ hub, confirmRow, readCatalog, ser
     if (!ref) throw err("the deployment names no catalog version");
     const cat = await readCatalog(ref[1].toLowerCase(), Number(ref[2]));
     const refusal = versionRefusal(cat && cat.app, cat && cat.version, false); if (refusal) throw err(refusal);
-    let cfg; try { cfg = JSON.parse(String(cat.version.config ?? "")); } catch { cfg = null; }
+    let configText = cat.version.config;
+    if (readConfig) { try { configText = (await readConfig(ref[1].toLowerCase(), Number(ref[2]))).config; } catch (e) { throw err(`the version's config could not be read (${String(e.message).split("\n")[0].slice(0, 160)}); retry shortly`, 503); } }
+    let cfg; try { cfg = JSON.parse(String(configText ?? "")); } catch { cfg = null; }
     if (!cfg || cfg.runtime !== "sev-snp-vm") throw err("the version is not a whole-VM app");
     let launch; try { launch = versionLinuxHostLaunch(cfg); } catch (e) { throw err(e.message); }
     if (!launch) throw err("the version lists no Enclave Shield launch for a Linux host");
