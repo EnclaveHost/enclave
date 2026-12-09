@@ -1,0 +1,10 @@
+{
+  "host": "ca-east",
+  "cid": "bafybeicwd3wbpzmo65zcntnrocspxfqffv7cik724yrop2etcycs4bqhim",
+  "state": "REQUESTED_NO_AUTOMATIC_RETRY",
+  "scriptSha256": "835fb102feb92994e7d14a8ec6569832bafd53c9318d97354c7e266e486f2636",
+  "semanticChanges": [
+    "apps/http/servers/srv1/errors/routes/0/handle/0/routes/0/handle/0/routes/0/handle/0/root",
+    "apps/http/servers/srv1/routes/4/handle/0/routes/4/handle/0/routes/0/handle/0/root"
+  ]
+}
