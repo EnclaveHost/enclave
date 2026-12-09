@@ -110,3 +110,15 @@ The owner's words: "deploy the lease retry fix to the relays".
 - us-west: staged only. Its service was and stays stopped, and its `current` still points at 94f4ebdf.
 - Rollback on eu-central: point `current` back at `releases/94f4ebdf…`, restore `relay.env.before-7e0f6acf` (or set
   `LEASE_RELAY_ARTIFACT_SHA256` to 94f4ebdf…), restart.
+
+## KVM Box 0.10.4: a Moonlight pairing page (2026-12-09 19:05Z)
+
+The owner could not connect Moonlight. Every GameStream port answered through both edges (TCP 47984, 47989, 48010,
+UDP 47998-48000) and Sunshine was free, but the whole-VM image had no place to enter the PIN Moonlight shows, so
+pairing could not finish. enclave-apps `458645d` adds `/moonlight` (signed in): it names the host to add, takes the PIN
+in a plain form, and says why a pairing did not happen. The sign-in page links to it.
+
+- Image root 3261dab8…, launch db85cc5e… at SVN 1 (kernel and initrd as 0.10.3), manifest bafkreie7opir…; rehearsed.
+- Owner transactions: publishVersion (index 7) 0x959123c7… (block 68259969), setAppRef 0xb3ec7283… (block 68261074).
+- 19:05Z live; the relay released the guest's Secrets again. Pairing and a stream are not yet tried by the owner, and a
+  stream's UDP may meet the question of which of the two edges the name resolves to.
