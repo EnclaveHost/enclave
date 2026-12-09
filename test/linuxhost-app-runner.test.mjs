@@ -49,7 +49,7 @@ test("nothing starts for a launch the version does not list, or a version with n
   await assert.rejects(runLinuxHostApp(w.opts()), /is not one the version lists/);
   assert.deepEqual(w.calls, []);
   const c = JSON.parse(world().versionConfig); delete c.linuxHost; c.snp = { measurements: { 2: ["ab".repeat(48)] } };
-  assert.throws(() => linuxHostPlan(JSON.stringify(c)), /lists no Linux host launch/);
+  assert.throws(() => linuxHostPlan(JSON.stringify(c)), /lists no Enclave Shield launch for a Linux host/);
   assert.throws(() => linuxHostPlan(JSON.stringify({ runtime: "something else" })), /not a whole-VM app/);
 });
 

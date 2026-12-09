@@ -50,7 +50,8 @@ report says of a boot of it:
     {"runtime": "sev-snp-vm",
      "image":  {"rootHash": "...", "ovmfSha256": "...", "cmdlineSha256": "..."},
      "snp":    {"measurements": {"8": "<96 hex>"}, "vcpuType": "EPYC-v4"},
-     "shield": {"launch": [{"bootDigest": "<64 hex>", "guestSvn": 1}]}}
+     "shield": {"launch": [{"bootDigest": "<64 hex>", "guestSvn": 1},        a boot under Hyper-V
+                           {"launchDigest": "<64 hex>", "guestSvn": 1}]}}    a boot under a Linux Shield host
 
 `snp` is as before (a launch measurement per vCPU count; `image.ovmfSha256` and `image.cmdlineSha256` are the
 SEV-SNP wrapper's and stay where the SEV-SNP manager reads them). `shield.launch` lists the boot image's launch
@@ -84,7 +85,8 @@ the spec: the SEV-SNP layout (kernel, `initrd.img`, the app's two disks as virti
 and `ROOT-HASH`) without that platform's modules, and `IMAGE.json` records
 `launchIdentity.launchDigest = sha256("enclave-linux-host-launch-v1\n" || sha256(kernel) || sha256(initrd) ||
 sha256(command line))`, which is what the host's report states for a boot of it. `version_config.py` lists it as
-`linuxHost.launch`, the front's `linux-host` source asks the host through the virtio port `enclave.report`, and
+an entry of `shield.launch` beside any Hyper-V boot (Enclave Shield is one tier whatever system the host runs, so a
+version has one Shield list; the entries differ only in boot form), the front's `linux-host` source asks the host through the virtio port `enclave.report`, and
 `network/linuxhost-vm-app.mjs` judges the document. No host of this kind is admitted and no version lists one.
 
 ## What an app provides

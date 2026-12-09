@@ -141,12 +141,16 @@ class VersionConfig(unittest.TestCase):
     def test_a_linux_host_launch_beside_the_others_or_alone(self):
         linux = {'schema': 'enclave-vm-image/1', 'platform': 'linux-host', 'rootHash': 'ab'*32, 'app': self.app, 'appJsonSha256': 'cd'*32,
                  'cmdline': 'console=ttyS0 panic=-1 enclave.roothash='+'ab'*32, 'launchIdentity': {'launchDigest': '77'*32, 'guestSvn': 2}}
-        want = {'launch': [{'launchDigest': '77'*32, 'guestSvn': 2}]}
-        self.assertEqual(version.config([linux]), {'runtime': 'sev-snp-vm', 'image': {'rootHash': 'ab'*32}, 'linuxHost': want})
+        # Enclave Shield is one tier whatever system the host runs: the Linux boot form is an entry of shield.launch,
+        # alone or beside the Hyper-V one, and no version written here has a separate linuxHost section
+        entry = {'launchDigest': '77'*32, 'guestSvn': 2}
+        self.assertEqual(version.config([linux]), {'runtime': 'sev-snp-vm', 'image': {'rootHash': 'ab'*32}, 'shield': {'launch': [entry]}})
         three = version.config([self.snp, self.shield, linux], **self.given)
-        self.assertEqual(three['linuxHost'], want)
-        self.assertEqual({k: three[k] for k in ('image', 'snp', 'shield')},
-                         {k: version.config([self.snp, self.shield], **self.given)[k] for k in ('image', 'snp', 'shield')})
+        self.assertNotIn('linuxHost', three)
+        self.assertEqual(three['shield'], {'launch': [{'bootDigest': 'ef'*32, 'guestSvn': 4}, entry]})
+        self.assertEqual(version.config([linux, self.shield, self.snp], **self.given), three)
+        self.assertEqual({k: three[k] for k in ('image', 'snp')},
+                         {k: version.config([self.snp, self.shield], **self.given)[k] for k in ('image', 'snp')})
         for bad in ({**linux, 'launchIdentity': {}}, {**linux, 'launchIdentity': {'launchDigest': '77'*32, 'guestSvn': -1}},
                     {**linux, 'rootHash': '99'*32, 'app': {'rootHash': '99'*32}}):
             with self.assertRaises(ValueError):

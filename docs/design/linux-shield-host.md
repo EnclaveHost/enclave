@@ -224,7 +224,8 @@ firmware TPM, for a test guest.
   `-report auto` picks it when the boot offers that port and no confidential processor's interface.
 - `build_boot.py` wraps an app image for `linux-host` (the same kernel, initrd and disks as the SEV-SNP wrapper,
   without that platform's modules) and records the launch digest the host will report; `version_config.py` puts
-  it in the version as `linuxHost.launch`.
+  it in the version as an entry of `shield.launch` (the one list for every Shield host since 2026-12-08; versions
+  published before that carry it in a separate `linuxHost.launch`, which is still read).
 - `network/snp-vm-app.mjs` reads that section into the expectation, and the runtime identity covers it (a `/3`
   value; versions without the section keep the identity they have). `linuxhost-vm-app.mjs` judges a document
   against the expectation, as the Shield verifier does.
@@ -345,7 +346,7 @@ only when all of these exist:
    registry names this key the operator of `https://RELAY/t/NAME`, and registers nothing by itself. The tunnel
    agent signs its attach with that key through `operator-sign.mjs`. App images and leases are held in memory.
 3. The image: fetch by manifest (`rpc/snp/image-fetch.mjs` reads the same artifact names the Linux host wrapper
-   writes), check the launch digest against the version's `linuxHost.launch`, start it through the host service.
+   writes), check the launch digest against the Linux entries of the version's `shield.launch`, start it through the host service.
    Written and tested as `network/linuxhost-app-runner.mjs` (`runLinuxHostApp`): nothing is fetched by a boot that
    cannot prove itself, nothing starts for a launch the version does not list, the host service's own digest must
    be the one checked, and a guest whose report is refused or that stays silent is stopped. Not yet in the host

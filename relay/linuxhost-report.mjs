@@ -66,6 +66,41 @@ export function validLinuxHostLaunch(launch) {
     Object.keys(e).sort().join() === "guestSvn,launchDigest" && typeof e.launchDigest === "string" && HEX64.test(e.launchDigest) &&
     Number.isSafeInteger(e.guestSvn) && e.guestSvn >= 0 && e.guestSvn <= 0xffffffff) && new Set(launch.map((e) => e.launchDigest)).size === launch.length;
 }
+// Enclave Shield is one tier whatever system the Shield host runs (the owner's direction, 2026-12-05 and 2026-12-08),
+// so a whole-VM version lists every Shield launch of its image in ONE list, shield.launch. An entry is one of two
+// boot forms, because the two kinds of host start a guest from different bytes:
+//   {bootDigest, guestSvn[, identity]}   a boot under Hyper-V (the paravisor's report calls it the measurement)
+//   {launchDigest, guestSvn}             a boot under a Linux Shield host (kernel, initrd and command line)
+// -> { hyperv: [...], linux: [...] } in the order given, or null for a list that is not 1 to 16 objects of one form
+// each. Each form's own fields are judged by its validator (validLinuxHostLaunch here, validShieldLaunch in
+// network/snp-vm-app.mjs).
+export function splitShieldLaunch(launch) {
+  if (!Array.isArray(launch) || launch.length < 1 || launch.length > 16) return null;
+  const hyperv = [], linux = [];
+  for (const e of launch) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+    const boot = Object.hasOwn(e, "bootDigest"), launched = Object.hasOwn(e, "launchDigest");
+    if (boot === launched) return null;   // neither form, or both at once
+    (launched ? linux : hyperv).push(e);
+  }
+  return { hyperv, linux };
+}
+// The Linux-host launches of a parsed whole-VM version config: the Linux entries of shield.launch, or the older
+// separate linuxHost section (versions published before the list was one keep working; a version may use one place,
+// not both). -> the list, or undefined when the version lists none. Throws when what is there is malformed.
+export function versionLinuxHostLaunch(cfg) {
+  let fromShield;
+  if (cfg && cfg.shield !== undefined) {
+    const s = cfg.shield, parts = s && typeof s === "object" && !Array.isArray(s) && Object.keys(s).join() === "launch" ? splitShieldLaunch(s.launch) : null;
+    if (!parts) throw new Error("the version's Enclave Shield launch list is malformed");
+    if (parts.linux.length) { if (!validLinuxHostLaunch(parts.linux)) throw new Error("the version's Enclave Shield launch list is malformed"); fromShield = parts.linux; }
+  }
+  if (!cfg || cfg.linuxHost === undefined) return fromShield;
+  const lh = cfg.linuxHost;
+  if (!lh || typeof lh !== "object" || Array.isArray(lh) || Object.keys(lh).join() !== "launch" || !validLinuxHostLaunch(lh.launch)) throw new Error("the version's Linux host launch list is malformed");
+  if (fromShield) throw new Error("the version lists its Linux host launches twice: in shield.launch and in the older linuxHost section");
+  return lh.launch;
+}
 // the 64 bytes the guest asks its host to sign
 export function linuxHostVmUserData(spki, nonce) {
   return Buffer.concat([createHash("sha256").update(spki).update(nonce).digest(), Buffer.alloc(32)]);
