@@ -59,6 +59,7 @@ export async function buildLinuxHostFrame({ nonce, credentialBlob, secret, spki,
     credential: b64(fromHex(act.credential, "activated credential")),
     ek: { cert: b64(fromHex(keys["ek-cert"], "EK certificate")), chain: [] },
     pcr0: String(q.pcr0 || ""),
+    pcr2: String(q.pcr2 || ""),
   };
   return { t: "attest", rad: { format: LINUX_HOST_FORMAT, transportKey: b64(spki), body: b64(Buffer.from(JSON.stringify(evidence))) } };
 }
