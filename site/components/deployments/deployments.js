@@ -97,9 +97,18 @@ function versionConfigOf(ref){
   } catch { return {}; }
 }
 export function isWholeVm(ref){ return versionConfigOf(ref).runtime === "sev-snp-vm"; }
+// A Linux Shield host gets every whole-VM guest it runs a publicly trusted certificate for <label>.app.enclave.host (the
+// guest's front asks for one, network/linuxhost-app-serve.mjs) and routes the name to it, declared address or not. So
+// a version that lists a launch for such a host (an entry of shield.launch with a launchDigest, or the older separate
+// linuxHost section) has an address like any other row.
+export function listsLinuxShieldLaunch(c){
+  const l = c && c.shield && Array.isArray(c.shield.launch) ? c.shield.launch : [];
+  return l.some((e) => !!e && typeof e === "object" && typeof e.launchDigest === "string")
+    || !!(c && c.linuxHost && Array.isArray(c.linuxHost.launch) && c.linuxHost.launch.length);
+}
 export function wholeVmWithoutAddress(ref){
   const c = versionConfigOf(ref), web = c.endpoints && c.endpoints.web;
-  return c.runtime === "sev-snp-vm" && !(typeof web === "string" && web.startsWith("/"));
+  return c.runtime === "sev-snp-vm" && !(typeof web === "string" && web.startsWith("/")) && !listsLinuxShieldLaunch(c);
 }
 const WHOLE_VM_NOTE = '<div class="enc-eprow"><span class="enc-epnote" title="This app runs as a whole SEV-SNP VM and serves an API on a certificate bound to its attestation report. Browsers do not trust that certificate without checking the report, so the app has no app.enclave.host address and no page to open. Its host reports it running only after verifying the VM’s launch measurement.">'
   + 'no app address · an API served on the VM’s own attested certificate</span></div>';
