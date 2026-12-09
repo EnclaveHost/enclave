@@ -79,7 +79,34 @@ not start: its key held 0.000235 ETH, over its 0.0002 ETH float cap (it had only
 
 ## Not done
 
-- `b267de065` is not deployed (lease relay release and host image).
+- `b267de065` is not in a host image yet (the host's own lease-gas checks); it is live on the lease relay (below).
 - The relay still logs "network-routes publication refused: no fresh agreeing chain quorum" about 1,000 times an hour
   (all day, before this work).
 - The owner will rotate the KVM Box password, which was shared in the session.
+
+## The lease retry on the eu-central lease relay (17:50Z)
+
+The owner's words: "deploy the lease retry fix to the relays".
+
+- Artifact `lease-relay.mjs` 7e0f6acf43a74af5afef104e0242db6d2ac5155f9b56bc6ea477f3a771cfe782 (333,450 bytes), check
+  `lease-relay-check.mjs` fe81d158…, manifest 2a1b5f7b…. Built with `scripts/build-lease-relay-release.mjs` twice, same bytes.
+- Built from the installed release's own source, not from main: main's build would also have shipped eight other changed
+  modules (chain authority, lease journal, …) that the relay does not run. The installed release 94f4ebdf… is not
+  reproducible from any branch; the tree `wo/work/linux-lease-activation/tree` (a Codex workspace) matches all 447 of its
+  inputs and rebuilt 94f4ebdf byte for byte. `b267de065` was applied by hand to that tree's older
+  `network/` and `client/lease-executor-authority.mjs` (same `request`/`agree`/`transientRpcError` as main). The new
+  manifest differs from 94f4ebdf's only in those two files. A copy of the three files and the patch is kept on the
+  workstation at `~/.cache/enclave-lease-relay-releases/7e0f6acf…/`.
+- Tests on that tree: `test/lease-rpc-retry.test.mjs` 7/7; its lease tests 99 of 100. The one failure is the
+  installed-artifact memory margin (peak 100–109 MiB against that tree's 192M template, which wants twice the peak); it
+  fails the same with and without the fix (main's template is 224M for that reason). The relay's own unit stays
+  MemoryMax=192M; it used 48 MB after the switch.
+- Rollout: the release directory installed under `/opt/enclave-lease-relay/releases/7e0f6acf…/` (root, read-only) on
+  eu-central and us-west. On eu-central, with no send in flight (`relay-send.json` was `{}`), `current` now points at it and
+  `LEASE_RELAY_ARTIFACT_SHA256` names it (backup `relay.env.before-7e0f6acf`). Restarted 17:50:14Z: "configuration ok",
+  "serving", `/v1/info` locally and through https, an empty `POST /v1/lease` answers 400.
+- 17:50–18:08Z three leases landed through it; afterwards KVM Box 0xf9bb979a (to 18:39Z), 0x856f02e9 (to 18:22Z) and
+  metal0's 0x38f368d6 and 0xc13d4b6a were running with renewed leases.
+- us-west: staged only. Its service was and stays stopped, and its `current` still points at 94f4ebdf.
+- Rollback on eu-central: point `current` back at `releases/94f4ebdf…`, restore `relay.env.before-7e0f6acf` (or set
+  `LEASE_RELAY_ARTIFACT_SHA256` to 94f4ebdf…), restart.
