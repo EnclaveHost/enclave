@@ -122,3 +122,21 @@ in a plain form, and says why a pairing did not happen. The sign-in page links t
 - Owner transactions: publishVersion (index 7) 0x959123c7… (block 68259969), setAppRef 0xb3ec7283… (block 68261074).
 - 19:05Z live; the relay released the guest's Secrets again. Pairing and a stream are not yet tried by the owner, and a
   stream's UDP may meet the question of which of the two edges the name resolves to.
+
+## KVM Box 0.10.5: a home screen after sign-in (2026-12-09 21:06Z)
+
+The owner asked for a way into the pairing page from the desktop flow. enclave-apps `2d3755b` (not yet pushed when
+this was written): signing in now lands on `/`, which offers the desktop (noVNC, unchanged), Moonlight pairing and
+sign-out; a desktop link still returns to the desktop. Root 7266c5c7…, launch 5b5d8f9b… at SVN 1 (kernel and initrd as
+0.10.4), manifest bafkreiewdt2j…, rehearsed. Owner transactions: publishVersion (index 8) 0x53e275be… (block 68285910),
+setAppRef 0x8069bf65… (block 68286002).
+
+The switch stalled on the NucBox: at 20:19:47Z the lease service released 0.10.4 (the version changed), but its
+ledger pass, which claims and starts deployments, stopped running after 20:12Z (it logs a round every 15-16 minutes;
+the 20:27Z round never came), while renewals kept landing. The cause is not known: the host's journal shows nothing
+from that pass. With the owner's approval the machine was restarted through its owner guest at 20:32Z
+(after_guest=reboot). The lease service claimed at 20:35Z; the first image fetch after boot failed as usual, the second
+claim at 20:50Z started the guest at 21:04:47Z, certificate 21:06:05Z, and the relay released its Secrets again.
+
+Open: why the ledger pass hung. `network/linuxhost-lease-loop.mjs` tick() holds a busy flag across chain and catalog
+reads with no overall bound, so one read that never settles stops every later pass.
