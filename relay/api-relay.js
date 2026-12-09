@@ -113,6 +113,7 @@ import { createPvmAppFresh } from "./pvm-app-fresh.mjs";
 import { createPvmMarket } from "./pvm-market.mjs";
 import { createLinuxHostMarket } from "./linuxhost-market.mjs";
 import { createFirmwarePins } from "./linuxhost-firmware-pin.mjs";
+import { createLinuxHostSecretRelease } from "./linuxhost-secrets.mjs";
 import { createPvmSecretRelease } from "./pvm-secrets.mjs";
 import { claimCheapest, CLAIM_QUOTE_ABI } from "./cheapest-claim.mjs";
 import { createPlacement, pinnedHost } from "./placement.mjs";
@@ -2708,7 +2709,14 @@ const secretCustody = CUSTODY_CFG.on ? createCustodyReader(CUSTODY_CFG)
   : null;
 if (CUSTODY_CFG.error) console.error(`[custody] CUSTODY_VAULT is set but unusable (${CUSTODY_CFG.error}): custody questions answer 503`);
 else if (CUSTODY_CFG.on) console.log(`[custody] vault ${CUSTODY_CFG.vault || "-"}, v2 vault ${CUSTODY_CFG.vault2 || "-"} on chain ${CUSTODY_CFG.chainId}, ${CUSTODY_CFG.authority ? "the local verifier (one proven authority)" : `${CUSTODY_CFG.rpcs.length} RPCs, ${CUSTODY_CFG.minAgree} must agree`}`);
-const relayCtx = { shieldSecretRelease, pvmSecretRelease, json, cors, clientIp, readBody, ledgerRows, ledgerView, hostEligibility, leaseHolderChipIds,
+// a deployment's secrets to its whole-VM guest on a Linux Shield host (relay/linuxhost-secrets.mjs): OFF unless LINUXHOST_SECRETS=1,
+// and then only to a host whose firmware this relay pinned (RELAY_LINUXHOST_FIRMWARE_PINS)
+const linuxHostSecrets = createLinuxHostSecretRelease({ hub: tunnelHub, confirmRow, readCatalog: catalogReader(catalogClients, catalogAddress),
+  enabled: process.env.LINUXHOST_SECRETS === "1" && !!LINUXHOST_FIRMWARE_PINS,
+  servesOwner: (row, owner) => !!servedEntryNow(live.find((e) => String(e.id).toLowerCase() === String(row.id).toLowerCase()) || row, owner),
+  custodyRefusal, ...(secretCustody ? { custodyStateFor: secretCustody.custodyStateFor } : {}) });
+if (process.env.LINUXHOST_SECRETS === "1" && !LINUXHOST_FIRMWARE_PINS) console.warn("[relay] LINUXHOST_SECRETS is set but RELAY_LINUXHOST_FIRMWARE_PINS is not: the release to Linux Shield guests stays off");
+const relayCtx = { shieldSecretRelease, pvmSecretRelease, linuxHostSecrets, json, cors, clientIp, readBody, ledgerRows, ledgerView, hostEligibility, leaseHolderChipIds,
                    ...(secretCustody ? { custodyStateFor: secretCustody.custodyStateFor, custodyHeld: secretCustody.custodyHeld } : {}),
                    // sessions: the owner wallet behind a SessionVault-held record, and the custody release gate
                    beneficialOwner, custodyRefusal, sessionAuth, screenAddress: (a) => screenAddressSafe(a),

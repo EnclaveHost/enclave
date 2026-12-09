@@ -277,6 +277,16 @@ export async function handleSecrets(req, res, u, ctx) {
     catch (e) { return bad(ctx,res,req,Number.isInteger(e.status)?e.status:503,"shield_release_refused",e.message); }
   }
 
+  // a whole-VM guest on a Linux Shield host asks for its own secrets (linuxhost-secrets.mjs): a challenge, then its host-signed
+  // report over that challenge and its seal key; the reply is sealed to that key
+  if (u.pathname === "/v1/secrets/linuxhost-challenge" || u.pathname === "/v1/secrets/linuxhost-release") {
+    if (!rlRelease(ctx.clientIp(req))) return bad(ctx, res, req, 429, "rate_limited", "Too many release requests.");
+    const lh = ctx.linuxHostSecrets;
+    if (!lh || lh.enabled !== true) return bad(ctx, res, req, 503, "linuxhost_release_disabled", "Release to Linux Shield guests is not enabled on this relay.");
+    try { return ctx.json(res, 200, u.pathname.endsWith("challenge") ? lh.challenge(b) : await lh.release(b, readSecrets), req); }
+    catch (e) { return bad(ctx, res, req, Number.isInteger(e.status) ? e.status : 503, "linuxhost_release_refused", e.message); }
+  }
+
   // a pVM host's secrets, sealed to its VM (pvm-secrets.mjs): the operator carries ciphertext only
   if (u.pathname === "/v1/secrets/pvm-release") {
     if (!rlRelease(ctx.clientIp(req))) return bad(ctx, res, req, 429, "rate_limited", "Too many release requests.");
