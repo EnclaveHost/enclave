@@ -46,3 +46,24 @@ a boot under Hyper-V (`bootDigest`) or a boot under a Linux Shield host (`launch
 - The Windows node, the SEV-SNP supervisor and the site were not released: none of them reads a Linux entry, and no
   published version has one inside `shield.launch` yet. A host without this reader refuses such a version.
 - `feat/linuxhost-gflops` is still not on main, so main alone does not rebuild the installed image.
+
+## KVM Box on the NucBox (2026-12-09 09:27Z to 09:52Z)
+
+The first app published in the unified form. KVM Box 0.10.0 (catalog `kvm-box`, app 0x8e8a1340…, index 3) is the
+whole-VM image (root f38ae3da…, launch 20457b2f… at SVN 1) built from enclave-apps `kvm-box/vm` without the model
+volume, wrapped for a Linux Shield host and rehearsed locally first (kit `~/enclave-nucbox-listing/kvm-box`).
+
+- Image files (592 MB, content-addressed, manifest bafkreihwd3y6…) on the download host beside the test app's:
+  `get.enclave.host/windows/lab-linuxhost/`. The host fetched them in about eight minutes.
+- Owner transactions from 0x0b2d, one Trezor confirmation each, all succeeded: publishVersion 0x70cb6678…,
+  setShares (GPU 0, CPU 170 unchanged) 0x4eb51d4f…, setAppRef to index 3 0xe69e2065…, gas reserve allowlist instead
+  of self-hosted with every cap kept 0xf8e88051…, the NucBox operator allowed 0x1b61c2a6….
+- 09:40:33Z claimed by `nucbox`; 09:49:07Z guest started with the listed launch; 09:50:53Z certificate for
+  f9bb979a.app.enclave.host (ZeroSSL); routed through api.enclave.host/t/nucbox.
+- https://f9bb979a.app.enclave.host answers 401 Basic "KVM Box"; signed in, `/vnc.html` is the desktop (noVNC, its
+  websocket upgrades), `/api/desktop` reports fluxbox and Sunshine running on 2 vCPUs. Sunshine's serverinfo answers on
+  47989 by the app's name through the edges.
+
+Known: the catalog description still describes the native GPU profile; this version has no GPU and keeps nothing
+between starts. The image sits on the NucBox itself, so after a restart the first fetch may fail and the host claims
+again on a later pass. A Moonlight stream (pairing, picture) was not tried.
