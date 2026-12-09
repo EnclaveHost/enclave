@@ -128,20 +128,7 @@ test("what a host offers and runs, as its availability says it: the settings' wh
   assert.equal(availabilityFromText('{"slots":1,"cpus":2,"memoryMiB":1024,"guests":0,"scope":"Market"}').scope, "owner-only");
   const full = availabilityOf(capacityRecord({ slots: 1, cpus: 2, memoryMiB: 1024 }, 1, null));
   assert.equal(full.cpuShareFree, 0); assert.equal(full.ramGbFree, 0); assert.equal(full.nodeRamGb, 1); assert.equal("askCpuPricePerSec6" in full, false, "no price until the registry's is read");
-  assert.equal("nodeGflops" in full, false, "no compute figure when none was measured");
-  // a measured figure: the whole offer's, and the unleased slots' share of it
-  const measured = { gflops: 301.23, perVcpu: 37.65, copies: 8 };
-  const idle = availabilityOf(capacityRecord(conf, 0, 12, measured)), half = availabilityOf(capacityRecord(conf, 1, 12, measured));
-  assert.equal(idle.nodeGflops, 301.2); assert.equal(idle.cpuGflopsFree, 301.2);
-  assert.equal(half.nodeGflops, 301.2); assert.equal(half.cpuGflopsFree, 150.6);
-  assert.deepEqual(half.computeMeasure, { source: "measured", gflops: 301.2, perVcpu: 37.7, copies: 8 });
-  assert.equal(availabilityFromText(JSON.stringify(capacityRecord(conf, 1, 12, measured))).cpuGflopsFree, 150.6, "through the file the agent reads");
-  for (const bad of [null, {}, { gflops: 0, perVcpu: 1, copies: 1 }, { gflops: -3, perVcpu: 1, copies: 1 }, { gflops: "300", perVcpu: 37, copies: 8 }, { gflops: 1e9, perVcpu: 37, copies: 8 },
-    { gflops: NaN, perVcpu: 37, copies: 8 }, { gflops: 300, perVcpu: 37, copies: 0 }, { gflops: 300, perVcpu: 37, copies: 1.5 }, { gflops: 300, copies: 8 }]) {
-    const a = availabilityOf(capacityRecord(conf, 0, 12, bad));
-    assert.equal("nodeGflops" in a || "cpuGflopsFree" in a || "computeMeasure" in a, false, JSON.stringify(bad));
-    assert.equal("nodeGflops" in availabilityOf({ ...capacityRecord(conf, 0, 12), compute: bad }), false, "a record's own bad figure: " + JSON.stringify(bad));
-  }
+  assert.equal("nodeGflops" in full, false, "no compute figure: nothing measures one");
   assert.equal(capacityRecord(conf, 9, 12).guests, 2, "never more guests than slots");
   assert.throws(() => capacityRecord({ slots: 0, cpus: 2, memoryMiB: 1024 }, 0), /out of range/);
   // the agent passes on only a well-formed record
@@ -165,20 +152,35 @@ test("Shield is one tier: a deployment that names no backend, or names Shield's 
   }
 });
 
-test("the host's compute is measured with one copy per offered vCPU, never more than the machine has, and a failure states no figure", async () => {
-  const { measureHostCompute, WASMTIME } = await import("../linux/host/leased.mjs");
-  const calls = [], lines = [];
-  const measure = async (o) => { calls.push(o); return { gflops: 37.5 * o.instances, perInstance: 37.5, instances: o.instances, wallMs: 1200, runs: 2, method: "probe" }; };
-  assert.deepEqual(await measureHostCompute({ slots: 6, cpus: 2 }, { measure, machineCpus: 16, wasmtime: WASMTIME, log: (m) => lines.push(m) }), { gflops: 450, perVcpu: 37.5, copies: 12 });
-  assert.deepEqual(calls[0], { wasmtime: "/usr/bin/wasmtime", instances: 12 });
-  assert.match(lines[0], /^compute measured: 450 GFLOPS for 12 copies, 37\.5 each/); assert.doesNotMatch(lines[0], /the machine has/);
-  // an offer larger than the machine: one copy per CPU it has, and the log says so
-  assert.deepEqual(await measureHostCompute({ slots: 8, cpus: 4 }, { measure, machineCpus: 16, log: (m) => lines.push(m) }), { gflops: 600, perVcpu: 37.5, copies: 16 });
-  assert.match(lines[1], /the offer is 32 vCPUs and the machine has 16 CPUs/);
-  // no figure rather than a convention
-  for (const failing of [async () => { throw new Error("wasmtime compile exited 1"); }, async () => ({ gflops: 0, perInstance: 0 }), async () => ({ gflops: NaN, perInstance: 3 })]) {
-    const said = [];
-    assert.equal(await measureHostCompute({ slots: 1, cpus: 2 }, { measure: failing, machineCpus: 4, log: (m) => said.push(m) }), null);
-    assert.match(said[0], /^compute NOT measured \(.*\): this host states no GFLOPS$/);
-  }
+// 2026-12-09, the NucBox: the ledger pass stopped after one round and nothing was claimed until the host restarted. A
+// pass waits for its steps and the next pass waits for the last one, so every step is bounded.
+const never = () => new Promise(() => {});
+test("a catalog read that never answers costs its deployment the pass, not every later pass", async () => {
+  const stuck = dep(1), ok = dep(2), w = world([stuck, ok], { chain: { resolveAppRef: async (ref) => (ref.endsWith("/9") ? never() : { config: CONFIG }) }, opts: { stepMs: 20, slots: 2 } });
+  stuck.appRef = "catalog://0x" + "cc".repeat(32) + "/9";
+  const logs = []; w.leases.log = (m) => logs.push(m);
+  await w.leases.tick();
+  assert.deepEqual(w.sent, [["claim", ok.id]]);
+  assert.ok(logs.some((m) => m.startsWith(stuck.id.slice(0, 10)) && /the catalog did not answer within/.test(m)), logs.join("\n"));
+  assert.equal(w.leases.busy, false);
+});
+
+test("a ledger read that never answers ends the pass with a reason, and the next pass runs", async () => {
+  let hang = true; const d = dep(1);
+  const w = world([d], { chain: { allDeployments: async () => (hang ? never() : [d]) }, opts: { stepMs: 20 } });
+  await assert.rejects(w.leases.tick(), /the ledger did not answer within/);
+  assert.equal(w.leases.busy, false);
+  hang = false; await w.leases.tick();
+  assert.deepEqual(w.sent, [["claim", d.id]]);
+});
+
+test("a renewal or a guest's start that never returns does not hold the passes", async () => {
+  const d = dep(1), w = world([d], { chain: { renewDeployment: async () => never() }, opts: { stepMs: 20, sendMs: 20 } });
+  const logs = []; w.leases.log = (m) => logs.push(m);
+  await w.leases.tick(); w.tick(500_000);
+  await w.leases.renewDue();
+  assert.ok(logs.some((m) => /renewal failed: the renewal did not answer within/.test(m)), logs.join("\n"));
+  const s = world([dep(2)], { run: async () => never(), opts: { stepMs: 20, startMs: 20 } });
+  await s.leases.tick();
+  assert.deepEqual(s.sent.map((x) => x[0]), ["claim", "release"]);   // never left holding a lease for a guest that did not start
 });

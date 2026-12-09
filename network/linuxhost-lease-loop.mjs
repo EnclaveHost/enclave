@@ -44,10 +44,15 @@ export class LinuxHostLeases {
    * run({deploymentId, versionConfig, frontPort}) -> runLinuxHostApp's result   hostd(op, name) -> the host service
    * owners: addresses served in owner-only scope   slots: guests at once   portBase: first loopback front port
    */
-  constructor({ chain, enclaveId, run, hostd, stateDir, owners = [], scope = 'owner-only', slots = 1, portBase = 18443, retryMs = 15 * 60_000, renewFallbackMs = 120_000, now = Date.now, log = () => {}, onChange = null }) {
+  // stepMs: a read of the ledger, the catalog or the host service; sendMs: a lease transaction through its relays; startMs:
+  // a guest's start, its image fetch included. Every awaited step is bounded, because a pass waits for its steps and the
+  // next pass waits for the last one (linux/host/leased.mjs every): one call that never settles would stop every later
+  // pass, which happened on the NucBox on 2026-12-09 (no claim from 20:12Z until a restart).
+  constructor({ chain, enclaveId, run, hostd, stateDir, owners = [], scope = 'owner-only', slots = 1, portBase = 18443, retryMs = 15 * 60_000, renewFallbackMs = 120_000, now = Date.now, log = () => {}, onChange = null,
+    stepMs = 120_000, sendMs = 600_000, startMs = 45 * 60_000 }) {
     if (!chain || !/^0x[0-9a-f]{64}$/.test(enclaveId || '') || typeof run !== 'function' || typeof hostd !== 'function' || !stateDir) throw new Error('the chain, this host\'s id, the runner, the host service and a state directory are required');
     if (!['owner-only', 'market'].includes(scope)) throw new Error('scope is owner-only or market');
-    Object.assign(this, { chain, enclaveId, run, hostd, stateDir, scope, slots, portBase, retryMs, renewFallbackMs, now, log, onChange });
+    Object.assign(this, { chain, enclaveId, run, hostd, stateDir, scope, slots, portBase, retryMs, renewFallbackMs, now, log, onChange, stepMs, sendMs, startMs });
     this.owners = new Set(owners.map((a) => String(a).toLowerCase()));
     this.apps = new Map();      // id -> { name, port, appRef, since }
     this.refused = new Map();   // id -> { reason, until }: not asked again before `until`
@@ -55,10 +60,17 @@ export class LinuxHostLeases {
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   }
   #routeFile(id) { return path.join(this.stateDir, id + '.route.json'); }
+  // p, or a refusal naming the step once ms pass. The step itself may still finish later; what follows never waits for it.
+  #within(p, ms, what) {
+    let timer;
+    return Promise.race([Promise.resolve(p), new Promise((_, no) => { timer = setTimeout(() => no(new Error(`${what} did not answer within ${Math.round(ms / 1000)} s`)), ms); })])
+      .finally(() => clearTimeout(timer));
+  }
+  #read(p, what) { return this.#within(p, this.stepMs, what); }
   #refuse(id, reason) { this.refused.set(id, { reason, until: this.now() + this.retryMs }); this.log(`${id.slice(0, 10)}: ${reason}`); return reason; }
   #mine(d) { return String(d.runner || '').toLowerCase() === this.enclaveId && Number(d.leaseUntil) * 1000 > this.now(); }
   // whoever serves the apps (the network agent's configuration) hears of every start and every end; its failure is its own
-  async #changed() { if (this.onChange) try { await this.onChange(); } catch (e) { this.log('telling the network agent failed: ' + String(e.message).slice(0, 160)); } }
+  async #changed() { if (this.onChange) try { await this.#read(this.onChange(), 'telling the network agent'); } catch (e) { this.log('telling the network agent failed: ' + String(e.message).slice(0, 160)); } }
   #port() { const used = new Set([...this.apps.values()].map((a) => a.port)); for (let p = this.portBase; ; p++) if (!used.has(p)) return p; }
 
   /** Why this host does not take `d` now, or null. Reads the catalog; sends nothing. -> { refusal } | { version } */
@@ -71,7 +83,7 @@ export class LinuxHostLeases {
     // relay's tenant lane (relay/linuxhost-market.mjs) routes nothing else. Claiming it would hold its money for nothing.
     if (!owned) { let asked; try { asked = JSON.parse(String(d.configCid || '').trim() || '{}')?.isolation?.require; } catch { asked = undefined; }
       if (asked !== LINUXHOST_BACKEND) return { refusal: `its owner did not name ${LINUXHOST_BACKEND}, and this host serves another owner only then` }; }
-    let version; try { version = await this.chain.resolveAppRef(d.appRef); } catch (e) { return { refusal: 'its app version could not be read: ' + e.message }; }
+    let version; try { version = await this.#read(this.chain.resolveAppRef(d.appRef), 'the catalog'); } catch (e) { return { refusal: 'its app version could not be read: ' + e.message }; }
     try { linuxHostPlan(String(version?.config ?? '')); } catch (e) { return { refusal: e.message }; }
     // the node's claim policy compares the required backend by name: this host answers to each of Shield's names
     let named; try { named = JSON.parse(String(d.configCid || '').trim() || '{}')?.isolation?.require; } catch { named = undefined; }
@@ -84,7 +96,7 @@ export class LinuxHostLeases {
   async tick() {
     if (this.busy) return; this.busy = true;
     try {
-      const rows = await this.chain.allDeployments();
+      const rows = await this.#read(this.chain.allDeployments(), 'the ledger');
       for (const d of rows) {
         const id = String(d.id).toLowerCase();
         if (this.apps.has(id) || !d.active) continue;
@@ -95,8 +107,9 @@ export class LinuxHostLeases {
         const { refusal, version } = await this.consider(d);
         if (refusal) { this.#refuse(id, refusal); if (held) await this.#release(id, 'held from before, and no longer taken'); continue; }
         if (!held) {
-          if (!await this.chain.claimableBy(id, this.enclaveId)) { this.#refuse(id, 'the ledger will not let this host claim it'); continue; }
-          try { await this.chain.claimDeployment(id, this.enclaveId); } catch (e) { this.#refuse(id, 'the claim failed: ' + String(e.shortMessage || e.message).replace(/\s+/g, ' ').slice(0, 200)); continue; }
+          let claimable; try { claimable = await this.#read(this.chain.claimableBy(id, this.enclaveId), 'the ledger'); } catch (e) { this.#refuse(id, 'whether it may be claimed could not be read: ' + String(e.message).slice(0, 160)); continue; }
+          if (!claimable) { this.#refuse(id, 'the ledger will not let this host claim it'); continue; }
+          try { await this.#within(this.chain.claimDeployment(id, this.enclaveId), this.sendMs, 'the claim'); } catch (e) { this.#refuse(id, 'the claim failed: ' + String(e.shortMessage || e.message).replace(/\s+/g, ' ').slice(0, 200)); continue; }
           this.log(`${id.slice(0, 10)}: claimed`);
         }
         await this.#start(id, d, version);
@@ -106,7 +119,7 @@ export class LinuxHostLeases {
   async #start(id, d, version) {
     const port = this.#port();
     try {
-      const r = await this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port });
+      const r = await this.#within(this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port }), this.startMs, 'the guest\'s start');
       this.apps.set(id, { name: r.name, port, appRef: d.appRef, configCid: String(d.configCid ?? ''), versionConfig: String(version.config), spkiSha256: r.spkiSha256, since: this.now() });
       fs.writeFileSync(this.#routeFile(id), JSON.stringify({ deploymentId: id, appRef: d.appRef, port }) + '\n', { mode: 0o600 });
       this.log(`${id.slice(0, 10)}: running as ${r.name}, front on ${port}`);
@@ -121,23 +134,23 @@ export class LinuxHostLeases {
     const a = this.apps.get(id); this.apps.delete(id);
     fs.rmSync(this.#routeFile(id), { force: true });
     if (a) await this.#changed();   // the network agent stops routing it before the guest stops
-    try { await this.hostd('stop', a?.name || guestNameFor(id)); } catch { /* gone */ }
-    try { await this.chain.releaseDeployment(id); this.log(`${id.slice(0, 10)}: released (${why})`); }
+    try { await this.#read(this.hostd('stop', a?.name || guestNameFor(id)), 'the host service'); } catch { /* gone, or stopped by the host service later */ }
+    try { await this.#within(this.chain.releaseDeployment(id), this.sendMs, 'the release'); this.log(`${id.slice(0, 10)}: released (${why})`); }
     catch (e) { this.log(`${id.slice(0, 10)}: release failed (${String(e.shortMessage || e.message).slice(0, 120)}); the lease lapses by itself`); }
   }
 
   /** Keep the leases of guests that still run; give back those of guests that do not, or that the ledger ended. */
   async renewDue() {
     if (!this.apps.size) return;
-    const list = await this.hostd('list'), running = new Set((list?.guests || []).map((g) => g.name));
+    const list = await this.#read(this.hostd('list'), 'the host service'), running = new Set((list?.guests || []).map((g) => g.name));
     for (const [id, a] of [...this.apps]) {
       if (!running.has(a.name)) { await this.#release(id, 'the guest ended'); continue; }
-      let d; try { d = await this.chain.readDeployment(id); } catch { continue; }
+      let d; try { d = await this.#read(this.chain.readDeployment(id), 'the ledger'); } catch (e) { this.log(`${id.slice(0, 10)}: its lease could not be read (${String(e.message).slice(0, 120)}); asked again next pass`); continue; }
       if (!d.active || !this.#mine(d)) { await this.#release(id, 'the ledger ended the lease'); continue; }
       if (linuxHostOptInRefusal(d.configCid) || d.appRef !== a.appRef) { await this.#release(id, 'the deployment changed'); continue; }
-      const lead = await this.chain.renewLeadMs(id, this.renewFallbackMs);
+      let lead; try { lead = await this.#read(this.chain.renewLeadMs(id, this.renewFallbackMs), 'the renewal lead'); } catch { lead = this.renewFallbackMs; }
       if (Number(d.leaseUntil) * 1000 - this.now() > lead) continue;
-      try { await this.chain.renewDeployment(id, { gate: () => (this.apps.has(id) ? null : 'the guest is gone') }); }
+      try { await this.#within(this.chain.renewDeployment(id, { gate: () => (this.apps.has(id) ? null : 'the guest is gone') }), this.sendMs, 'the renewal'); }
       catch (e) { this.log(`${id.slice(0, 10)}: renewal failed: ${String(e.shortMessage || e.message).slice(0, 160)}`); }
     }
   }
@@ -145,8 +158,8 @@ export class LinuxHostLeases {
   /** Proof of time for every guest the host service still shows. */
   async prove() {
     if (!this.apps.size) return [];
-    const list = await this.hostd('list'), running = new Set((list?.guests || []).map((g) => g.name));
+    const list = await this.#read(this.hostd('list'), 'the host service'), running = new Set((list?.guests || []).map((g) => g.name));
     const items = [...this.apps].filter(([, a]) => running.has(a.name)).map(([id]) => ({ id, enclaveId: this.enclaveId, upto: Math.floor(this.now() / 1000) }));
-    return items.length ? this.chain.checkpointBatch(items) : [];
+    return items.length ? this.#within(this.chain.checkpointBatch(items), this.sendMs, 'the proof') : [];
   }
 }

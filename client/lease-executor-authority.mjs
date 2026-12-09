@@ -42,7 +42,17 @@ export function leaseDeploymentPins(record) {
 // vote: it is used alone (required 1, whatever quorum a provider configuration names), and never mixed with provider
 // peers or repeated to make up a quorum. Its answers are proven against its sequencer-signed head chain (the unsafe tier).
 const LOCAL_VERIFIER = Symbol.for("enclave.chain-authority.local-verifier");
-export function leaseRpcSet(clients, { quorum, allowLoopbackHttp = false, timeoutMs = 15_000 } = {}) {
+// a provider's refusal to answer NOW because it is shedding load (rate limited), as viem reports it. Not a provider that
+// is down or failing (5xx, a refused connection): asking that one again only delays every read, and a timeout has
+// already spent the time bound.
+export function transientRpcError(e) {
+  if (!e || /lease-gas (RPC|read) timeout/.test(String(e.message))) return false;
+  const status = Number(e.status ?? e.cause?.status), code = Number(e.code ?? e.cause?.code);
+  if (status === 429 || code === 429 || code === -32005) return true;
+  const text = [e.message, e.details, e.shortMessage, e.cause && e.cause.message].filter(Boolean).join(" ");
+  return /\b429\b|rate.?limit|too many requests|exceeded its compute units/i.test(text);
+}
+export function leaseRpcSet(clients, { quorum, allowLoopbackHttp = false, timeoutMs = 15_000, retries = 2, retryDelaysMs = [300, 900], graceMs = 250 } = {}) {
   if (!Array.isArray(clients) || !clients.length || clients.length > 16)
     throw new Error("lease-gas requires 1..16 explicit RPC clients");
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000)
@@ -66,7 +76,7 @@ export function leaseRpcSet(clients, { quorum, allowLoopbackHttp = false, timeou
     if (!Number.isInteger(required) || required > peers.length || required <= peers.length / 2 || (required < 2 && !localFixture))
       throw new Error("lease-gas RPC quorum must be a strict majority of at least two peers");
   }
-  async function request(client, method, params) {
+  async function once(client, method, params) {
     let timer;
     try {
       return await Promise.race([
@@ -75,26 +85,48 @@ export function leaseRpcSet(clients, { quorum, allowLoopbackHttp = false, timeou
       ]);
     } finally { clearTimeout(timer); }
   }
-  async function agree(members, read, what) {
-    const results = await Promise.allSettled(members.map(async (member) => {
-      let timer;
-      try {
-        return await Promise.race([
-          Promise.resolve().then(() => read(member)),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("lease-gas read timeout")), timeoutMs); }),
-        ]);
-      } finally { clearTimeout(timer); }
-    }));
-    const groups = new Map();
-    for (let i = 0; i < results.length; i++) {
-      if (results[i].status !== "fulfilled") continue;
-      const value = results[i].value, key = keyOf(value);
-      if (!groups.has(key)) groups.set(key, { value, members: [] });
-      groups.get(key).members.push(members[i]);
+  // A public provider that sheds load answers 429 for a moment. Every read here is
+  // bound to one block hash, so asking that provider again can only give the same answer: a refused request is asked
+  // again (retries times, retryDelaysMs apart) instead of costing the quorum its vote. A timeout is not asked again (it
+  // has already spent the time bound), and neither is an answer: only a refusal to answer.
+  async function request(client, method, params) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await once(client, method, params); }
+      catch (e) {
+        if (attempt >= retries || !transientRpcError(e)) throw e;
+        await new Promise((r) => setTimeout(r, retryDelaysMs[Math.min(attempt, retryDelaysMs.length - 1)]));
+      }
     }
-    const winner = [...groups.values()].find((g) => g.members.length >= required);
-    if (!winner) throw new Error(`lease-gas RPC quorum did not agree on ${what}`);
-    return winner;
+  }
+  // A strict majority agreeing settles the read: only one value can have one. A member still asking (a provider that sheds
+  // load is asked again, see request) does not hold the answer back for long: once a majority agrees, the rest have
+  // graceMs to join it, so later reads keep as many agreeing members as answer promptly.
+  function agree(members, read, what) {
+    return new Promise((resolve, reject) => {
+      const groups = new Map();
+      let pending = members.length, done = false, grace = null;
+      const leader = () => [...groups.values()].find((g) => g.members.length >= required);
+      const settle = () => {
+        if (done) return;
+        const winner = leader();
+        if (winner && (pending === 0 || grace === "over")) { done = true; clearTimeout(grace); return resolve(winner); }
+        if (pending === 0) { done = true; return reject(new Error(`lease-gas RPC quorum did not agree on ${what}`)); }
+        if (winner && grace === null) grace = setTimeout(() => { grace = "over"; settle(); }, graceMs);
+      };
+      if (!members.length) return settle();
+      members.forEach((member, i) => {
+        let timer;
+        Promise.race([
+          Promise.resolve().then(() => read(member)),
+          new Promise((_, no) => { timer = setTimeout(() => no(new Error("lease-gas read timeout")), timeoutMs); }),
+        ]).then((value) => {
+          if (done) return;
+          const key = keyOf(value);
+          if (!groups.has(key)) groups.set(key, { value, members: [] });
+          groups.get(key).members.push(members[i]);
+        }, () => {}).finally(() => { clearTimeout(timer); pending--; settle(); });
+      });
+    });
   }
   return { peers, required, localFixture, authority, request, agree };
 }
