@@ -56,7 +56,7 @@ test("nothing is claimed for another backend, for a stranger in owner-only scope
   const noLinux = JSON.stringify({ ...JSON.parse(CONFIG), linuxHost: undefined, snp: { measurements: { 2: ["ab".repeat(48)] } } });
   for (const [rows, chain, why] of [
     [[dep(1, { configCid: '{"isolation":{"require":"snp-guest-per-app"}}' })], {}, /requires isolation backend snp-guest-per-app/], [[dep(1, { owner: STRANGER })], {}, /does not serve its owner/],
-    [[dep(1)], { resolveAppRef: async () => ({ config: noLinux }) }, /lists no Linux host launch/], [[dep(1)], { claimableBy: async () => false }, /will not let this host claim/]]) {
+    [[dep(1)], { resolveAppRef: async () => ({ config: noLinux }) }, /lists no Enclave Shield launch for a Linux host/], [[dep(1)], { claimableBy: async () => false }, /will not let this host claim/]]) {
     const w = world(rows, { chain }); await w.leases.tick();
     assert.deepEqual(w.sent, []); assert.match(w.leases.refused.get(rows[0].id).reason, why);
   }

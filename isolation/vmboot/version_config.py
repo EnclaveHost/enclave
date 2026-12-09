@@ -19,8 +19,12 @@ It prints the part of the version config that says what the image is on each pla
   {"runtime": "sev-snp-vm",
    "image":  {"rootHash": ..., "ovmfSha256": ..., "cmdlineSha256": ...},     the last two are the SEV-SNP wrapper's
    "snp":    {"measurements": {"8": "..."}, "vcpuType": "..."},
-   "shield": {"launch": [{"bootDigest": ..., "guestSvn": n}]},
-   "linuxHost": {"launch": [{"launchDigest": ..., "guestSvn": n}]}}
+   "shield": {"launch": [{"bootDigest": ..., "guestSvn": n},          a boot under Hyper-V
+                         {"launchDigest": ..., "guestSvn": n}]}}      a boot under a Linux Shield host
+
+Enclave Shield is one tier whatever system the host runs, so every Shield launch of the image is in the one list; the
+two entries are the two boot forms (the wrappers differ because the two kinds of host start a guest from different
+bytes).
 
 network/snp-vm-app.mjs reads it (snpVmExpectation), and a host of a platform takes the version only if its platform is
 listed. Nothing here publishes anything.
@@ -74,7 +78,8 @@ def config(images, snp=None, ovmf_sha256=None, vcpu_type=None):
         svn = li.get('guestSvn')
         if not HEX64.fullmatch(str(li.get('launchDigest'))) or type(svn) is not int or not 0 <= svn <= 0xffffffff:
             raise ValueError('the Linux host image records no launch identity')
-        out['linuxHost'] = {'launch': [{'launchDigest': li['launchDigest'], 'guestSvn': svn}]}
+        # Enclave Shield is one tier whatever system the host runs: one list, shield.launch, a boot form per entry
+        out.setdefault('shield', {'launch': []})['launch'].append({'launchDigest': li['launchDigest'], 'guestSvn': svn})
     return out
 
 

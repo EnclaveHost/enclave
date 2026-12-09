@@ -91,6 +91,18 @@ test("an app is served on its own fresh report, for its lease and no longer than
   w.keyFp = "f1".repeat(32); w.tick(601_000); assert.equal(w.market.servesUntil(w.row, d), 0, "the verdict lapsed");
 });
 
+test("one list for every Shield host: a version that lists this host's boot in shield.launch is served the same way", async () => {
+  const entry = { launchDigest: LAUNCH.toString("hex"), guestSvn: 2 }, base = { runtime: "sev-snp-vm", image: { rootHash: "ef".repeat(32) } };
+  for (const shield of [{ launch: [entry] }, { launch: [{ bootDigest: "cd".repeat(32), guestSvn: 1 }, entry] }]) {
+    const w = world({ versionConfig: JSON.stringify({ ...base, shield }) }), d = w.dep(1);
+    const r = await w.market.certificate(w.row, d);
+    assert.equal(r.ok, true, r.reason); assert.equal(w.market.served(w.row, [d])[0].launch, LAUNCH.toString("hex"));
+  }
+  // listed in both places: refused, not guessed at
+  const w = world({ versionConfig: JSON.stringify({ ...base, shield: { launch: [entry] }, linuxHost: { launch: [entry] } }) }), d = w.dep(1);
+  assert.match((await w.market.certificate(w.row, d)).reason, /twice/); assert.equal(w.asked, 0);
+});
+
 test("refused: another boot's key, another deployment, another launch, another connection, an SVN below the version's", async () => {
   for (const [set, re] of [[(w) => { w.guestKey = B; }, /another boot/], [(w) => { w.tamper = "deployment"; }, /another deployment/], [(w) => { w.tamper = "launch"; }, /not one the version lists/],
     [(w) => { w.tamper = "tls"; }, /connection and nonce/], [(w) => { w.guestSvn = 1; }, /SVN below/]]) {
@@ -106,7 +118,12 @@ test("refused before the host is asked: options, lease, a version with no Linux 
   w = world(); d = w.dep(1, { runner: OTHER });
   assert.match((await w.market.certificate(w.row, d)).reason, /not leased to this host/); assert.equal(w.asked, 0);
   w = world({ versionConfig: JSON.stringify({ runtime: "sev-snp-vm", image: { rootHash: "ef".repeat(32) }, snp: { measurements: { 2: "ab".repeat(48) } } }) }); d = w.dep(1);
-  assert.match((await w.market.certificate(w.row, d)).reason, /no Linux host launch/); assert.equal(w.asked, 0);
+  assert.match((await w.market.certificate(w.row, d)).reason, /no Enclave Shield launch for a Linux host/); assert.equal(w.asked, 0);
+  // a Shield list that holds only the Hyper-V boot form is no launch for this host either; a malformed one is refused
+  w = world({ versionConfig: JSON.stringify({ runtime: "sev-snp-vm", image: { rootHash: "ef".repeat(32) }, shield: { launch: [{ bootDigest: "cd".repeat(32), guestSvn: 1 }] } }) }); d = w.dep(1);
+  assert.match((await w.market.certificate(w.row, d)).reason, /no Enclave Shield launch for a Linux host/); assert.equal(w.asked, 0);
+  w = world({ versionConfig: JSON.stringify({ runtime: "sev-snp-vm", image: { rootHash: "ef".repeat(32) }, shield: { launch: [{ guestSvn: 1 }] } }) }); d = w.dep(1);
+  assert.match((await w.market.certificate(w.row, d)).reason, /malformed/); assert.equal(w.asked, 0);
   w = world({ approved: false }); d = w.dep(1);
   assert.equal((await w.market.certificate(w.row, d)).ok, false); assert.equal(w.asked, 0);
 });

@@ -11,17 +11,25 @@
 // One image, a launch identity per platform (isolation/vmboot). A whole-VM version names ONE root image
 // (image.rootHash) and, for each platform it may be booted on, what that platform's report says of a boot of it:
 //   snp.measurements     {"<vCPUs>": "<96 hex>" | [..]}   the SEV-SNP launch measurement, per vCPU count
-//   shield.launch        [{bootDigest: "<64 hex>", guestSvn: n, identity?: {signer, productId, moduleId}}]
-//                        the Enclave Shield boot image's launch digest (the paravisor's report calls it the
-//                        measurement), the image's guest SVN, and its signer when the boot image is signed
-// A version lists one platform or both, and a host of a platform takes it only if its platform is listed. The runtime
-// name is the whole-VM runtime's historical one on either platform. The Shield report is judged in shield-vm-app.mjs.
+//   shield.launch        every Enclave Shield launch of the image, in ONE list whatever system the Shield host runs
+//                        (Shield is one tier across host systems). An entry is one of two boot forms:
+//                        {bootDigest: "<64 hex>", guestSvn: n, identity?: {signer, productId, moduleId}}
+//                          a boot under Hyper-V: the boot image's launch digest (the paravisor's report calls it the
+//                          measurement), the image's guest SVN, and its signer when the boot image is signed
+//                        {launchDigest: "<64 hex>", guestSvn: n}
+//                          a boot under a Linux Shield host: the digest of kernel, initrd and command line
+//                        (versions published before 2026-12-08 list the second form in a section of its own,
+//                        linuxHost.launch; that is still read, and a version uses one place, not both)
+// A version lists one platform or both, and a host takes it only if a launch it can boot is listed. The runtime name
+// is the whole-VM runtime's historical one on either platform. A Hyper-V host's report is judged in
+// shield-vm-app.mjs, a Linux Shield host's in linuxhost-vm-app.mjs. Inside this code the two forms stay two lists
+// (an expectation's `shield` and `linuxHost`), so the runtime identity of every published version is unchanged.
 import net from 'node:net';
 import {createHash} from 'node:crypto';
 import {verifyQuote,seedCertChain} from '../relay/snp-verify.mjs';
 import {vcekTable} from '../isolation/m2/judge.mjs';
 import {validImageIdentity} from '../relay/vbs-image-identity.mjs';
-import {validLinuxHostLaunch} from '../relay/linuxhost-report.mjs';
+import {validLinuxHostLaunch,splitShieldLaunch,versionLinuxHostLaunch} from '../relay/linuxhost-report.mjs';
 
 export const SNP_VM_RUNTIME='sev-snp-vm',SNP_VM_FORMAT='sev-snp-vm-v1';
 const HEX64=/^[0-9a-f]{64}$/,HEX96=/^[0-9a-f]{96}$/;
@@ -36,8 +44,8 @@ export function snpVmRuntimeId(measurements){
     throw new Error('whole-VM launch measurements required');
   return createHash('sha256').update('enclave-snp-vm-runtime/1\n'+[...measurements].sort().join('\n')).digest('hex');
 }
-// A version's Enclave Shield launch identities, as its config and an expectation carry them: 1 to 16, each boot digest
-// once, no field this reader does not know.
+// The Hyper-V boot form of a version's Enclave Shield launch identities, as an expectation carries them (`shield`):
+// 1 to 16, each boot digest once, no field this reader does not know.
 export function validShieldLaunch(launch){
   return Array.isArray(launch)&&launch.length>=1&&launch.length<=16&&launch.every(e=>e&&typeof e==='object'&&!Array.isArray(e)&&
     Object.keys(e).every(k=>k==='bootDigest'||k==='guestSvn'||k==='identity')&&typeof e.bootDigest==='string'&&HEX64.test(e.bootDigest)&&
@@ -77,10 +85,14 @@ export function snpVmExpectation(versionConfig){
   if(c?.runtime!==SNP_VM_RUNTIME)return null;
   // a platform section that is present is complete or the version is refused; a version with no Shield section must
   // have the SEV-SNP one, as before
-  const listsShield=c.shield!==undefined,shield=listsShield?c.shield?.launch:undefined;
-  const listsLinux=c.linuxHost!==undefined,linuxHost=listsLinux?c.linuxHost?.launch:undefined,snp=c.snp!==undefined||(!listsShield&&!listsLinux);
-  if(listsLinux&&(!c.linuxHost||typeof c.linuxHost!=='object'||Array.isArray(c.linuxHost)||Object.keys(c.linuxHost).join()!=='launch'||!validLinuxHostLaunch(linuxHost)))throw new Error('the version must publish its Linux host launch identities (1 to 16 launch digests, each with a guest SVN)');
-  if(listsShield&&(!c.shield||typeof c.shield!=='object'||Array.isArray(c.shield)||Object.keys(c.shield).join()!=='launch'||!validShieldLaunch(shield)))throw new Error('the version must publish its Enclave Shield launch identities (1 to 16 boot digests, each with a guest SVN)');
+  // shield.launch is ONE list for every Shield host; its two boot forms are told apart here and nowhere else
+  const listsShield=c.shield!==undefined,listsLinuxSection=c.linuxHost!==undefined,snp=c.snp!==undefined||(!listsShield&&!listsLinuxSection);
+  const SHIELD_ERR='the version must publish its Enclave Shield launch identities (1 to 16 launches: a boot digest or a launch digest, each with a guest SVN)';
+  const parts=listsShield?(c.shield&&typeof c.shield==='object'&&!Array.isArray(c.shield)&&Object.keys(c.shield).join()==='launch'?splitShieldLaunch(c.shield.launch):null):undefined;
+  if(listsShield&&!parts)throw new Error(SHIELD_ERR);
+  const shield=parts?.hyperv.length?parts.hyperv:undefined;
+  if(shield&&!validShieldLaunch(shield))throw new Error(SHIELD_ERR);
+  const linuxHost=versionLinuxHostLaunch(c);   // the Linux entries of that list, or the older linuxHost section; throws when malformed
   const published=c.snp?.measurements,keys=published&&typeof published==='object'&&!Array.isArray(published)?Object.keys(published):[];
   if(snp&&(!keys.length||keys.length>16||keys.some(k=>!/^[1-9]\d{0,2}$/.test(k))))throw new Error('the version must publish its launch measurements by vCPU count (1 to 16 sizes)');
   const measurements=keys.flatMap(k=>[].concat(published[k])).map(m=>String(m).toLowerCase()).sort(),appSha256=String(c.image?.rootHash||'').toLowerCase();

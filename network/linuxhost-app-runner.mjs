@@ -3,11 +3,11 @@
 // read the ledger, claim anything or publish a route.
 //
 //   the version   a whole-VM version's config (snpVmExpectation): image {rootHash, cmdlineSha256, manifest} and
-//                 linuxHost.launch, the launch digests the publisher says are boots of this image.
+//                 the Linux entries of shield.launch, the launch digests the publisher says are boots of this image.
 //   fetch         rpc/snp/image-fetch.mjs, by content address: a gateway can refuse or stall, it cannot substitute.
 //   the check     the launch digest of what was fetched (kernel, initrd, the manifest's command line) must be one the
 //                 version lists, BEFORE anything starts. The host service hashes what it boots again and the digest it
-//                 answers with must be the same one. A version that lists no Linux host launch is never started.
+//                 answers with must be the same one. A version that lists no Shield launch for a Linux host is never started.
 //   the launch    the files are handed to the host service (hostd.mjs) by name; only it starts guests.
 //   admission     probeGuest over the guest's own front with linuxHostVm: the report must verify under the key of this
 //                 boot (LinuxHostProof), for this deployment and a launch the version lists. The front's key has no
@@ -32,7 +32,7 @@ export const guestNameFor = (deploymentId) => 'a' + String(deploymentId).slice(2
 export function linuxHostPlan(versionConfig) {
   const expected = snpVmExpectation(versionConfig);
   if (!expected) throw new Error('the version is not a whole-VM app');
-  if (!expected.linuxHost) throw new Error('the version lists no Linux host launch');
+  if (!expected.linuxHost) throw new Error('the version lists no Enclave Shield launch for a Linux host');
   const image = JSON.parse(versionConfig).image;
   if (!image?.manifest) throw new Error('the version names no image manifest to fetch');
   return { expected, image };

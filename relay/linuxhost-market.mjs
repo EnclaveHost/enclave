@@ -23,7 +23,7 @@
 // leaves the last verdict to expire on its own; any other revokes it.
 import { randomBytes, createHash } from "node:crypto";
 import { CATALOG_REF_RE, versionRefusal } from "./measurement-predict.mjs";
-import { judgeLinuxHostLaunchReport, validLinuxHostLaunch } from "./linuxhost-report.mjs";
+import { judgeLinuxHostLaunchReport, versionLinuxHostLaunch } from "./linuxhost-report.mjs";
 
 export const LINUXHOST_MARKET_BACKEND = "linux-host-vm";
 const TTL_MS = 10 * 60_000, REFRESH_MS = 4 * 60_000;
@@ -78,14 +78,14 @@ export function createLinuxHostMarket({ hub, enabled = false, confirmRow, readCa
     const c = await readCatalog(ref[1].toLowerCase(), Number(ref[2]));
     const refusal = versionRefusal(c && c.app, c && c.version, false);
     if (refusal) throw new Error(refusal);
-    // the version's own list (the same reading as network/snp-vm-app.mjs snpVmExpectation: a whole-VM version whose
-    // linuxHost section is exactly { launch } and well formed)
+    // the version's own list (the same reading as network/snp-vm-app.mjs snpVmExpectation)
     let cfg; try { cfg = JSON.parse(String(c.version.config ?? "")); } catch { cfg = null; }
     if (!cfg || cfg.runtime !== "sev-snp-vm") throw new Error("the version is not a whole-VM app");
-    const lh = cfg.linuxHost;
-    if (lh === undefined) throw new Error("the version lists no Linux host launch");
-    if (!lh || typeof lh !== "object" || Array.isArray(lh) || Object.keys(lh).join() !== "launch" || !validLinuxHostLaunch(lh.launch)) throw new Error("the version's Linux host launch list is malformed");
-    return lh.launch;
+    // one list for every Shield host, shield.launch; the Linux entries are this lane's (versionLinuxHostLaunch also
+    // reads the older separate linuxHost section)
+    const launch = versionLinuxHostLaunch(cfg);
+    if (launch === undefined) throw new Error("the version lists no Enclave Shield launch for a Linux host");
+    return launch;
   }
   async function admit(row, candidate, csrSpkiSha256) {
     if (!eligible(row)) return { ok: false, reason: "not an admitted Linux Shield market host" };

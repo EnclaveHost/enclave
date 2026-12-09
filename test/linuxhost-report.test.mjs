@@ -69,8 +69,19 @@ test("a version may list a Linux host launch: the expectation carries it and the
   assert.notEqual(wholeVmRuntimeId({ linuxHost: [{ ...launch[0], guestSvn: 4 }] }), alone.runtimeId, "the SVN is part of the identity");
   for (const bad of [{ linuxHost: {} }, { linuxHost: { launch: [] } }, { linuxHost: { launch, extra: 1 } }, { linuxHost: { launch: [{ launchDigest: "x", guestSvn: 0 }] } }])
     assert.throws(() => snpVmExpectation(cfg(bad)), /Linux host launch/);
+  // ONE list for every Shield host: the same launches written as entries of shield.launch read as the same
+  // expectation, with the same runtime id, as the older separate section
+  const one = snpVmExpectation(cfg({ shield: { launch } })), mixed = snpVmExpectation(cfg({ snp: { measurements: { 8: M } }, shield: { launch: [...S, ...launch] } }));
+  assert.deepEqual(one, alone); assert.deepEqual(mixed, all);
+  assert.deepEqual(snpVmExpectation(cfg({ snp: { measurements: { 8: M } }, shield: { launch: [...launch, ...S] } })), all, "the order of the two boot forms does not matter");
+  assert.equal(one.shield, undefined, "a version with Linux boots only lists no Hyper-V boot");
+  assert.throws(() => snpVmExpectation(cfg({ shield: { launch }, linuxHost: { launch } })), /twice/);
+  for (const bad of [{ shield: { launch: [{ guestSvn: 1 }] } }, { shield: { launch: [{ ...launch[0], bootDigest: "cd".repeat(32) }] } }, { shield: { launch: [{ ...launch[0], extra: 1 }] } },
+    { shield: { launch: [launch[0], launch[0]] } }, { shield: { launch: [...S, { launchDigest: "x", guestSvn: 0 }] } }, { shield: { launch: [] } }, { shield: { launch, extra: 1 } }])
+    assert.throws(() => snpVmExpectation(cfg(bad)), /Enclave Shield launch/);
   // the document judged against the expectation, as the other platforms' are
   assert.equal(judge(doc(report()), { launch: undefined, expected: alone }).ok, true);
+  assert.equal(judge(doc(report()), { launch: undefined, expected: one }).ok, true);
   assert.match(judge(doc(report()), { launch: undefined, expected: { ...alone, runtimeId: "00".repeat(32) } }).reason, /not the expected runtime/);
   assert.match(judge(doc(report()), { launch: undefined, expected: snpVmExpectation(cfg({ snp: { measurements: { 8: M } } })) }).reason, /no Linux host launch/);
 });
