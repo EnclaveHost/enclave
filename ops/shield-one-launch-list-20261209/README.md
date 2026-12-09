@@ -85,3 +85,17 @@ response asks for the browser prompt.
 - 10:38:09Z started on the NucBox. Live: a browser opening /vnc.html is sent to /signin; a wrong password gets 401 with
   "That password is not right"; the right one gets a session; /vnc.html 200, / goes to the desktop with autoconnect,
   the noVNC websocket upgrades, Sunshine's serverinfo answers by name.
+
+## KVM Box 0.10.2: the sign-in form works from a browser (2026-12-09 10:58Z)
+
+0.10.1's page sent `Referrer-Policy: no-referrer`, under which a browser posts a form with `Origin: null`, and the
+gateway refuses any origin but the site's own: every sign-in from a browser answered "Origin refused". The scripted
+checks had sent the site's origin themselves and missed it. enclave-apps `84ef253` (committed in the build checkout,
+not pushed) sends `same-origin`; a null origin is still refused, and the test and the rehearsal's sign-in check now
+derive the origin from the page's policy as a browser does (that check fails on 0.10.1 and passes on 0.10.2).
+
+- Image root fb3c5dd3…, launch d81ddbde… at SVN 1; manifest bafkreigsm7ca…, same download host.
+- Owner transactions: publishVersion 0.10.2 (index 5) 0x0cea376b…, setAppRef 0x6375d403….
+- 10:58:23Z started on the NucBox. Live, with requests shaped like the browser's: policy same-origin, a wrong password
+  answered on the page (401), the right one a session and /vnc.html 200, Origin: null refused (403).
+- Not done: the form in a real browser. The session's built-in browser was not allowed to open the site.
