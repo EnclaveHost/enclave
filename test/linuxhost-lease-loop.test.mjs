@@ -151,3 +151,36 @@ test("Shield is one tier: a deployment that names no backend, or names Shield's 
     assert.deepEqual(w.sent, [["claim", d.id]], configCid);
   }
 });
+
+// 2026-12-09, the NucBox: the ledger pass stopped after one round and nothing was claimed until the host restarted. A
+// pass waits for its steps and the next pass waits for the last one, so every step is bounded.
+const never = () => new Promise(() => {});
+test("a catalog read that never answers costs its deployment the pass, not every later pass", async () => {
+  const stuck = dep(1), ok = dep(2), w = world([stuck, ok], { chain: { resolveAppRef: async (ref) => (ref.endsWith("/9") ? never() : { config: CONFIG }) }, opts: { stepMs: 20, slots: 2 } });
+  stuck.appRef = "catalog://0x" + "cc".repeat(32) + "/9";
+  const logs = []; w.leases.log = (m) => logs.push(m);
+  await w.leases.tick();
+  assert.deepEqual(w.sent, [["claim", ok.id]]);
+  assert.ok(logs.some((m) => m.startsWith(stuck.id.slice(0, 10)) && /the catalog did not answer within/.test(m)), logs.join("\n"));
+  assert.equal(w.leases.busy, false);
+});
+
+test("a ledger read that never answers ends the pass with a reason, and the next pass runs", async () => {
+  let hang = true; const d = dep(1);
+  const w = world([d], { chain: { allDeployments: async () => (hang ? never() : [d]) }, opts: { stepMs: 20 } });
+  await assert.rejects(w.leases.tick(), /the ledger did not answer within/);
+  assert.equal(w.leases.busy, false);
+  hang = false; await w.leases.tick();
+  assert.deepEqual(w.sent, [["claim", d.id]]);
+});
+
+test("a renewal or a guest's start that never returns does not hold the passes", async () => {
+  const d = dep(1), w = world([d], { chain: { renewDeployment: async () => never() }, opts: { stepMs: 20, sendMs: 20 } });
+  const logs = []; w.leases.log = (m) => logs.push(m);
+  await w.leases.tick(); w.tick(500_000);
+  await w.leases.renewDue();
+  assert.ok(logs.some((m) => /renewal failed: the renewal did not answer within/.test(m)), logs.join("\n"));
+  const s = world([dep(2)], { run: async () => never(), opts: { stepMs: 20, startMs: 20 } });
+  await s.leases.tick();
+  assert.deepEqual(s.sent.map((x) => x[0]), ["claim", "release"]);   // never left holding a lease for a guest that did not start
+});
