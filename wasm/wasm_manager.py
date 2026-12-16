@@ -1255,6 +1255,122 @@ def _split_family(gguf):
     return parts if count >= 1 and all(x.is_file() for x in parts) else None
 
 
+# Tensors llama.cpp keeps on the HOST even when every layer is offloaded: the
+# ones its architectures mark for on-demand reading, which the engine leaves in
+# the file (or, with nnLazyMode "off", reads into the process) and serves rows
+# from as tokens need them. Today that is one tensor, and only when it is over
+# llama's 4 GiB threshold; a smaller one is uploaded with the rest.
+_GGUF_HOST_TENSORS = ("per_layer_token_embd.weight",)
+_GGUF_HOST_TENSOR_MIN = 4 << 30
+_GGUF_SCALAR_SIZE = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_HOST_CACHE: dict = {}
+
+
+def _gguf_tensor_spans(path) -> dict:
+    """{tensor name: bytes} of one GGUF file, from its header alone. A tensor's
+    size is the distance to the next tensor's offset (the last one runs to the
+    end of the file), so no knowledge of quantization formats is needed.
+    Raises ValueError/OSError on anything that is not a well-formed GGUF v2/v3
+    header - the caller treats that as "nothing known", never as zero-cost."""
+    import struct
+    with open(path, "rb") as f:
+        def rd(fmt):
+            n = struct.calcsize(fmt)
+            b = f.read(n)
+            if len(b) != n:
+                raise ValueError("truncated gguf header")
+            return struct.unpack(fmt, b)
+        def rd_str():
+            (n,) = rd("<Q")
+            if n > (1 << 24):
+                raise ValueError("implausible gguf string")
+            b = f.read(n)
+            if len(b) != n:
+                raise ValueError("truncated gguf string")
+            return b
+        def skip_value(t, depth=0):
+            if t in _GGUF_SCALAR_SIZE:
+                f.seek(_GGUF_SCALAR_SIZE[t], 1)
+            elif t == 8:
+                rd_str()
+            elif t == 9 and depth < 4:
+                (et,) = rd("<I")
+                (cnt,) = rd("<Q")
+                if cnt > (1 << 28):
+                    raise ValueError("implausible gguf array")
+                if et in _GGUF_SCALAR_SIZE:
+                    f.seek(_GGUF_SCALAR_SIZE[et] * cnt, 1)
+                else:
+                    for _ in range(cnt):
+                        skip_value(et, depth + 1)
+            else:
+                raise ValueError("unknown gguf value type")
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a gguf file")
+        (version,) = rd("<I")
+        if version not in (2, 3):
+            raise ValueError("unsupported gguf version")
+        n_tensors, n_kv = rd("<QQ")
+        if n_tensors > (1 << 20) or n_kv > (1 << 20):
+            raise ValueError("implausible gguf counts")
+        align = 32
+        for _ in range(n_kv):
+            key = rd_str()
+            (t,) = rd("<I")
+            if key == b"general.alignment" and t == 4:
+                (align,) = rd("<I")
+            else:
+                skip_value(t)
+        if align <= 0 or align > (1 << 20):
+            raise ValueError("implausible gguf alignment")
+        infos = []
+        for _ in range(n_tensors):
+            name = rd_str().decode("utf-8", "replace")
+            (nd,) = rd("<I")
+            if nd > 8:
+                raise ValueError("implausible gguf tensor rank")
+            f.seek(8 * nd + 4, 1)
+            (off,) = rd("<Q")
+            infos.append((off, name))
+        data0 = (f.tell() + align - 1) // align * align
+        size = os.fstat(f.fileno()).st_size
+    if data0 > size:
+        raise ValueError("gguf header past the end of the file")
+    infos.sort()
+    out = {}
+    for i, (off, name) in enumerate(infos):
+        end = infos[i + 1][0] if i + 1 < len(infos) else size - data0
+        if end < off:
+            raise ValueError("gguf tensor offsets out of order")
+        out[name] = end - off
+    return out
+
+
+def _gguf_host_bytes(gguf) -> int:
+    """Bytes of `gguf` (every part of its split family) that stay in HOST memory
+    for a tenant whose layers are all on the card. Counted in the RAM ledger
+    for GPU tenants: they are file-backed pages or, with nnLazyMode "off",
+    anonymous memory - either way RAM this tenant needs resident to decode at
+    speed and nobody else can have. 0 when the model has none, and 0 (logged)
+    when a header cannot be read: an unreadable file is not a reason to refuse
+    a launch the engine may still manage, but it is said out loud."""
+    gguf = pathlib.Path(gguf)
+    parts = _split_family(gguf) or [gguf]
+    total = 0
+    for part in parts:
+        try:
+            st = part.stat()
+            key = (str(part), st.st_size, st.st_mtime_ns)
+            if key not in _GGUF_HOST_CACHE:
+                spans = _gguf_tensor_spans(part)
+                _GGUF_HOST_CACHE[key] = sum(n for name, n in spans.items()
+                                            if name in _GGUF_HOST_TENSORS and n > _GGUF_HOST_TENSOR_MIN)
+            total += _GGUF_HOST_CACHE[key]
+        except (OSError, ValueError) as e:
+            print(f"[nn-graph] {part.name}: cannot read the gguf header for host-memory accounting ({e})", flush=True)
+    return total
+
+
 def _onnx_volume(host_path) -> bool:
     """True when the volume carries ONNX graphs the wasmtime toolchain can
     preload (-S nn-graph=onnx::<dir> registers EVERY *.onnx up to 3 levels
@@ -4704,6 +4820,7 @@ def _build_cmd(pspec, wasm, serve_port: int, mem_bytes: int, port_map=None, fsdi
         # (accumulating across models) instead of per-session windows.
         vol_args += ["--env", "ENCLAVE_GGML_POOLED=1"]
         vram_stages = []  # (bytes, name, kind, stage)
+        host_side = {}    # ggml volume -> bytes the engine keeps in host memory (_gguf_host_bytes)
         emitted = []      # volume names whose graphs went on the cmdline, in order
         skipped = {}      # volume -> why it did NOT preload
         stages = {}       # volume -> "kind::stagedir" as the -S flag spells it
@@ -4744,6 +4861,7 @@ def _build_cmd(pspec, wasm, serve_port: int, mem_bytes: int, port_map=None, fsdi
                 stage = _stage_nn_graph(name, gguf)
                 if stage:
                     vram_stages.append((_staged_bytes(stage), name, "ggml", stage))
+                    host_side[name] = _gguf_host_bytes(gguf)
                 else:
                     skipped[name] = "staging failed"
                 continue
@@ -4841,7 +4959,14 @@ def _build_cmd(pspec, wasm, serve_port: int, mem_bytes: int, port_map=None, fsdi
             # A shielded box reaches this the same way a CPU one does: its
             # manager is told NODE_HAS_GPU=0, so gpu_tenant is false and its
             # weights - which really are mmap'd in the CVM - are counted.
-            nn_report["residentBytes"] = 0 if gpu_tenant else resident
+            # ...except what the engine keeps on the HOST whatever is offloaded
+            # (_gguf_host_bytes: Qwen4-35B's 10.7 GiB per-layer embedding table,
+            # read on the host for every token). That is this tenant's RAM in
+            # either loading mode - page cache it needs resident, or with
+            # nnLazyMode "off" its own anonymous memory - and until this term a
+            # GPU tenant serving such a model was charged nothing for it.
+            host_resident = sum(host_side.get(n, 0) for n in emitted)
+            nn_report["residentBytes"] = host_resident if gpu_tenant else resident
     # enclave transparent egress (phase 2): `-S egress=<host>:<port>` makes the
     # patched wasmtime funnel ALL guest outbound through the loopback SOCKS front
     # (credential in $ENCLAVE_EGRESS_CRED, set host-side by _spawn_and_wait), so an

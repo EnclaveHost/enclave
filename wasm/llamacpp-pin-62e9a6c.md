@@ -259,8 +259,20 @@ Found on the way, and open:
 
   "off" costs 10.8 GiB of resident memory and about 10 s of load. It does not raise any
   limit: a deployment that sets it has to have bought the room. Not looked at: what the
-  CVM's page cache and the dm-verity model volume do to either number, and whether the
-  platform should charge for the table by default for this model.
+  CVM's page cache and the dm-verity model volume do to either number.
+
+  The RAM ledger now charges for it. `_rec_ram_mb` counted a tenant's preloaded weights
+  against node RAM only when the tenant had no GPU ("on a GPU node they land in VRAM"),
+  which is not true of this table: it stays in host memory in either loading mode. The
+  launch plan now reads the GGUF header (`_gguf_host_bytes`, every part of a split family)
+  and puts the bytes of an on-demand tensor over llama's 4 GiB threshold into a GPU
+  tenant's `nnResidentMb`: 10.73 GiB for Qwen4-35B Q4_K_M, 20.27 GiB for its Q8_0 file, 0
+  for the 27B and 0.8B models. It is charged in BOTH modes, by the ledger's own rule that
+  page cache a tenant needs resident is not free capacity. Limits of this: the tensor list
+  is one name (`per_layer_token_embd.weight`), not read from the engine; the VRAM budget
+  still counts the whole file, table included, so such a model is charged the table twice
+  (once in each ledger) - conservative, not corrected; and `test/nn-host-tensor-ram.test.py`
+  and `test/nn-draft-model.test.py` are not run by any workflow yet.
 - Not run: the wasmtime host itself with this shim (no tarball exists), a prompt longer
   than one micro-batch through the host's chunked feed, more than one sequence, vision
   rows, and DFlash2 through the shim together with the shielded backend (the two were
