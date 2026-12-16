@@ -200,7 +200,7 @@ draft), Qwen4-35B-A3B Q4_K_M and the q8 DFlash2 draft, k = 3, four prompts of 12
 
 | | drafts accepted | tok/s (plain -> speculative) |
 |---|---|---|
-| shim, V100 (`GGML_CUDA_GRAPH_PTR_UPDATE=0`) | 272 / 717 = 37.9% | 78 -> 98, 90, 133, 96 |
+| shim, V100 | 272 / 717 = 37.9% | 78 -> 98, 90, 133, 96 |
 | shim, V100, prefill returning only the last logits row | 272 / 717 = 37.9% | 78 -> 98, 89, 129, 95 |
 | shim, CPU (16 threads) | 281 / 696 = 40.4% | 21.5 -> 24.9, 23.0, 33.1, 22.7 |
 | the engine's own DFlash2 path (`llama-server` built from this tree, CPU) | 270 / 699 = 38.6% | - |
@@ -212,13 +212,17 @@ to plain decoding, so the round (rewind included) is lossless there; the GPU run
 4-row step against four 1-row steps that `bench-spec` documents.
 
 Found on the way, and open:
-- **`llamacpp-cuda-graph-ptr-update.patch` makes every verify pass re-capture its CUDA
-  graph here**: 390 ms per verify instead of 18 ms. Any one of
-  `GGML_CUDA_GRAPH_PTR_UPDATE=0`, `LLAMA_GRAPH_SLOT_ALT=0` or `GGML_CUDA_DISABLE_GRAPHS=1`
-  removes it. The patch was written for CVMs, where a capture was cheaper than thousands of
-  launches; on this card, with this model, at this pin it is a 20x loss by default. Not
-  investigated further (whether the update fails and re-instantiates was not checked). The
-  numbers above set the switch off.
+- (withdrawn) An earlier version of this note said `llamacpp-cuda-graph-ptr-update.patch`
+  made every verify pass re-capture its CUDA graph, 390 ms against 18 ms. That was wrong.
+  Traced per graph: in steady state nothing is re-captured, a verify graph replays in
+  16.7 ms with the patch on. The slow passes were the FIRST run of a prompt: Qwen4-35B
+  reads its per-layer embedding table (the 10.7 GB second GGUF part) on the host for every
+  token, and rows not in the page cache come from disk. A prompt in another language:
+  first run 139 ms per verify and 90 ms per plain token, second run 17.6 and 12.9, with
+  the patch on both times; the three "switch it off and it is fast" runs were simply later
+  runs. The patch is fine here and no switch is needed. What IS real is the cold table: a
+  deployment has to hold that table in memory (the local launcher notes the same, and
+  cannot mlock it), or first tokens are slow.
 - The fork that `llamacpp-qwen4-v100-fast.patch` comes from accepts 49.8% of drafts on the
   same four prompts (303 / 608) where this tree accepts 38.6%. Something in that patch
   raises acceptance by eleven points; it is not identified and not in this branch.
