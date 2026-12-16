@@ -865,15 +865,267 @@ struct ell_mtp {
     int32_t *verify_cap;
     struct llama_batch batch; /* token+embd batch, token side malloc'd (see init) */
     int32_t batch_cap;
+    struct ell_dflash *df;    /* set: this handle drafts with a DFlash2 model, see below */
 };
 
+/* ---- DFlash2 drafting behind the same verbs --------------------------------
+ *
+ * A DFlash2 draft is a SEPARATE small model (its own GGUF) that reads the
+ * target's hidden states at a few layers and denoises a block
+ * [id_last, <mask> x k] into k proposals in ONE pass, a selector lattice
+ * choosing among the top candidates of each position. Qwen4-35B-A3B has no MTP
+ * head; this is what drafts for it.
+ *
+ * It rides the MTP entry points so that nothing above the shim changes: the
+ * wasi-nn host and the guest keep their "mtp" verbs and their bookkeeping.
+ *   ell_mtp_available   also true when ENCLAVE_GGML_DFLASH2 names a draft GGUF
+ *                       (the deployment's statement that it belongs to the
+ *                       model served; ell_mtp_new checks what can be checked).
+ *   ell_mtp_new         a model with a trained head still gets its head. One
+ *                       without loads the draft model, creates its context
+ *                       paired with the target (ctx_other) and turns on the
+ *                       extraction of the target layers' inputs the draft
+ *                       was trained on.
+ *   ell_mtp_harvest     copies those layer inputs for the rows of the decode
+ *                       just made: row r belongs to input token r.
+ *   ell_mtp_observe     injects rows 0..n-1 into the draft's KV at positions
+ *                       pos0..pos0+n-1: the same pairing the head uses (the
+ *                       observed tokens ARE the inputs of the harvested
+ *                       decode). The token ids are not needed.
+ *   ell_mtp_draft       decodes the block at n_past.., walks the lattice, and
+ *                       removes the block from the KV again. p_min is the
+ *                       selector's softmax at its choice.
+ * ENCLAVE_GGML_DFLASH2_NGL: layers of the draft model on the GPU (default 0:
+ * the draft computes in the enclave; with the shielded backend loaded that is
+ * the only place it may run, its tensors have no calibration). */
+struct ell_dflash {
+    struct llama_model *dmodel;
+    struct llama_context *dctx;
+    const int32_t *layer_ids;
+    uint32_t n_layers;
+    int32_t n_embd_tgt, n_embd_enc, n_embd_dec;
+    int32_t block, top_k, n_seq, swa_bound, n_ubatch;
+    llama_token mask;
+    float **feat;        /* per seq: [rows][n_embd_enc] harvested layer inputs */
+    int32_t *feat_rows;
+    int32_t *feat_cap;
+    struct llama_batch_ext *b;
+};
+
+static const char *ell_dflash_path(void) {
+    const char *p = getenv("ENCLAVE_GGML_DFLASH2");
+    return (p && *p) ? p : NULL;
+}
+
+static void ell_dflash_free(struct ell_dflash *d) {
+    if (!d) { return; }
+    if (d->b) { llama_batch_ext_free(d->b); }
+    if (d->dctx) { llama_free(d->dctx); }
+    if (d->dmodel) { llama_model_free(d->dmodel); }
+    if (d->feat) { for (int32_t s = 0; s < d->n_seq; s++) { free(d->feat[s]); } }
+    free(d->feat);
+    free(d->feat_rows);
+    free(d->feat_cap);
+    free(d);
+}
+
+static struct ell_dflash *ell_dflash_new(struct llama_model *lm, struct llama_context *tgt,
+                                         uint32_t n_ctx, uint32_t n_batch, uint32_t n_seq_max,
+                                         int32_t type_k, int32_t type_v, int32_t flash_attn) {
+    const char *path = ell_dflash_path();
+    if (!path || !tgt) { return NULL; }
+    struct ell_dflash *d = calloc(1, sizeof(*d));
+    if (!d) { return NULL; }
+    struct llama_model_params mp = llama_model_default_params();
+    const char *ngl = getenv("ENCLAVE_GGML_DFLASH2_NGL");
+    mp.n_gpu_layers = (ngl && *ngl) ? atoi(ngl) : 0;
+    d->dmodel = llama_model_load_from_file(path, mp);
+    if (!d->dmodel) { ell_dflash_free(d); return NULL; }
+    d->n_layers  = llama_model_target_layer_ids_n(d->dmodel);
+    d->layer_ids = llama_model_target_layer_ids(d->dmodel);
+    d->top_k     = llama_model_dflash_selector_top_k(d->dmodel);
+    d->n_embd_tgt = llama_model_n_embd(lm);
+    d->n_embd_dec = llama_model_n_embd(d->dmodel);
+    d->n_embd_enc = (int32_t)d->n_layers * d->n_embd_tgt;
+    /* what can be checked: it is a DFlash2 draft, and every layer it reads exists in this target */
+    int ok = d->n_layers > 0 && d->layer_ids && d->top_k > 0 && d->n_embd_dec > 0;
+    for (uint32_t k = 0; ok && k < d->n_layers; k++) {
+        ok = d->layer_ids[k] >= 0 && d->layer_ids[k] <= llama_model_n_layer(lm);
+    }
+    if (!ok) { ell_dflash_free(d); return NULL; }
+    char buf[32] = {0};
+    d->block = 16;
+    if (llama_model_meta_val_str(d->dmodel, "dflash.block_size", buf, sizeof(buf)) >= 0) {
+        d->block = atoi(buf);
+    }
+    if (d->block < 2) { ell_dflash_free(d); return NULL; }
+    int causal = 0;
+    if (llama_model_meta_val_str(d->dmodel, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
+        causal = strcmp(buf, "true") == 0;
+    }
+    d->mask = llama_vocab_mask(llama_model_get_vocab(d->dmodel));
+
+    struct llama_context_params p = llama_context_default_params();
+    p.n_threads = ell_n_threads();
+    p.n_threads_batch = ell_n_threads_batch();
+    p.n_ctx = n_ctx;
+    if (n_batch) { p.n_batch = n_batch; }
+    if (n_seq_max) { p.n_seq_max = n_seq_max; }
+    p.kv_unified = true;
+    p.type_k = ell_ggml_kv_type(type_k);
+    p.type_v = ell_ggml_kv_type(type_v);
+    switch (flash_attn) {
+        case ELL_FA_ENABLED:  p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;  break;
+        case ELL_FA_DISABLED: p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; break;
+        default:              p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;     break;
+    }
+    p.ctx_other = tgt;
+    d->dctx = llama_init_from_model(d->dmodel, p);
+    if (!d->dctx) { ell_dflash_free(d); return NULL; }
+    d->n_seq    = (int32_t)(n_seq_max ? n_seq_max : 1);
+    d->n_ubatch = (int32_t)llama_n_ubatch(d->dctx);
+    d->feat      = calloc((size_t)d->n_seq, sizeof(float *));
+    d->feat_rows = calloc((size_t)d->n_seq, sizeof(int32_t));
+    d->feat_cap  = calloc((size_t)d->n_seq, sizeof(int32_t));
+    d->b = llama_batch_ext_init(d->dctx);
+    if (!d->feat || !d->feat_rows || !d->feat_cap || !d->b) { ell_dflash_free(d); return NULL; }
+
+    for (uint32_t k = 0; k < d->n_layers; k++) {
+        llama_set_embeddings_layer_inp(tgt, (uint32_t)d->layer_ids[k], true);
+    }
+    /* the selector lattice comes back in h_nextn, for every row of the block */
+    llama_set_embeddings_nextn(d->dctx, true, false);
+    llama_set_causal_attn(d->dctx, causal);
+    /* a windowed draft cache (SWA bounded replay) only ever holds the last positions */
+    const int32_t n_swa = llama_model_n_swa(d->dmodel);
+    if (n_swa > 1 && llama_model_meta_val_str(d->dmodel, "dflash.hyper_connection.count", NULL, 0) >= 0) {
+        d->swa_bound = n_swa - 1 + (int32_t)llama_n_rs_seq(tgt);
+    }
+    return d;
+}
+
+static void ell_dflash_harvest(struct ell_dflash *d, struct llama_context *tgt, int32_t seq, int32_t n_rows) {
+    if (seq < 0 || seq >= d->n_seq || n_rows <= 0) { return; }
+    const size_t enc = (size_t)d->n_embd_enc, row = (size_t)d->n_embd_tgt;
+    if (d->feat_cap[seq] < n_rows) {
+        float *nf = realloc(d->feat[seq], (size_t)n_rows * enc * sizeof(float));
+        if (!nf) { d->feat_rows[seq] = 0; return; }
+        d->feat[seq] = nf;
+        d->feat_cap[seq] = n_rows;
+    }
+    for (uint32_t k = 0; k < d->n_layers; k++) {
+        const float *layer = llama_get_embeddings_layer_inp(tgt, (uint32_t)d->layer_ids[k]);
+        if (!layer) { d->feat_rows[seq] = 0; return; }
+        for (int32_t i = 0; i < n_rows; i++) {
+            memcpy(d->feat[seq] + (size_t)i * enc + (size_t)k * row, layer + (size_t)i * row, row * sizeof(float));
+        }
+    }
+    d->feat_rows[seq] = n_rows;
+}
+
+static int32_t ell_dflash_observe(struct ell_dflash *d, int32_t seq, int32_t pos0, int32_t n) {
+    if (seq < 0 || seq >= d->n_seq || n <= 0 || pos0 < 0) { return -1; }
+    if (d->feat_rows[seq] < n) { return -1; }
+    llama_memory_t mem = llama_get_memory(d->dctx);
+    /* drop anything at/after pos0: a block that was not cleaned up, or rows of a rejected draft */
+    llama_memory_seq_rm(mem, seq, pos0, -1);
+    int32_t start = 0;
+    if (d->swa_bound > 0) {
+        const int32_t pos_max = pos0 + n - 1;
+        start = n;
+        while (start > 0 && pos_max - (pos0 + start - 1) < d->swa_bound) { start--; }
+        if (start > 0) {
+            const llama_pos p_last = llama_memory_seq_pos_max(mem, seq);
+            if (p_last >= 0 && pos0 + start != p_last + 1) {
+                llama_memory_seq_rm(mem, seq, -1, -1);
+            }
+        }
+    }
+    const size_t enc = (size_t)d->n_embd_enc;
+    for (int32_t off = start; off < n; off += d->n_ubatch) {
+        const int32_t n_chunk = (n - off) < d->n_ubatch ? (n - off) : d->n_ubatch;
+        llama_batch_ext_clear(d->b);
+        for (int32_t i = 0; i < n_chunk; i++) {
+            struct llama_embd e = { d->feat[seq] + (size_t)(off + i) * enc, 1, enc };
+            const int32_t idx = llama_batch_ext_add_embd(d->b, seq, e);
+            if (idx < 0) { return -1; }
+            const llama_pos p = pos0 + off + i;
+            const llama_pos pos[4] = { p, p, p, 0 };
+            llama_batch_ext_set_pos(d->b, idx, pos);
+            llama_batch_ext_set_output_logits(d->b, idx, false);
+        }
+        const int32_t rc = llama_process(d->dctx, LLAMA_PROCESS_TYPE_DECODE, d->b);
+        if (rc != 0) { return rc; }
+    }
+    return 0;
+}
+
+static int32_t ell_dflash_draft(struct ell_dflash *d, int32_t seq, int32_t id_last, int32_t n_past,
+                                int32_t k, float p_min, int32_t *tokens_out) {
+    if (seq < 0 || seq >= d->n_seq || k <= 0 || n_past < 0) { return 0; }
+    if (k > d->block - 1) { k = d->block - 1; }
+    llama_memory_t mem = llama_get_memory(d->dctx);
+    llama_memory_seq_rm(mem, seq, n_past, -1);
+    llama_batch_ext_clear(d->b);
+    for (int32_t i = 0; i <= k; i++) {
+        const int32_t idx = llama_batch_ext_add_token(d->b, seq, i == 0 ? id_last : d->mask);
+        if (idx < 0) { return 0; }
+        const llama_pos p = n_past + i;
+        llama_batch_ext_set_pos(d->b, idx, &p);
+        llama_batch_ext_set_output_logits(d->b, idx, false);
+    }
+    int32_t n = 0;
+    if (llama_process(d->dctx, LLAMA_PROCESS_TYPE_DECODE, d->b) == 0) {
+        const float *lattice = llama_get_embeddings_nextn(d->dctx);
+        int32_t pred = 0;
+        for (int32_t i = 1; lattice && i <= k; i++) {
+            /* row: top_k candidate ids, then top_k x top_k transition scores [predecessor][candidate] */
+            const float *row    = lattice + (size_t)i * (size_t)d->n_embd_dec;
+            const float *scores = row + d->top_k + (size_t)pred * (size_t)d->top_k;
+            int32_t best = 0;
+            for (int32_t c = 1; c < d->top_k; c++) {
+                if (scores[c] > scores[best]) { best = c; }
+            }
+            if (p_min > 0.0f) {
+                double sum = 0.0;
+                for (int32_t c = 0; c < d->top_k; c++) { sum += exp((double)(scores[c] - scores[best])); }
+                if ((float)(1.0 / sum) < p_min) { break; }
+            }
+            pred = best;
+            tokens_out[n++] = (int32_t)row[pred];
+        }
+    }
+    /* the block is scratch: the positions it took belong to what the target accepts next */
+    llama_memory_seq_rm(mem, seq, n_past, -1);
+    return n;
+}
+
 int32_t ell_mtp_available(void *model) {
-    return llama_model_n_layer_nextn((const struct llama_model *)model) > 0 ? 1 : 0;
+    if (llama_model_n_layer_nextn((const struct llama_model *)model) > 0) { return 1; }
+    return ell_dflash_path() != NULL ? 1 : 0;
 }
 
 void *ell_mtp_new(void *model, void *target_ctx, uint32_t n_ctx, uint32_t n_batch,
                   uint32_t n_seq_max, int32_t type_k, int32_t type_v, int32_t flash_attn) {
     struct llama_model *lm = (struct llama_model *)model;
+    if (n_seq_max <= INT32_MAX && ell_dflash_path()) {
+        /* a configured DFlash2 draft model comes first: Qwen4-35B reports a
+         * next-token layer of its own (n_layer_nextn = 1) that is not a head
+         * this shim can drive, so "has no head" cannot be the test. If the
+         * draft model does not load or does not fit this target, the head
+         * path below still gets its chance. */
+        struct ell_mtp *dm = calloc(1, sizeof(*dm));
+        if (dm) {
+            dm->df = ell_dflash_new(lm, (struct llama_context *)target_ctx, n_ctx, n_batch, n_seq_max,
+                                    type_k, type_v, flash_attn);
+            if (dm->df) {
+                dm->model = model;
+                dm->n_seq = dm->df->n_seq;
+                return dm;
+            }
+            free(dm);
+        }
+    }
     if (n_seq_max > INT32_MAX || llama_model_n_layer_nextn(lm) <= 0 || !ell_mtp_bind()) {
         return NULL;
     }
@@ -981,6 +1233,7 @@ void *ell_mtp_new(void *model, void *target_ctx, uint32_t n_ctx, uint32_t n_batc
 void ell_mtp_free(void *mp) {
     struct ell_mtp *m = (struct ell_mtp *)mp;
     if (!m) { return; }
+    if (m->df) { ell_dflash_free(m->df); free(m); return; }
     free(m->batch.token);
     m->batch.token = NULL;
     llama_batch_free(m->batch);
@@ -999,6 +1252,7 @@ void ell_mtp_free(void *mp) {
 
 void ell_mtp_harvest(void *mp, void *target_ctx, int32_t seq, int32_t n_rows) {
     struct ell_mtp *m = (struct ell_mtp *)mp;
+    if (m && m->df) { ell_dflash_harvest(m->df, (struct llama_context *)target_ctx, seq, n_rows); return; }
     if (seq < 0 || seq >= m->n_seq || n_rows <= 0) { return; }
     if (m->verify_cap[seq] < n_rows) {
         m->verify_h[seq] = realloc(m->verify_h[seq],
@@ -1024,6 +1278,7 @@ int32_t ell_mtp_observe(void *mp, int32_t seq, int32_t pos0,
 
 static int32_t ell_mtp_observe_impl(struct ell_mtp *m, int32_t seq, int32_t pos0,
                                     const int32_t *tokens, int32_t n) {
+    if (m && m->df) { return ell_dflash_observe(m->df, seq, pos0, n); }
     if (!m || seq < 0 || seq >= m->n_seq || n <= 0 || n > m->batch_cap || pos0 < 0) {
         return -1;
     }
@@ -1057,6 +1312,7 @@ static int32_t ell_mtp_observe_impl(struct ell_mtp *m, int32_t seq, int32_t pos0
 int32_t ell_mtp_draft(void *mp, int32_t seq, int32_t id_last, int32_t n_past,
                       int32_t k, float p_min, int32_t *tokens_out) {
     struct ell_mtp *m = (struct ell_mtp *)mp;
+    if (m && m->df) { return ell_dflash_draft(m->df, seq, id_last, n_past, k, p_min, tokens_out); }
     if (!m || seq < 0 || seq >= m->n_seq || k <= 0 || n_past < 0) {
         return 0;
     }
@@ -1149,6 +1405,12 @@ int32_t ell_mtp_draft2(void *mp, int32_t seq, int32_t id_last, int32_t n_past,
 
 void ell_mtp_reset(void *mp, int32_t seq) {
     struct ell_mtp *m = (struct ell_mtp *)mp;
+    if (m && m->df) {
+        if (seq < 0 || seq >= m->df->n_seq) { return; }
+        llama_memory_seq_rm(llama_get_memory(m->df->dctx), seq, -1, -1);
+        m->df->feat_rows[seq] = 0;
+        return;
+    }
     if (seq < 0 || seq >= m->n_seq) { return; }
     llama_memory_seq_rm(llama_get_memory(m->head), seq, -1, -1);
     memset(m->pending_h + (size_t)seq * m->n_embd, 0,

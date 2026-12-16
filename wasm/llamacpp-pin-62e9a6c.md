@@ -169,8 +169,63 @@ What this says and does not:
   4-row step computes what four 1-row steps compute, and the parts the engine does in fp32
   do not promise that; the same was seen without the shielded backend. Whether the masked
   sites contribute was not separated out.
-- The wasi-nn host (`wasm/wasmtime-nn-ggml.patch`) drives MTP drafts, not DFlash2. Serving
-  this from an app needs that host work; this run used `llama-server`.
+- (superseded by the next section) The wasi-nn host drives MTP drafts, not DFlash2; this
+  run used `llama-server`.
+
+### DFlash2 behind the shim's draft verbs (what the hosted app will use)
+
+The wasi-nn host and the guest speak "mtp" verbs (`mtp_round`, `mtp_draft`, the MTP-aware
+feed) and reach the engine through `ell_mtp_*` in `wasm/llama-shim/enclave_llama.c`.
+DFlash2 now sits behind those same entry points, so neither the host patch nor an app
+changes:
+
+- `ENCLAVE_GGML_DFLASH2=<draft.gguf>` makes `ell_mtp_available` true and `ell_mtp_new`
+  load the draft model, pair its context with the target (`ctx_other`) and turn on the
+  target layer inputs the draft was trained on. It is tried BEFORE the MTP head:
+  Qwen4-35B reports `n_layer_nextn = 1`, so "has no head" cannot be the test.
+- `ell_mtp_harvest` copies those layer inputs for the rows of the decode just made;
+  `ell_mtp_observe` injects rows 0..n-1 at positions pos0..pos0+n-1 (the observed tokens
+  are the inputs of the harvested decode, the same pairing the head uses);
+  `ell_mtp_draft` decodes the block `[id_last, <mask> x k]`, walks the selector lattice,
+  and removes the block from the draft's KV. `p_min` is the selector's softmax.
+- Deployment config: `"nnDraftModel": {"volume": "<attached model volume>", "file":
+  "<name>.gguf", "gpuLayers": N}` (`wasm/wasm_manager.py`, `_nn_draft_model_env`). The
+  path is built from the volume's own mount; a name that leaves the volume, or a link
+  that does, is refused (`test/nn-draft-model.test.py`). A model entry in the app config
+  then asks for `"draft": "mtp"` as before.
+
+Tested natively with `wasm/ggml-shielded/bench-spec` (the tool that mirrors the host's
+round: draft, one verify decode, accept, rewind, harvest, observe folded into the next
+draft), Qwen4-35B-A3B Q4_K_M and the q8 DFlash2 draft, k = 3, four prompts of 128 tokens:
+
+| | drafts accepted | tok/s (plain -> speculative) |
+|---|---|---|
+| shim, V100 (`GGML_CUDA_GRAPH_PTR_UPDATE=0`) | 272 / 717 = 37.9% | 78 -> 98, 90, 133, 96 |
+| shim, V100, prefill returning only the last logits row | 272 / 717 = 37.9% | 78 -> 98, 89, 129, 95 |
+| shim, CPU (16 threads) | 281 / 696 = 40.4% | 21.5 -> 24.9, 23.0, 33.1, 22.7 |
+| the engine's own DFlash2 path (`llama-server` built from this tree, CPU) | 270 / 699 = 38.6% | - |
+
+The shim's drafting is equivalent to the engine's own at this pin (per prompt 0.35 / 0.29 /
+0.61 / 0.33 against 0.39 / 0.29 / 0.63 / 0.32). On the CPU a 40-token run is token-identical
+to plain decoding, so the round (rewind included) is lossless there; the GPU runs and the
+128-token CPU runs part from the plain text after 13-34 tokens, the near-tie flips of a
+4-row step against four 1-row steps that `bench-spec` documents.
+
+Found on the way, and open:
+- **`llamacpp-cuda-graph-ptr-update.patch` makes every verify pass re-capture its CUDA
+  graph here**: 390 ms per verify instead of 18 ms. Any one of
+  `GGML_CUDA_GRAPH_PTR_UPDATE=0`, `LLAMA_GRAPH_SLOT_ALT=0` or `GGML_CUDA_DISABLE_GRAPHS=1`
+  removes it. The patch was written for CVMs, where a capture was cheaper than thousands of
+  launches; on this card, with this model, at this pin it is a 20x loss by default. Not
+  investigated further (whether the update fails and re-instantiates was not checked). The
+  numbers above set the switch off.
+- The fork that `llamacpp-qwen4-v100-fast.patch` comes from accepts 49.8% of drafts on the
+  same four prompts (303 / 608) where this tree accepts 38.6%. Something in that patch
+  raises acceptance by eleven points; it is not identified and not in this branch.
+- Not run: the wasmtime host itself with this shim (no tarball exists), a prompt longer
+  than one micro-batch through the host's chunked feed, more than one sequence, vision
+  rows, and DFlash2 through the shim together with the shielded backend (the two were
+  tested separately).
 - Nothing ran in a CVM, on fleet cards, or against a production worker.
 
 ## Not checked

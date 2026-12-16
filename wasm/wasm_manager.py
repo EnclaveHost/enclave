@@ -2339,6 +2339,56 @@ def _no_card_env() -> dict:
     return env
 
 
+_DRAFT_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.gguf$")
+
+
+def _nn_draft_model_env(enclave_config, volumes=None) -> dict:
+    """`nnDraftModel` from the deployment config -> the engine's DFlash2 draft.
+
+    A DFlash2 draft is a separate small GGUF that drafts for a target with no
+    MTP head (Qwen4-35B-A3B). The shim serves it behind the "mtp" verbs when
+    ENCLAVE_GGML_DFLASH2 names the file, so apps and the wasi-nn host are
+    unchanged; this is the one place that says WHICH file.
+
+      "nnDraftModel": {"volume": "<attached model volume>", "file": "<name>.gguf",
+                       "gpuLayers": 99}
+
+    The file must be a plain name inside an ATTACHED model volume: the path
+    handed to the engine is built here from the volume's own mount, never from
+    the config, and a name that would leave the volume (or a link that does) is
+    refused. gpuLayers is optional (default 0: the draft computes in the
+    enclave, which is the only place it may run beside a shielded target).
+    Anything wrong -> {} (no draft; the deployment decodes plainly), the same
+    rule as every knob here. Inert on engines predating the env read."""
+    if not enclave_config:
+        return {}
+    try:
+        cfg = json.loads(enclave_config).get("nnDraftModel")
+    except (ValueError, AttributeError):
+        return {}
+    if not isinstance(cfg, dict):
+        return {}
+    vol, name = cfg.get("volume"), cfg.get("file")
+    if not isinstance(vol, str) or not isinstance(name, str) or not _DRAFT_FILE_RE.match(name):
+        return {}
+    volumes = _model_volumes() if volumes is None else volumes
+    v = volumes.get(vol)
+    if not v or not v.get("path"):
+        return {}
+    try:
+        root = pathlib.Path(v["path"]).resolve(strict=True)
+        f = (root / name).resolve(strict=True)
+    except OSError:
+        return {}
+    if f.parent != root or not f.is_file():
+        return {}
+    out = {"ENCLAVE_GGML_DFLASH2": str(f)}
+    ngl = cfg.get("gpuLayers")
+    if isinstance(ngl, int) and not isinstance(ngl, bool) and 0 <= ngl <= 999:
+        out["ENCLAVE_GGML_DFLASH2_NGL"] = str(ngl)
+    return out
+
+
 def _nn_cfg_int(enclave_config, key: str, lo: int, hi: int):
     """An integer knob from the per-deployment config JSON, or None. Bools
     are excluded deliberately (json true would int() to 1), and out-of-range
@@ -5776,6 +5826,11 @@ def _spawn_and_wait(rec, ctx):
         if lmtp is False:
             env = env if env is not None else dict(os.environ)
             env["ENCLAVE_GGML_LOAD_MTP"] = "0"
+        # DFlash2 draft model (`nnDraftModel`): see _nn_draft_model_env.
+        dm = _nn_draft_model_env(enclave_config)
+        if dm:
+            env = env if env is not None else dict(os.environ)
+            env.update(dm)
         # MTP device-sampling (`nnMtpDevSample: true` -> the head's draft steps
         # are sampled ON DEVICE, so llama never copies the 248K-vocab logits
         # row to host; that copy measured 77% of a head step, 3.67 -> 0.77 ms
