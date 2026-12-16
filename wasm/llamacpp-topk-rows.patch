@@ -1,3 +1,7 @@
+# NOT APPLIED since the candidate pin 62e9a6c (see .github/workflows/llamacpp-toolchain.yml):
+# upstream builds one sampler chain per output row itself (context parameter n_outputs_max_per_seq, set by the shim from LLAMA_SAMPLER_MAX_ROWS).
+# This file is the patch as it applied at ddd4ec1, kept for the record; it does not apply at the new pin.
+#
 # enclave llama.cpp patch - device top-k rows (mm26).
 #
 # Backend sampling could serve at most ONE output row per sequence, which

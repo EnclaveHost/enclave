@@ -1,3 +1,7 @@
+# NOT APPLIED since the candidate pin 62e9a6c (see .github/workflows/llamacpp-toolchain.yml):
+# upstream redesigned the recurrent state path (ggml_gated_delta_net_ext with replay, states kept in place, snapshot form deprecated).
+# This file is the patch as it applied at ddd4ec1, kept for the record; it does not apply at the new pin.
+#
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -2583,6 +2583,29 @@

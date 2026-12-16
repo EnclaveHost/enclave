@@ -43,41 +43,47 @@ rounds, so they aged out and were RE-CAPTURED rather than replayed -
 the reason widening the slot ring 3 -> 12 helped k=4 but hurt k=2. The
 threshold is now 300s, env-tunable via GGML_CUDA_GRAPH_IDLE_SEC. A
 captured graph holds an exec handle, not weights, so retention is cheap.
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 33be16d..f0db46e 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1431,11 +1431,23 @@ struct ggml_backend_cuda_context {
-     ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
-         const int64_t time_now = ggml_time_us();
- 
--        // sweep every 5s, evicting cuda graphs unused for >=10s
-+        // enclave mm17: the stock 10s idle eviction assumes a few hot graphs.
-+        // Speculative decoding keeps a dozen live shapes (verify batches on
-+        // the scratch branch + partial-accept re-feeds on the real sequence),
-+        // each hit only every few rounds, so at 10s they were evicted and
-+        // RE-CAPTURED instead of replayed - which is why widening the graph
-+        // slot ring 3 -> 12 improved k=4 but regressed k=2. A captured graph
-+        // costs an exec handle, not weights, so holding them far longer is
-+        // cheap. GGML_CUDA_GRAPH_IDLE_SEC overrides (default 300).
-+        static const int64_t graph_idle_us = [] {
-+            const char * e = getenv("GGML_CUDA_GRAPH_IDLE_SEC");
-+            const int v = e ? atoi(e) : 300;
-+            return (int64_t) (v > 0 ? v : 300) * 1'000'000;
-+        }();
-         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
-             last_graph_eviction_sweep = time_now;
-             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
--                if (time_now - it->second->last_used_time >= 10'000'000) {
-+                if (time_now - it->second->last_used_time >= graph_idle_us) {
-                     it = cuda_graphs.erase(it);
-                 } else {
-                     ++it;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 561ab7a..ad8ed1e 100644
+index 317c4f8..7fe6950 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2546,8 +2546,18 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+@@ -882,17 +882,30 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+ 
+ #ifdef USE_CUDA_GRAPH
+ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
+-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
+-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
+-        next_graph_eviction_time = time_now + 10'000'000;
++    // enclave mm17: the stock 10s idle eviction assumes a few hot graphs.
++    // Speculative decoding keeps a dozen live shapes (verify batches on
++    // the scratch branch + partial-accept re-feeds on the real sequence),
++    // each hit only every few rounds, so at 10s they were evicted and
++    // RE-CAPTURED instead of replayed. A captured graph costs an exec handle,
++    // not weights, so holding them far longer is cheap.
++    // GGML_CUDA_GRAPH_IDLE_SEC overrides (default 300).
++    static const int64_t graph_idle_us = [] {
++        const char * e = getenv("GGML_CUDA_GRAPH_IDLE_SEC");
++        const int v = e ? atoi(e) : 300;
++        return (int64_t) (v > 0 ? v : 300) * 1'000'000;
++    }();
++
++    // Give all cached graphs the idle window to be reused after an idle period, without updating each graph.
++    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= graph_idle_us) {
++        next_graph_eviction_time = time_now + graph_idle_us;
+     }
+     last_graph_use_time = time_now;
+ 
+-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
++    // Sweep every 5s during active use, evicting graphs unused for at least the idle window.
+     if (time_now >= next_graph_eviction_time) {
+         next_graph_eviction_time = time_now + 5'000'000;
+         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
++            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= graph_idle_us) {
+                 it = cuda_graphs.erase(it);
+             } else {
+                 ++it;
+@@ -3156,8 +3169,18 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
      return cgraph->nodes[0];
  }
  
@@ -97,9 +103,9 @@ index 561ab7a..ad8ed1e 100644
  
      const void * graph_key = ggml_cuda_graph_get_key(cgraph);
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-@@ -2556,6 +2566,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
-         cgraph->uid == graph->uid) {
-         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+@@ -3168,6 +3191,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+         }
          GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
 +        if (topology_changed) {
 +            *topology_changed = false;
@@ -107,7 +113,7 @@ index 561ab7a..ad8ed1e 100644
          return false;
      }
  
-@@ -2563,7 +2576,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+@@ -3175,7 +3201,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
  
      // Check if the graph size has changed
      if ((int)graph->node_props.size() != cgraph->n_nodes) {
@@ -117,7 +123,7 @@ index 561ab7a..ad8ed1e 100644
          graph->node_props.resize(cgraph->n_nodes);
      }
  
-@@ -2580,11 +2594,29 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+@@ -3192,11 +3219,29 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
          }
  
          if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
@@ -147,9 +153,9 @@ index 561ab7a..ad8ed1e 100644
      return res;
  }
  
-@@ -4129,7 +4161,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
-     if (graph->is_enabled()) {
-         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+@@ -3578,7 +3623,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
          if (graph_compatible) {
 -            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 +            bool topology_changed = false;
@@ -173,8 +179,8 @@ index 561ab7a..ad8ed1e 100644
  
              if (!graph->warmup_complete) {
                  // Warmup: need at least 2 calls with no property change on the 2nd call
-@@ -4138,11 +4187,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
-                     GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+@@ -3589,11 +3651,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                     }
                      use_cuda_graph = true;
                      cuda_graph_update_required = true;
 +                } else if (patchable && graph->node_props.size() > 0) {
@@ -197,4 +203,4 @@ index 561ab7a..ad8ed1e 100644
 +                } else if (properties_changed) {
                      // Properties changed - reset warmup, execute directly until stable again
                      graph->warmup_complete = false;
-                     GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                     if (ggml_cuda_graph_debug_enabled()) {

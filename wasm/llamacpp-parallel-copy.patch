@@ -5,11 +5,13 @@ The contiguous fast path and small/aliasing/overlapping layouts are unchanged.
 
 Based on llama.cpp ddd4ec1428a6201e18975ea52b07c71e0f9aef26.
 
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 001c977..5d3e4e9 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -323,6 +323,44 @@
+@@ -323,6 +323,44 @@ static void ggml_compute_forward_dup_to_q(
  }
-
+ 
  // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
 +// Split large copies over all tensor blocks, including a single long row.
 +// Use existing compute threads; preserve the original path for aliases and
@@ -52,7 +54,7 @@ Based on llama.cpp ddd4ec1428a6201e18975ea52b07c71e0f9aef26.
  static void ggml_compute_forward_dup_bytes(
          const ggml_compute_params * params,
          ggml_tensor * dst) {
-@@ -354,6 +392,7 @@
+@@ -354,6 +392,7 @@ static void ggml_compute_forward_dup_bytes(
      if (src0->type == dst->type &&
          ggml_are_same_shape(src0, dst) &&
          nb00 == type_size && nb0 == type_size) {

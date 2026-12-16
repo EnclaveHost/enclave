@@ -63,7 +63,19 @@ env:
   # sm_90 MMQ speckle (#24399) remains bypassed regardless of its upstream
   # status. Remaining bump risk is sd.cpp (its own pin) compiling against
   # the newer system ggml - this build fails loudly there if so.
-  LLAMA_COMMIT: ddd4ec1428a6201e18975ea52b07c71e0f9aef26
+  #
+  # CANDIDATE BUMP (2026-12-16, branch engine/llamacpp-pin-qwen4): 62e9a6c is
+  # the first pin with the qwen4exp architecture and the DFlash2 draft path,
+  # which Qwen4-35B-A3B needs to load at all. What was checked locally: the
+  # six patches below apply in this order and the tree builds (llama,
+  # ggml-cpu, ggml-cuda for sm_70/86/90, mtmd) with these options; the shim
+  # compiles and exports its entry points. What was NOT: this workflow has
+  # not run at this pin, sd.cpp has not been built against this ggml, and no
+  # model has been served through wasmtime from it. Do not dispatch into a
+  # deployed tag before those are done. Two patches of the old stack are
+  # gone because upstream now does their job (see the notes where they were
+  # applied): llamacpp-topk-rows.patch and llamacpp-rs-inplace.patch.
+  LLAMA_COMMIT: 62e9a6c5690a52758c4c0e0ae2512b3f5ddb6d1c
   # pinned stable-diffusion.cpp revision (see wasm/sd-shim/README.md),
   # validated against the LLAMA_COMMIT ggml on 2026-07-13 (local CPU e2e:
   # identical output to the vendored-ggml build).
@@ -133,7 +145,8 @@ jobs:
           git apply "$GITHUB_WORKSPACE/wasm/llamacpp-cuda-graph-ptr-update.patch"
           grep -q "GGML_CUDA_GRAPH_PTR_UPDATE" ggml/src/ggml-cuda/ggml-cuda.cu || { echo "::error::ptr-update patch did not apply"; exit 1; }
           grep -q "topology_changed" ggml/src/ggml-cuda/ggml-cuda.cu || { echo "::error::ptr-update classifier hunk did not apply"; exit 1; }
-          grep -q "GGML_CUDA_GRAPH_IDLE_SEC" ggml/src/ggml-cuda/common.cuh || { echo "::error::mm17 graph-idle hunk did not apply"; exit 1; }
+          # (the eviction moved from common.cuh into ggml-cuda.cu upstream; the idle window went with it)
+          grep -q "GGML_CUDA_GRAPH_IDLE_SEC" ggml/src/ggml-cuda/ggml-cuda.cu || { echo "::error::mm17 graph-idle hunk did not apply"; exit 1; }
           # mm20 sync-instr: time every CUDA stream sync cumulatively and
           # export ggml_backend_cuda_sync_stats (dlsym'd by the shim). The
           # direct measurement of the CVM's ~5-8ms per-decode fixed cost;
@@ -152,14 +165,13 @@ jobs:
           git apply "$GITHUB_WORKSPACE/wasm/llamacpp-rs-pin-cells.patch"
           grep -q "rs_pin_cells" src/llama-memory-recurrent.cpp || { echo "::error::rs-pin patch did not apply"; exit 1; }
           grep -q "llama_graph_perf" include/llama.h || { echo "::error::graph-perf hunk did not apply"; exit 1; }
-          # mm26 device top-k rows: backend sampling per OUTPUT ROW (was one
-          # row per sequence), bounded by LLAMA_SAMPLER_MAX_ROWS (default 8:
-          # prefill keeps the raw-logits path); greedy chains stop copying
-          # the full-vocab row. Applies LAST - diffed against the patched
-          # tree. Kill switch: leave ENCLAVE_GGML_DEV_TOPK unset.
-          git apply "$GITHUB_WORKSPACE/wasm/llamacpp-topk-rows.patch"
-          grep -q "sampler_max_rows" src/llama-context.cpp || { echo "::error::topk-rows context hunk did not apply"; exit 1; }
-          grep -q "sampler_graph_max_rows" src/llama-graph.cpp || { echo "::error::topk-rows graph hunk did not apply"; exit 1; }
+          # mm26 device top-k rows (llamacpp-topk-rows.patch) is NOT applied at
+          # this pin: upstream builds one sampler chain per output row itself
+          # now, bounded by the context parameter n_outputs_max_per_seq, which
+          # the shim sets from LLAMA_SAMPLER_MAX_ROWS when ENCLAVE_GGML_DEV_TOPK
+          # arms the chains. One behaviour differs and needs a look before this
+          # serves: a decode asking for more output rows of one sequence than
+          # that bound is refused instead of falling back to raw logits.
           # Large strided state copies may have just one ne[1] row. Spread
           # their blocks over the existing compute threads instead of leaving
           # every helper idle while thread zero copies the entire tensor.
@@ -173,22 +185,15 @@ jobs:
           # Measured: GET_ROWS 765 -> 310 ms over a run, decode +12%.
           git apply "$GITHUB_WORKSPACE/wasm/llamacpp-parallel-rows.patch"
           grep -q "FEWER ROWS THAN THREADS" ggml/src/ggml-cpu/ops.cpp || { echo "::error::parallel-rows get_rows hunk did not apply"; exit 1; }
-          grep -q "Spread over EVERY row" ggml/src/ggml-cpu/ops.cpp || { echo "::error::parallel-rows concat hunk did not apply"; exit 1; }
-          # The same recurrent state was being copied FOUR times per delta-net
-          # layer per token: gathered in (a permutation of one element), staged
-          # into the op's scratch, written to the op's output, and copied back
-          # to the cache. When the gather is provably the identity - one seq,
-          # one cell, no rollback plane pending - build_rs hands back a view of
-          # the cache and ggml_gated_delta_net_inplace updates it where it
-          # lies. 3 MiB x 48 layers x 2 copies per token on the 27B. The flag
-          # SHAPES the graph, so every can_reuse path has to check it; missing
-          # that on the hybrid inputs is a silent wrong answer, which is what
-          # ENCLAVE_RS_DEBUG=1 audits. Measured: plain decode +10%, and the
-          # speculative round 16.2 -> 19.5 tok/s on the shielded 27B.
-          git apply "$GITHUB_WORKSPACE/wasm/llamacpp-rs-inplace.patch"
-          grep -q "ggml_gated_delta_net_inplace" ggml/src/ggml.c || { echo "::error::rs-inplace op hunk did not apply"; exit 1; }
-          grep -q "is_identity_gather" src/llama-graph.cpp || { echo "::error::rs-inplace alias hunk did not apply"; exit 1; }
-          grep -q "s_copy_peek" src/llama-memory-recurrent.cpp || { echo "::error::rs-inplace peek hunk did not apply"; exit 1; }
+          # (the patch's concat half is gone: upstream's rewritten concat
+          # already spreads over every row of ne1*ne2*ne3)
+          # llamacpp-rs-inplace.patch (the recurrent state updated where it
+          # lies) is NOT applied at this pin: upstream redesigned that path
+          # (ggml_gated_delta_net_ext with replay of the pending tokens, states
+          # kept in place, the snapshot form deprecated), and the patch's op
+          # and its can_reuse plumbing have nothing left to attach to. Whether
+          # the shielded 27B decode keeps the gain it measured (+10% plain,
+          # 16.2 -> 19.5 tok/s speculative) is open until it is measured here.
           # mm7 VERDICT (2026-08-02, canary with per-verb timing): shape-keyed
           # graph slots were retried (mm7 = mm4 + slot cap + kill-switch) after
           # topk sparse logits removed the sampling tax the mm5 revert blamed.

@@ -450,6 +450,15 @@ void *ell_new_server(void *model, uint32_t n_ctx, uint32_t n_batch, uint32_t n_s
     if (tk > 0) {
         p.samplers   = tkcfg;
         p.n_samplers = (size_t)ns_tk;
+        /* llama builds one chain per output row itself now (the topk-rows
+         * patch is gone with the pin at 62e9a6c); the bound it wants is a
+         * context parameter. Same knob and default as before. NOTE the one
+         * behaviour that changed with it: a decode asking for MORE output
+         * rows of one sequence than this is refused by llama (-1) instead of
+         * falling back to raw logits. */
+        const char *mr = getenv("LLAMA_SAMPLER_MAX_ROWS");
+        long rows = mr && *mr ? strtol(mr, NULL, 10) : 8;
+        p.n_outputs_max_per_seq = (uint32_t)(rows >= 1 && rows <= 64 ? rows : 8);
     }
     struct llama_context *lctx = llama_init_from_model((struct llama_model *)model, p);
     if (!lctx && tk > 0) {
@@ -1210,7 +1219,8 @@ int32_t ell_mtmd_eval_image(void *mp, void *lctx, int32_t seq_id, int32_t pos0,
     /* placeholder=false: actually decode the pixels (a placeholder bitmap
      * carries only geometry, for cache lookups we do not do) */
     struct mtmd_helper_bitmap_wrapper w =
-        mtmd_helper_bitmap_init_from_buf(m->ctx, bytes, (size_t)len, false);
+        mtmd_helper_bitmap_init_from_buf(m->ctx, bytes, (size_t)len, false,
+                                         mtmd_helper_init_opt_default());
     if (w.video_ctx) {
         /* video needs the C++ helper loop and an ffmpeg binary in the enclave;
          * neither exists here, and a half-decoded video is worse than a clear

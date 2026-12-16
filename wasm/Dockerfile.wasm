@@ -24,7 +24,11 @@ FROM ${WASMTIME_IMAGE} AS wasmtime
 # Match the Ubuntu 22.04 / GCC 11 toolchain that produced the shipped module.
 # A compiler change would confound both floating-point and performance checks.
 FROM ubuntu:22.04@sha256:2edbbc5dc405e9612ba3584ce95480277e3eb374407b5505fe26f17df77c7dbc AS ggml-cpu-build
-ARG GGML_CPU_COMMIT=ddd4ec1428a6201e18975ea52b07c71e0f9aef26
+# CANDIDATE: moved with LLAMA_COMMIT in llamacpp-toolchain.yml (branch
+# engine/llamacpp-pin-qwen4). This stage and the toolchain tarball must be the
+# same revision, so this line is only right once ELL_URL in Dockerfile.wasmtime
+# points at a tarball built at this pin - which does not exist yet.
+ARG GGML_CPU_COMMIT=62e9a6c5690a52758c4c0e0ae2512b3f5ddb6d1c
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc-11 g++-11 cmake make git ca-certificates \
     && rm -rf /var/lib/apt/lists/*

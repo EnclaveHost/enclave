@@ -51,10 +51,10 @@ branch verify, qwen3.5-0.8b hybrid, temperature 0): output byte-identical
 to stock, sha dea8944c8f5558f4 both ways. LLAMA_RS_PIN_CELLS=0 restores
 stock behavior without a rebuild.
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index ef82eb9..8aac38c 100644
+index 0af0557..9c80182 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
-@@ -232,6 +232,17 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -302,6 +302,17 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
      return true;
  }
  
@@ -72,7 +72,7 @@ index ef82eb9..8aac38c 100644
  void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
      if (seq_id_src == seq_id_dst) {
          return;
-@@ -261,10 +272,38 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
+@@ -331,10 +342,38 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
              }
          }
          if (tail_src.tail >= 0) {
@@ -114,7 +114,7 @@ index ef82eb9..8aac38c 100644
          }
      }
  }
-@@ -577,6 +616,18 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+@@ -650,6 +689,18 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
              if (cell.seq_id.size() == 1) { has_cell = true; }
          }
          if (!has_cell) {
@@ -133,7 +133,7 @@ index ef82eb9..8aac38c 100644
              auto & empty_cell = cells[next_empty_cell];
              GGML_ASSERT(empty_cell.is_empty());
              // copy old tail into the empty cell
-@@ -608,6 +659,21 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+@@ -682,6 +733,21 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
          const uint32_t i = s*n_seq_tokens;
          const int32_t dst_id = s + min;
          const int32_t src_id = cells[ubatch.seq_id[i][0]].tail;
