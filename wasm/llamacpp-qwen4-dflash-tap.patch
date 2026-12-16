@@ -1,0 +1,58 @@
+# enclave llama.cpp patch - what a DFlash drafter reads from a Qwen4 target.
+#
+# A DFlash2 draft model reads the target's hidden state at a few layers. At
+# 62e9a6c the qwen4exp graph hands it the plain MEAN of the residual streams
+# entering the layer. The published Qwen4-35B-A3B DFlash2 draft was trained on
+# the hyper-connection MIX the layer's attention consumes (normalised, gated,
+# collapsed over the streams), which is also what ninfer taps
+# (qwen4/execution/text.cpp, TextRun::mixer).
+#
+# Measured 2026-12-16, Qwen4-35B-A3B Q4_K_M with the q8 DFlash2 draft, draft
+# length 3, four prompts of 128 tokens, greedy, everything on the CPU:
+#   stream mean (stock)   270 / 699 drafts accepted = 38.6%
+#   the mix (this patch)  see wasm/llamacpp-pin-62e9a6c.md for the run at this pin;
+#                         the tree the patch comes from accepts 301 / 613 = 49.1%,
+#                         and 270 / 704 = 38.4% with LLAMA_QWEN4_DFLASH_TAP=mean
+# The target's own output does not change: this only selects which tensor is
+# extracted for the drafter. A graph without a drafter attached is untouched
+# (the tap exists only where llama_set_embeddings_layer_inp asked for it).
+#
+# LLAMA_QWEN4_DFLASH_TAP=mean restores the stock tensor.
+# Applies after llamacpp-parallel-rows.patch; touches src/models/qwen4exp.cpp only.
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 29950e3..7362386 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,8 +505,19 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    // What a DFlash drafter reads as the input of a layer. The Qwen4 DFlash2 draft was trained on the
++    // hyper-connection mix that the layer's attention consumes (normalised, gated, collapsed over the
++    // streams), which is also what ninfer taps (qwen4/execution/text.cpp, TextRun::mixer). The plain mean
++    // of the residual streams gives a lower draft acceptance (2.39 vs 3.05 tokens per round on the same
++    // prompts). LLAMA_QWEN4_DFLASH_TAP=mean restores the stream mean.
++    static const bool tap_stream_mean = [] {
++        const char * env = getenv("LLAMA_QWEN4_DFLASH_TAP");
++        return env != nullptr && std::string(env) == "mean";
++    }();
++
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
++        if (tap && tap_stream_mean) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -527,6 +538,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
++        if (tap && !tap_stream_mean) {
++            res->t_layer_inp[il] = cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++        }
++
+         if (hparams.is_recr(il)) {
+             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+         } else {

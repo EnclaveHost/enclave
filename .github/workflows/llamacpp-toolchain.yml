@@ -67,7 +67,7 @@ env:
   # CANDIDATE BUMP (2026-12-16, branch engine/llamacpp-pin-qwen4): 62e9a6c is
   # the first pin with the qwen4exp architecture and the DFlash2 draft path,
   # which Qwen4-35B-A3B needs to load at all. What was checked locally: the
-  # six patches below apply in this order and the tree builds (llama,
+  # seven patches below apply in this order and the tree builds (llama,
   # ggml-cpu, ggml-cuda for sm_70/86/90, mtmd) with these options; the shim
   # compiles and exports its entry points. What was NOT: this workflow has
   # not run at this pin, sd.cpp has not been built against this ggml, and no
@@ -187,6 +187,14 @@ jobs:
           grep -q "FEWER ROWS THAN THREADS" ggml/src/ggml-cpu/ops.cpp || { echo "::error::parallel-rows get_rows hunk did not apply"; exit 1; }
           # (the patch's concat half is gone: upstream's rewritten concat
           # already spreads over every row of ne1*ne2*ne3)
+          # What a DFlash2 draft model reads from a Qwen4 target: the
+          # hyper-connection mix the layer's attention consumes, which the
+          # published draft was trained on, instead of the plain mean of the
+          # residual streams. 38.6% -> 47.9% of drafts accepted on the same
+          # prompts; the target's own output is unchanged.
+          # LLAMA_QWEN4_DFLASH_TAP=mean restores the stock tensor.
+          git apply "$GITHUB_WORKSPACE/wasm/llamacpp-qwen4-dflash-tap.patch"
+          grep -q "LLAMA_QWEN4_DFLASH_TAP" src/models/qwen4exp.cpp || { echo "::error::qwen4-dflash-tap patch did not apply"; exit 1; }
           # llamacpp-rs-inplace.patch (the recurrent state updated where it
           # lies) is NOT applied at this pin: upstream redesigned that path
           # (ggml_gated_delta_net_ext with replay of the pending tokens, states

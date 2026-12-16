@@ -13,6 +13,8 @@ and `ELL_URL` points at it. Do not merge before that.
 
 ## The patch stack at the new pin
 
+(Seven patches now: the six re-based ones below and `llamacpp-qwen4-dflash-tap.patch`, added later; see the DFlash2 section.)
+
 | patch | at 62e9a6c | what changed |
 |---|---|---|
 | TF32 `sed` | applies | - |
@@ -223,9 +225,28 @@ Found on the way, and open:
   runs. The patch is fine here and no switch is needed. What IS real is the cold table: a
   deployment has to hold that table in memory (the local launcher notes the same, and
   cannot mlock it), or first tokens are slow.
-- The fork that `llamacpp-qwen4-v100-fast.patch` comes from accepts 49.8% of drafts on the
-  same four prompts (303 / 608) where this tree accepts 38.6%. Something in that patch
-  raises acceptance by eleven points; it is not identified and not in this branch.
+- (closed) The fork that `llamacpp-qwen4-v100-fast.patch` comes from accepted 49.8% of
+  drafts where this tree accepted 38.6%. Cause: which tensor the drafter reads from the
+  target. Upstream's qwen4exp graph taps the mean of the residual streams; the fork taps the
+  hyper-connection mix the layer's attention consumes, which the draft was trained on and
+  ninfer also uses. Switching the fork back (`LLAMA_QWEN4_DFLASH_TAP=mean`) gives 38.4%.
+  It is now `wasm/llamacpp-qwen4-dflash-tap.patch`, applied last by the workflow:
+
+  | four prompts, 128 tokens, k = 3 | drafts accepted | tok/s (plain -> speculative) |
+  |---|---|---|
+  | engine's own path at this pin, CPU, before | 270 / 699 = 38.6% | - |
+  | engine's own path at this pin, CPU, with the patch | 299 / 624 = 47.9% | - |
+  | shim, CPU, with the patch | 306 / 624 = 49.0% | - |
+  | shim, V100, before | 272 / 717 = 37.9% | 78 -> 98, 90, 133, 96 |
+  | shim, V100, with the patch | 307 / 621 = 49.4% | 78 -> 115, 101, 161, 107 |
+
+  The target's own output is the same tensor arithmetic as before; only what is extracted
+  for the drafter changes.
+- Speculation reads MORE of the on-disk embedding table than plain decoding does: every
+  rejected draft token is a row, and they differ from run to run. With the table half in
+  memory, a run whose drafts hit cold rows had verify passes of 116-170 ms while its plain
+  tokens ran at full speed. Same cause as the withdrawn note above; it makes keeping the
+  table resident matter more with a draft model than without.
 - Not run: the wasmtime host itself with this shim (no tarball exists), a prompt longer
   than one micro-batch through the host's chunked feed, more than one sequence, vision
   rows, and DFlash2 through the shim together with the shielded backend (the two were
