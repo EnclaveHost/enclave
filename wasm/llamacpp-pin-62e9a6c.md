@@ -42,13 +42,47 @@ struct now; and the device top-k bound above.
   Berlin. ...", and 4-row steps run on their own graph slot
 - `test/ggml-cpu-build-pin.test.mjs`, `test/wasm-cpu-module-patches.test.mjs`
 
+## The shielded backend at the new pin (2026-12-16)
+
+`wasm/ggml-shielded` compiles against the new ggml with no source change. Tested on a
+workstation against a scratch `shielded/worker-cuda` worker built from this branch
+(V100, loopback TCP, its own port), with the backend and runner built once against the
+old stack (`ddd4ec1` + the eight patches) and once against the new one. Same worker,
+same calibration files (`metal/shielded-overlay/calib`), `shielded-run`, 8 threads,
+prompt "The capital of France is".
+
+| model | pin | completion | offloaded / local | verify fail | decode |
+|---|---|---|---|---|---|
+| `ggml-test` (q8_0, q4_K) | old, new | - | byte-identical JSON at both pins | 0 | - |
+| qwen2.5-0.5b q8_0 (attention only) | old | "Paris. It is the largest city in Europe ..." | 1825 / 0 | 0 | 5.0 ms/tok |
+| | new | identical | 1825 / 0 | 0 | (not compared) |
+| qwen3.5-0.8b-mtp q8_0 (hybrid) | old | "Paris." | 6811 / 0 | 0 | 8.1, 8.9 ms/tok |
+| | new | identical | 6811 / 0 | 0 | 9.9, 9.7 ms/tok |
+| qwen3.8-27b-mtp Q6_K_XL (hybrid) | old | "Paris." | 9009 / 0 | 0 | 172.7, 165.3 ms/tok |
+| | new | identical | 9009 / 0 | 0 | 171.9, 164.6 ms/tok |
+
+What this says: the masked exchange, the verification and the set of offloaded sites
+are unchanged by the pin on these three models, the hybrid ones included.
+
+What it does not say:
+- The 27B numbers are an untuned loopback run at about 6 tok/s, far from the deployed
+  configuration (compact weights, overlap, the CVM, ~100 tok/s). At that speed the
+  in-place saving `llamacpp-rs-inplace.patch` gave could hide in the rest; equal here
+  is not proof it is equal there.
+- The 0.8b hybrid is 10-20% slower at the new pin in this run (two runs each). The
+  cause is not identified; it is the size of the gain rs-inplace measured, but the 27B
+  does not show it.
+- Only plain greedy decode ran. Nothing here used rollback (`ENCLAVE_GGML_N_RS_SEQ`,
+  upstream's `rs_replay`), MTP drafts, the prefix KV, vision, or several sequences.
+- `ggml-test` exits 1 with `test.calib` at BOTH pins (no node goes to the shielded
+  backend under the scheduler); that is the same before and after, not a pin effect.
+- The Qwen4-35B changes on `shield/qwen4-35b-candidate` were not part of this.
+
 ## Not checked
 
 - this workflow has not run at the new pin (CUDA 12.4, ubuntu-22.04)
 - stable-diffusion.cpp at its pin against this ggml (the sd-shim, the WanVAE patch)
 - wasmtime with `wasm/wasmtime-nn-ggml.patch` against this tarball; no app was served
-- `wasm/ggml-shielded` against the new ggml: the shielded backend intercepts graph ops,
-  and upstream changed the delta-net op it sees on the 27B
 - any speed number: the fleet's sm_86 / sm_90 cards, the SNP guests, the 27B. Byte
   identity claims in the patch headers were made at `ddd4ec1` and are not re-proven
 - the Windows engine (`windows/enclave-engine`) and the patches no workflow applies
