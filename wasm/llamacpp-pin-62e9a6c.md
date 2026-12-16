@@ -99,16 +99,25 @@ expert would add, which is what the paired exchange is for; the prefill (17 rows
 takes the per-expert loop and needs 120 s.
 
 Open, and NOT caused by the pin or by the 35B changes:
-- **Masked and local results differ.** `shielded-run` says a run with the worker and a run
-  with `SHIELDED_PORT` pointing nowhere must be character-identical, and on 2026-12-15 a
-  35B pair was (128 tokens, bit-identical logits, against the production worker and a
-  435-site calibration). Today they are not: logits differ from the first row by about
-  1-2 and the texts diverge after a few tokens. This holds for the 35B on this branch,
-  for the 0.5B and 0.8B models, for main's unmodified backend built at the OLD pin, and
-  for the binaries of 2026-12-15 against today's worker. Two independently built workers
-  give bit-identical masked logits, and no exchange fails verification, so the masked path
-  agrees with itself; what the local path computes instead is not explained. It has to be
-  understood before either path is called the reference.
+- (closed) Masked and local results differed in every run above. Cause: a run with
+  `SHIELDED_PORT` pointing nowhere computes the claimed sites on the CPU backend in fp32
+  unless `SHIELDED_LOCAL_EXACT=1` keeps the int64 field path; the comparison runs had not
+  set it, and `shielded-run.cpp` did not mention it (fixed in its header). With the switch:
+
+  | model, pin | masked vs exact-local logits |
+  |---|---|
+  | qwen2.5-0.5b, old and new pin | bit-identical, 16 tokens |
+  | qwen3.5-0.8b-mtp, old and new pin | bit-identical, 16 tokens |
+  | Qwen4-35B, new pin, experts in the enclave | bit-identical, 16 tokens (47.5 ms/tok masked, 792 ms/tok exact-local) |
+
+  Offloaded experts have no exact local form (the MUL_MAT_ID branch falls to fp32 whatever
+  the switch says; its comment claimed otherwise and is corrected), so that reference does
+  not exist for them. What stands in for it: with `SHIELDED_EXPERT_OFFLOAD=1`, the paired
+  exchange (`SHIELDED_EXPERT_BATCH=1`, 3343 exchanges) and one exchange per expert
+  (`=0`, 8561 exchanges) give bit-identical logits over 8 tokens, both verified.
+- The masked logits of the 0.5b and 0.8b models are not bit-identical between the old and
+  the new pin, although the completions are: the operations the engine computes itself in
+  fp32 (norms, attention, the recurrent state) changed with 304+ upstream commits.
 - Expert offload is slower than keeping the experts in the enclave in this run (167 vs
   82 ms/tok), as it was in the runs of 2026-12-15.
 - The engine here is the portable build (`GGML_NATIVE=OFF`, as the toolchain builds it);

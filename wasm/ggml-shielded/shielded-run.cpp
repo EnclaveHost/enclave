@@ -7,7 +7,10 @@
  * runs an ordinary llama.cpp generation on top of it.
  *
  * What it is for is the measurement, not the tokens: run it once with a worker
- * and once without (SHIELDED_PORT pointing nowhere). The completions must be
+ * and once without (SHIELDED_PORT pointing nowhere, AND SHIELDED_LOCAL_EXACT=1:
+ * without that switch a dead link computes on the CPU backend in fp32, which is
+ * the model's arithmetic but not the field's, and the two runs differ from the
+ * first token). The completions must then be
  * CHARACTER-IDENTICAL, because the offloaded path is exact -- so any difference
  * between them is an offload bug, and any difference from a plain CPU run is the
  * fixed-point encoding, which is a separate and much larger effect. Keeping those

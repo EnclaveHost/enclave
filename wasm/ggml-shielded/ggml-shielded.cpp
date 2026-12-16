@@ -2774,9 +2774,12 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                 }
                 if (local_ok) {
                     const bool live = s.link && !s.link_failed && sh_link_is_live(s.link);
-                    /* In the enclave: a contended card or a dead link, unless
-                     * the exact int64 path was asked for -- the same rule as
-                     * the dense MUL_MAT path. */
+                    /* In the enclave: a contended card or a dead link. Unlike the
+                     * dense MUL_MAT path there is NO exact int64 form of the expert
+                     * product here: SHIELDED_LOCAL_EXACT does not apply, the experts
+                     * are computed in fp32. So a no-worker run is not a reference
+                     * for offloaded experts; compare SHIELDED_EXPERT_BATCH=1 with 0
+                     * against a worker instead (both are field arithmetic). */
                     if (!g_weight_verifier && (!live || (s.contention.contended && !s.probe_group.empty())))
                         local_ok = false;
                 }

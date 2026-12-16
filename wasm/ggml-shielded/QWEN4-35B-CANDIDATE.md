@@ -38,8 +38,9 @@ Checked again on 2026-12-16 on branch `engine/llamacpp-pin-qwen4`, where this ca
 merged with the llama.cpp pin move: Qwen4-35B-A3B Q8_0 runs end to end through the backend
 and a scratch worker built from the branch, with experts in the enclave and with
 `SHIELDED_EXPERT_OFFLOAD=1 SHIELDED_EXPERT_BATCH=1`, no verification failure in either.
-`wasm/llamacpp-pin-62e9a6c.md` has the table and the open questions, one of which (masked
-and local results differ) must be closed before this is trusted.
+Masked logits are bit-identical to the exact local path (`SHIELDED_LOCAL_EXACT=1`) with the
+experts in the enclave, and the paired exchange is bit-identical to one exchange per expert.
+`wasm/llamacpp-pin-62e9a6c.md` has the tables.
 
 Still not checked: a CVM, fleet cards, a production worker, pad accounting under the
 paired path, speculative decoding, and any review of this code.
