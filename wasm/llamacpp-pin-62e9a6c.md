@@ -123,9 +123,54 @@ Open, and NOT caused by the pin or by the 35B changes:
 - The engine here is the portable build (`GGML_NATIVE=OFF`, as the toolchain builds it);
   the numbers of 2026-12-15 (39 ms/tok dense) came from a native build and are not
   comparable.
-- Speculative decoding (DFlash2), rollback, the prefix KV and more than one sequence did
-  not run. `llamacpp-qwen4-v100-fast.patch` is not applied here and has never run with
-  the shielded backend.
+- Rollback by snapshots (`ENCLAVE_GGML_N_RS_SEQ`), the prefix KV and more than one
+  sequence did not run. `llamacpp-qwen4-v100-fast.patch` is not applied here and has
+  never run with the shielded backend.
+
+### Speculative decoding (DFlash2) with the shielded 35B
+
+`llama-server` built from the engine tree at this pin, the shielded backend loaded through
+`GGML_BACKEND_PATH`, the Q8_0 target with experts in the enclave, the DFlash2 draft model
+on the enclave CPU (`-ngld 0`), `--spec-type draft-dflash2 --spec-draft-n-max 3`, greedy,
+96 tokens per prompt.
+
+First result: it did not run. The draft model's first decode ended in
+`blk.3.attn_output.weight: verification FAILED` and a retired link. The backend knows a
+weight by its tensor NAME, and the draft model has tensors named like the target's with
+the same shape (`blk.N.attn_q.weight`, `blk.N.attn_output.weight`, 2048 x 2048): the
+draft's product was exchanged against the target's registered weight. Verification caught
+it, so nothing wrong was used; nothing ran either.
+
+Fix on this branch (`ggml-shielded.cpp`, `sh_weight_is_ours`): a calibrated name belongs to
+the first weight seen under it; a same-named tensor with other data is never claimed and
+computes in the enclave. It only ever declines. Single-model runs are unchanged by it: the
+0.5b masked logits are bit-identical before and after, and the 35B masked run is still
+bit-identical to the exact local path. Limit: the calibration file names tensors, not a
+model, so "first" is the model the caller loads first; binding a calibration to its weights
+is the real fix and is not done.
+
+With the fix:
+
+| prompt | | tok/s | draft accepted / generated | text |
+|---|---|---|---|---|
+| refrigerator, three paragraphs | speculative | 16.5 | 48 / 138 | diverges from the plain run after 219 characters |
+| | plain | 21.6 | - | |
+| C linked-list reversal | speculative | 23.2 | 61 / 98 | identical to the plain run |
+| | plain | 21.9 | - | |
+
+No verification failure. 19510 of 20480 exchanges carried 4 rows (the verify batches).
+What this says and does not:
+- The masked path serves the 2..4-row verify batches of a speculative round, and the
+  recurrent rollback upstream does at this pin works under it.
+- Speculation does not pay in this setup: slower on prose, 6% faster on code. The draft
+  model runs unmasked on the enclave CPU and a 4-row masked verify costs about what four
+  single rows do here. Nothing was tuned.
+- One of two texts differs from the plain run. Greedy speculation is lossless only when a
+  4-row step computes what four 1-row steps compute, and the parts the engine does in fp32
+  do not promise that; the same was seen without the shielded backend. Whether the masked
+  sites contribute was not separated out.
+- The wasi-nn host (`wasm/wasmtime-nn-ggml.patch`) drives MTP drafts, not DFlash2. Serving
+  this from an app needs that host work; this run used `llama-server`.
 - Nothing ran in a CVM, on fleet cards, or against a production worker.
 
 ## Not checked

@@ -343,8 +343,31 @@ struct sh_pool {
     std::vector<struct sh_split_worker *> split_workers;   /* one per non-primary card; process-lifetime */
     std::map<std::string, int> owners;       // activation group -> card, -1 = CPU
     std::map<std::string, int> layers;
+    /* Which tensor a calibrated NAME belongs to: the data of the first weight
+     * seen under it. Calibration, registration and the group tables are all
+     * keyed by tensor name, and a process can hold a second model whose
+     * tensors carry the same names with other weights (a speculative draft
+     * model: blk.3.attn_output.weight, same shape, different matrix). Such a
+     * tensor was taken for the registered one and exchanged against the wrong
+     * weight; verification caught it and retired the link, so nothing wrong
+     * was ever used, but nothing ran either. A same-named tensor with other
+     * data is not ours: it is never claimed and computes in the enclave.
+     * Which model comes first is the caller's to get right -- the calibration
+     * file names tensors, not a model. */
+    std::map<std::string, const void *> weight_id;
 };
 static sh_pool &sh_pool_get() { static sh_pool p; return p; }
+/* caller holds p.mu. False: `w` is a different weight than the one its name belongs to. */
+static bool sh_weight_is_ours(sh_pool &p, const char *nm, const ggml_tensor *w) {
+    if (!w->data) return true;   /* nothing to tell them apart by yet; registration needs the data anyway */
+    auto ins = p.weight_id.emplace(nm, w->data);
+    if (ins.first->second == w->data) return true;
+    static std::set<std::string> told;
+    if (told.insert(nm).second)
+        fprintf(stderr, "[shielded] %s: a second tensor of this name with other weights (another model in this process); "
+                        "it stays in the enclave, the calibration belongs to the first\n", nm);
+    return false;
+}
 static void sh_split_report();   /* defined after sh_split_worker */
 static double sh_split_helper_gemm();
 static double sh_split_helper_post();
@@ -1668,6 +1691,7 @@ static bool sh_claimable(const ggml_tensor *op, bool batch_ok) {
     std::lock_guard<std::mutex> lk(p.mu);
     sh_pool_init(p);
     if (p.invalid || !sh_site_for(*p.cards[0], nm)) return false;
+    if (!sh_weight_is_ours(p, nm, src0)) return false;
     // Collect public weight metadata during scheduler reservation. The first
     // graph then plans whole layers with all their sizes known, rather than
     // filling one GPU while supports_op discovers tensors one at a time.
@@ -1725,6 +1749,7 @@ static bool sh_claimable_mul_mat_id(const ggml_tensor *op, bool batch_ok) {
     std::lock_guard<std::mutex> lk(p.mu);
     sh_pool_init(p);
     if (p.invalid || !sh_site_for(*p.cards[0], nm)) return false;
+    if (!sh_weight_is_ours(p, nm, src0)) return false;
     /* Collect public weight metadata during scheduler reservation, exactly
      * like sh_claimable does for MUL_MAT, so the planner knows the expert
      * tensor's size before the first exchange. A tensor already refused by
