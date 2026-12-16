@@ -198,6 +198,12 @@ struct sh_state {
      * never move, so the link may borrow `w` for its lifetime. */
     struct entry {
         int node = -1;
+        /* MUL_MAT_ID (MoE experts): an entry whose link node is ONE expert of
+         * a [K, N, E] weight tensor. The map key is "<tensor name>#e<e>";
+         * K, N, site, act_scale, inv and out_cols are that expert's own
+         * conventional (N, K) calibration, exactly like a plain weight. */
+        bool expert = false;
+        int expert_id = -1;
         /* Column-split placement (SHIELDED_SPLIT_COLS): this card's link holds
          * the output columns [col0, col0 + ncols) of the weight; N stays the
          * FULL width, because the caller's y row and this entry's descale and
@@ -207,6 +213,11 @@ struct sh_state {
         int64_t col0 = 0, ncols = 0;
         std::vector<int> part_cards, part_nodes;
         std::vector<int64_t> part_col0;
+        /* The E per-expert link nodes of an MUL_MAT_ID tensor, in expert order,
+         * recorded on the entry whose key is the base tensor name (expert 0's
+         * own node also lives there). Empty for ordinary weights.
+         * sh_card_compute's expert loop indexes this. */
+        std::vector<int> expert_nodes;
         std::string name;
         std::vector<int> f_w;           /* one exponent per output column */
         int64_t K = 0, N = 0;
@@ -325,6 +336,10 @@ struct sh_pool {
     std::vector<std::unique_ptr<sh_state>> extra;
     std::vector<sh_state *> cards;
     std::map<std::string, ggml_tensor> pending;
+    /* MUL_MAT_ID expert tensors whose E per-expert registration failed on any
+     * card. sh_plan skips pending entries named here, so a refused expert set
+     * cannot be re-registered (and re-refused) on every graph. */
+    std::set<std::string> pending_refused;
     std::vector<struct sh_split_worker *> split_workers;   /* one per non-primary card; process-lifetime */
     std::map<std::string, int> owners;       // activation group -> card, -1 = CPU
     std::map<std::string, int> layers;
@@ -945,14 +960,27 @@ static int sh_required_cache_read(void *ctx, uint64_t, uint8_t *, size_t) {
 
 static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *prefetch = nullptr,
                         const ggml_tensor *next_source = nullptr,
-                        int64_t split_col0 = 0, int64_t split_ncols = 0) {
+                        int64_t split_col0 = 0, int64_t split_ncols = 0,
+                        int expert_id = -1) {   /* expert_id >= 0: register expert `expert_id` of an MUL_MAT_ID weight as its own link node */
     if (s.weight_cache_failed || s.source_verification_failed) return false;
-    const std::string name = ggml_get_name(w);
+    /* One key per link node: "<tensor name>#e<e>" for the E nodes of a
+     * MUL_MAT_ID weight, the plain tensor name otherwise (ordinary weights). */
+    std::string name = ggml_get_name(w);
+    const char *src_ptr = nullptr;   /* expert e's rows: (char*)w->data + e * w->nb[2] (expert-major) */
+    if (expert_id >= 0) {
+        name += "#e" + std::to_string(expert_id);
+        if (!w->data) { s.refused.insert(name); return false; }
+        src_ptr = (const char *)w->data + (size_t)expert_id * w->nb[2];
+    }
     if (s.weights.count(name)) return true;
     if (s.refused.count(name)) return false;
 
     const int64_t K = w->ne[0], N = w->ne[1];
-    const sh_calib_site *site = sh_site_for(s, name.c_str());
+    /* The site lookup uses the BASE tensor name: calibration is keyed by the
+     * tensor name, and sh_group_key does not strip the "#e<e>" suffix, so the
+     * suffixed link-node key would never match. The suffix stays only in the
+     * weights/refused map keys. */
+    const sh_calib_site *site = sh_site_for(s, ggml_get_name(w));
     if (!site) return false;
     const char *only = getenv("SHIELDED_PUBLIC_WEIGHT_CACHE_ONLY");
     const bool cache_only = only && !strcmp(only, "1");
@@ -967,6 +995,59 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
     }
     if (!sh_layout_fits(K, N, sh_max_m()))
         return false;
+    /* MUL_MAT_ID: w is [K, N, E], one conventional (N, K) q8_0 matrix per
+     * expert, expert-major and contiguous (expert e's rows start at
+     * (char*)w->data + e * w->nb[2]). sh_link_add_weight encodes ONE (N, K)
+     * weight with K % 32 == 0, so this registers E link nodes named
+     * "<tensor name>#e<e>" and never a flattened (N*E, K) matrix. Column
+     * splits do not apply to experts. ANY unexpected shape or per-expert
+     * failure fails the whole weight closed to the enclave (refused), so the
+     * MUL_MAT_ID node finds no owner and stays with the CPU backend. The
+     * claim gate (sh_claimable_mul_mat_id) applies the same gates; this is
+     * the last line before a link node, reached through paths that never
+     * asked. */
+    const int64_t E = w->ne[2];
+    /* w is the weight leaf: its op is GGML_OP_NONE (p.pending stores a copy of
+     * *src0), so w->op can never be GGML_OP_MUL_MAT_ID. Detect the expert
+     * tensor by shape instead: ne[2] > 1 is the [K, N, E] expert weight. The
+     * expert_id < 0 guard also keeps the per-expert recursive call (which
+     * passes expert_id >= 0) from re-entering this branch. */
+    if (expert_id < 0 && w->ne[2] > 1) {
+        if (split_ncols > 0) { s.refused.insert(name); return false; }
+        if (E < 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) { s.refused.insert(name); return false; }
+        if (K % 32 != 0 || K % SH_QK != 0 || w->type != GGML_TYPE_Q8_0) { s.refused.insert(name); return false; }
+        if (w->buffer && strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)), "REPACK")) {
+            SH_LOG("%s: lives in a %s buffer - the CPU backend repacked its expert rows; staying in the enclave\n",
+                   name.c_str(), ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)));
+            s.refused.insert(name);
+            return false;
+        }
+        const size_t one = (size_t)ggml_row_size(w->type, K) * (size_t)N;
+        if (!w->data || ggml_nbytes(w) != one * (size_t)E) { s.refused.insert(name); return false; }
+        /* Budget first, exactly like the whole-weight path below: the E experts
+         * cost E times one weight's device bytes, checked BEFORE any encoding. */
+        const int64_t dev_add = E * (K * N + (int64_t)sh_max_m() * (3 * K + N * 4));
+        if (s.reserve_cap > 0 && s.device_bytes + dev_add > s.reserve_cap) {
+            if (!s.budget_full_logged) {
+                SH_LOG("reservation full: %lld of %lld device bytes placed; %s and later "
+                       "calibrated sites stay on CPU (raise the GPU share to offload more)\n",
+                       (long long)s.device_bytes, (long long)s.reserve_cap, name.c_str());
+                s.budget_full_logged = true;
+            }
+            s.refused.insert(name);
+            return false;
+        }
+        for (int64_t ee = 0; ee < E; ee++) {
+            if (!sh_register(s, w, nullptr, nullptr, 0, 0, (int)ee)) {
+                SH_LOG("%s: expert %lld refused; the whole expert tensor stays in the enclave\n",
+                       name.c_str(), (long long)ee);
+                s.refused.insert(name);
+                return false;
+            }
+        }
+        return true;
+    }
+    if (expert_id < 0 && E != 1) { s.refused.insert(name); return false; }   /* the per-expert recursion (expert_id >= 0) keeps E > 1 and must NOT be refused; only a rank-3 tensor that did not arrive through the expert branch is */
     if (K % SH_QK != 0) return false;
     /* Same pair of gates supports_op applied; registration re-checks them
      * because it is also reached through paths that never asked it. */
@@ -1050,7 +1131,7 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
         }
     }
     if (!hit) {
-    const void *source = w->data;
+    const void *source = expert_id >= 0 ? (const void *)src_ptr : (const void *)w->data;
     sh_source_bytes private_source;
     if (g_weight_verifier) {
         // Hashing the mapping and encoding it afterwards would race hostile
@@ -1059,9 +1140,11 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
          * quantization: the verifier is told w->type and w->ne and checks the
          * digest of what the host supplied. Conversion happens after, on this
          * private copy, so a hostile page replacement still cannot reach it. */
-        const size_t nbytes = ggml_nbytes(w);
+        const size_t nbytes = expert_id >= 0
+            ? (size_t)ggml_row_size(w->type, K) * (size_t)N   /* ONE expert's (N, K) rows */
+            : ggml_nbytes(w);
         bool valid = sh_source_type_ok(w->type) && sh_source_geometry_ok(w->type, K) && K > 0 && N > 0 &&
-                     w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && source &&
+                     w->ne[2] == (expert_id >= 0 ? E : 1) && w->ne[3] == 1 && ggml_is_contiguous(w) && source &&
                      nbytes == (size_t)ggml_row_size(w->type, K) * (size_t)N;
         if (valid) {
             const size_t bytes = nbytes;
@@ -1079,13 +1162,20 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
             if (valid) {
                 if (!prefetch) tr = profile_registration ? sh_now_ms() : 0;
                 if (!prefetched) {
-                    if (sh_is_weight_source(w)) valid = sh_source_read_for_registration(w, private_source.data(), bytes);
+                    if (expert_id >= 0) memcpy(private_source.data(), source, bytes);   /* one expert's own rows; never the source-store path */
+                    else if (sh_is_weight_source(w)) valid = sh_source_read_for_registration(w, private_source.data(), bytes);
                     else memcpy(private_source.data(), source, bytes);
                 }
                 const double ta = profile_registration ? sh_now_ms() : 0;
                 if (valid && prefetch) prefetch->start(next_source);
-                valid = valid && g_weight_verifier(g_weight_verifier_ctx, name.c_str(), (uint32_t)w->type,
-                                                   w->ne, private_source.data(), bytes) == SH_OK;
+                if (expert_id >= 0) {
+                    int64_t one_expert[4] = { K, N, 1, 1 };   /* this expert's own (N, K) weight */
+                    valid = valid && g_weight_verifier(g_weight_verifier_ctx, name.c_str(), (uint32_t)w->type,
+                                                       one_expert, private_source.data(), bytes) == SH_OK;
+                } else {
+                    valid = valid && g_weight_verifier(g_weight_verifier_ctx, name.c_str(), (uint32_t)w->type,
+                                                       w->ne, private_source.data(), bytes) == SH_OK;
+                }
                 if (profile_registration) {
                     source_read_ms = ta - tr;
                     source_auth_ms = sh_now_ms() - ta;
@@ -1268,11 +1358,14 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
     const int node = sh_link_add_weight(s.link, name.c_str(), stored.w.data(), K, link_N, sh_max_m(), share);
     if (node < 0) {
         SH_LOG("%s: %s\n", name.c_str(), sh_link_last_error(s.link));
-        s.weights.erase(name); s.refused.insert(name);
+        s.weights.erase(name);
+        if (expert_id < 0) s.refused.insert(name);   /* an expert failure names the whole tensor via the MUL_MAT_ID loop */
         return false;
     }
     const double t_checks = profile_registration ? sh_now_ms() : 0;
     stored.node = node;
+    stored.expert = expert_id >= 0;
+    stored.expert_id = expert_id;
     if (cache_only) {
         if (sh_link_set_weight_reader(s.link, node, sh_required_cache_read, &stored) != SH_OK) {
             // Keep the borrowed vector alive on failure; the entire model
@@ -1335,7 +1428,10 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
                 name.c_str(), original_bytes, sh_compact_bytes(stored.compact.get()));
     }
 #endif
-    s.device_bytes += dev_add;   /* committed to the card; counts against reserve_cap */
+    /* The MUL_MAT_ID path checks the whole tensor's budget before its first
+     * expert; each expert entry then counts its own share, exactly once. */
+    if (expert_id < 0) s.device_bytes += dev_add;
+    else s.device_bytes += K * N + (int64_t)sh_max_m() * (3 * K + N * 4);   /* committed to the card */
     if (share < 0) s.group_first[stored.group] = node;
     s.group_members[stored.group].push_back(name);
     if (s.probe_group.empty()) s.probe_group = stored.group;
@@ -1347,6 +1443,15 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
                 name.c_str(), t_source - t0, source_read_ms, source_auth_ms,
                 t_encode - t_source, t_setup - t_encode, t_cache - t_setup,
                 t_checks - t_cache, t_done - t_checks, t_done - t0, hit ? 1 : 0, catalog_read_ms);
+    }
+    if (expert_id >= 0) {
+        /* Expert e's link node is recorded on the base-name entry so
+         * sh_card_compute can index the E nodes of one exchange. */
+        const std::string base = ggml_get_name(w);
+        auto &base_entry = s.weights[base];
+        if (expert_id == 0 && base_entry.expert_nodes.empty())
+            base_entry.expert_nodes.assign((size_t)E, -1);
+        if (!base_entry.expert_nodes.empty()) base_entry.expert_nodes[(size_t)expert_id] = node;
     }
     SH_LOG("registered %s K=%lld N=%lld f_w=%d..%d act_frac=%d outliers=%zu group=%s (%.0f ms)\n",
            name.c_str(), (long long)K, (long long)N, lo, hi, site->act_frac, nout, stored.group.c_str(), sh_now_ms() - t0);
@@ -1368,8 +1473,10 @@ static void sh_plan(sh_pool &p) {
     if (p.invalid || p.pending.empty()) return;
     using weights = std::vector<const ggml_tensor *>;
     std::map<std::string, std::map<std::string, weights>> layers;
-    for (auto &kv : p.pending)
+    for (auto &kv : p.pending) {
+        if (p.pending_refused.count(kv.first)) continue;   /* its E experts were refused once; never re-registered */
         layers[sh_layer_key(kv.first)][sh_group_key(kv.first)].push_back(&kv.second);
+    }
     const char *ahead = getenv("SHIELDED_SOURCE_PREFETCH");
     const bool want_ahead = ahead && !strcmp(ahead, "1");
     if ((ahead && *ahead && strcmp(ahead, "0") && !want_ahead) ||
@@ -1411,7 +1518,7 @@ static void sh_plan(sh_pool &p) {
          * run to card 0, which fans each exchange out. */
         const size_t nc = p.cards.size();
         for (auto &layer : layers) for (auto &grp : layer.second) {
-            p.owners[grp.first] = 0;
+            p.owners[grp.first] = 0;   /* sh_register refuses column splits of expert tensors, so these stay local */
             for (auto *w : grp.second) {
                 const int64_t N = w->ne[1];
                 const std::string wname = ggml_get_name(w);
@@ -1499,9 +1606,15 @@ static void sh_plan(sh_pool &p) {
                    p.cards[card]->host.c_str(), p.cards[card]->port, (long long)bytes);
             for (auto *w : g.second) {
                 const ggml_tensor *next = want_ahead && ++source_index < ordered.size() ? ordered[source_index] : nullptr;
-                if (!sh_register(*p.cards[card], w, want_ahead ? &prefetch : nullptr, next) && g_weight_verifier) {
-                    p.cards[card]->source_verification_failed = true;
-                    fprintf(stderr, "[shielded] %s: authenticated registration failed; aborting model load\n", ggml_get_name(w));
+                if (!sh_register(*p.cards[card], w, want_ahead ? &prefetch : nullptr, next)) {
+                    /* same shape detection as sh_register: the weight leaf's
+                     * op is GGML_OP_NONE, never GGML_OP_MUL_MAT_ID */
+                    if (w->ne[2] > 1)
+                        p.pending_refused.insert(ggml_get_name(w));   /* the E expert nodes failed; keep the tensor off pending forever */
+                    if (g_weight_verifier) {
+                        p.cards[card]->source_verification_failed = true;
+                        fprintf(stderr, "[shielded] %s: authenticated registration failed; aborting model load\n", ggml_get_name(w));
+                    }
                 }
                 if (p.cards[card]->weight_cache_failed || p.cards[card]->source_verification_failed) { p.pending.clear(); return; }
             }
@@ -1524,11 +1637,14 @@ static void ggml_backend_shielded_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static bool sh_claimable_mul_mat_id(const ggml_tensor *op, bool batch_ok);
+
 /* Claimable at all: a calibrated q8_0 weight times an f32 activation, above the
  * size floor. Collects the public weight metadata on first sight of its data,
  * so the planner knows complete layer sizes before the first exchange.
  * `batch_ok` additionally applies the batch-width policy. */
 static bool sh_claimable(const ggml_tensor *op, bool batch_ok) {
+    if (op->op == GGML_OP_MUL_MAT_ID) return sh_claimable_mul_mat_id(op, batch_ok);
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor *src0 = op->src[0];
     const ggml_tensor *src1 = op->src[1];
@@ -1563,6 +1679,66 @@ static bool sh_claimable(const ggml_tensor *op, bool batch_ok) {
     /* Wider than one exchange: stays in the enclave unless SHIELDED_WIDE=1, in
      * which case the link exchanges it in max_m-row chunks (shielded-tee.c). */
     if (batch_ok && src1->ne[1] > sh_max_m() && !g_weight_verifier && !sh_env_wide()) return false;
+    if (!g_weight_verifier && p.owners.count(sh_group_key(nm)) && owner < 0) return false;
+    if (!g_weight_verifier && owner >= 0 && p.cards[owner]->contention.contended && sh_group_key(nm) != p.cards[owner]->probe_group) return false;
+    return true;
+}
+
+/* MUL_MAT_ID (MoE experts): src0 is [K, N, E] -- one conventional (N, K)
+ * q8_0 matrix per expert, expert-major and contiguous; src1 is the f32
+ * activation [K, 1, n_tokens]; src2 is the i32 expert ids [n_expert_used,
+ * n_tokens] with -1 zeroing that output row. Every shape gate the MUL_MAT
+ * path applies to a single weight applies here per expert. The per-expert
+ * exchange and registration live in sh_card_compute / sh_register (later
+ * patch); claiming only gates the op. */
+static bool sh_claimable_mul_mat_id(const ggml_tensor *op, bool batch_ok) {
+    const ggml_tensor *src0 = op->src[0];   /* [K, N, E] experts */
+    const ggml_tensor *src1 = op->src[1];   /* [K, 1, n_tokens] activations */
+    const ggml_tensor *src2 = op->src[2];   /* [n_expert_used, n_tokens] ids */
+    if (!src0 || !src1 || !src2) return false;
+    if (sh_env_int("SHIELDED_EXPERT_OFFLOAD", 0) != 1) return false;   /* experts stay in the enclave unless opted in: offloading reveals each token's expert routing to the workers */
+    if (!sh_source_type_ok(src0->type)) return false;    /* q8_0, or a quantization we can convert */
+    if (src1->type != GGML_TYPE_F32) return false;
+    if (src2->type != GGML_TYPE_I32) return false;
+    if (op->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;   /* src2 is NOT checked: the ids tensor is a ggml_view_4d of an argsort over all experts (ggml_argsort_top_k), so it is never contiguous; only its nb[0] == sizeof(int32_t) matters and every reader uses ids->nb[0]/nb[1] */
+        if (src2->nb[0] != sizeof(int32_t)) return false;
+    if (src0->ne[3] != 1) return false;                 /* [K, N, E], not higher rank */
+    if (src1->ne[3] != 1) return false;   /* token count is ne[2]; T > 1 is valid */
+    if (src2->ne[3] != 1) return false;   /* ids is [n_expert_used, T]; token count is ne[1], T > 1 is valid */
+            if (src2->nb[1] != (size_t)src2->ne[0] * sizeof(int32_t) && src2->nb[1] % sizeof(int32_t) != 0) return false;   /* ids row stride: any multiple of 4 bytes works (the argsort view's stride is expert_count*4); every reader uses ids->nb[1] */
+    if (src0->ne[0] == 0 || src0->ne[1] == 0 || src0->ne[2] == 0) return false;
+    if (src0->ne[0] % SH_QK != 0 || src0->ne[0] % 16 != 0) return false;
+    if (!sh_source_geometry_ok(src0->type, src0->ne[0])) return false;
+    if (sh_is_repacked(src0)) return false;   /* not this type's bytes any more */
+    /* A weight tensor has a name and calibration; activation-activation
+     * products have neither and must never come here. */
+    const char *nm = ggml_get_name(src0);
+    if (!nm || !*nm) return false;
+    /* Per-expert floor: each expert matrix is K*N MACs per token, and one
+     * expert may serve any token, so the floor applies per expert. */
+    if (src0->ne[0] * src0->ne[1] < sh_min_macs()) return false;
+    /* q8_0 experts carry no scales (llama-graph passes them only for the
+     * quantizations get_weight_scale handles; q8_0 has none). */
+    if (op->src[3] || op->src[4]) return false;
+    sh_pool &p = sh_pool_get();
+    std::lock_guard<std::mutex> lk(p.mu);
+    sh_pool_init(p);
+    if (p.invalid || !sh_site_for(*p.cards[0], nm)) return false;
+    /* Collect public weight metadata during scheduler reservation, exactly
+     * like sh_claimable does for MUL_MAT, so the planner knows the expert
+     * tensor's size before the first exchange. A tensor already refused by
+     * sh_plan's expert loop (p.pending_refused) is NOT re-queued: its E nodes
+     * failed once and will fail again. */
+    int owner = sh_owner(p, src0);
+    if (src0->data && !p.pending_refused.count(nm) &&
+        (owner < 0 || !p.cards[owner]->weights.count(nm)) && !p.owners.count(sh_group_key(nm)))
+        p.pending[nm] = *src0;
+    else if (src0->data && !p.pending_refused.count(nm) && owner >= 0 &&
+             !p.cards[owner]->weights.count(nm) && !p.cards[owner]->refused.count(nm))
+        p.pending[nm] = *src0;
+    /* Wider than one exchange: stays in the enclave unless SHIELDED_WIDE=1. */
+    if (batch_ok && src1->ne[2] > sh_max_m() && !g_weight_verifier && !sh_env_wide()) return false;
     if (!g_weight_verifier && p.owners.count(sh_group_key(nm)) && owner < 0) return false;
     if (!g_weight_verifier && owner >= 0 && p.cards[owner]->contention.contended && sh_group_key(nm) != p.cards[owner]->probe_group) return false;
     return true;
@@ -1975,6 +2151,11 @@ static void sh_idle_run(void *ctx) {
 
 static int sh_graph_node_owner(sh_pool &p, const ggml_tensor *node) {
     if (node->op == GGML_OP_MUL_MAT) return sh_owner(p, node->src[0]);
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        /* No sh_claimable() here: the caller holds p.mu and the claim gate locks it again (deadlock).
+         * The gate already ran at scheduling time; an unregistered expert tensor has no owner (-1). */
+        return sh_owner(p, node->src[0]);
+    }
     sh_fusion_pattern pattern;
     return sh_local_island_pattern(node, pattern) ? sh_owner(p, pattern.first->src[0]) : -1;
 }
@@ -2081,6 +2262,59 @@ static bool sh_cpu_lead_rows(const ggml_tensor *w, const ggml_tensor *a, ggml_te
     out->flags |= GGML_TENSOR_FLAG_COMPUTE;    /* the CPU backend skips a node without it (no build_forward_expand here) */
     const bool ok = av->data != nullptr && out->nb[1] == dst->nb[1] && ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
     ggml_free(ctx);
+    return ok;
+}
+
+/* The MUL_MAT_ID escape hatch: exactly the ggml semantics on the CPU backend,
+ * in the enclave. dst[:, i, t] = W_e x b[:, i % nb1, t] for e = ids[i, t] >= 0;
+ * rows whose id is -1 are zeroed. Used by the same fail-closed paths as
+ * sh_plain_mul_mat: claimed but never registered, a link that cannot run the
+ * exchange, or no owner at all. Never returns FAILED for a shape problem. */
+static bool sh_cpu_mul_mat_id(ggml_tensor *node) {
+    ggml_backend_t be = sh_cpu_backend();
+    if (!be) return false;
+    bool ok = false;
+    const ggml_tensor *w = node->src[0];   /* [K, N, E] */
+    const ggml_tensor *b = node->src[1];   /* [K, nb1, n_tokens] f32 */
+    const ggml_tensor *ids = node->src[2]; /* [n_expert_used, n_tokens] i32: (i, t) is byte i*ids->nb[0] + t*ids->nb[1] (slot id * nb[0], token * nb[1], exactly as ggml-cpu reads it) */
+    const int64_t K = w->ne[0], N = w->ne[1], E = w->ne[2];
+    const int64_t nb1 = b->ne[1], T = b->ne[2];
+    ok = K > 0 && w->nb[2] == (int64_t)ggml_row_size(w->type, K) * (size_t)N;
+    if (ok) {
+        const size_t row_bytes = (size_t)ggml_row_size(w->type, K) * (size_t)N;
+        const int64_t nused = ids->ne[0];
+        for (int64_t i = 0; i < nused && ok; i++) {
+            for (int64_t t = 0; t < T && ok; t++) {
+                const int32_t e = ((const int32_t *)((const char *)ids->data + (size_t)i * ids->nb[0] + (size_t)t * ids->nb[1]))[0];
+                float *drow = (float *)((char *)node->data + (size_t)i * node->nb[1] + (size_t)t * node->nb[2]);
+                if (e < 0 || e >= E) { memset(drow, 0, (size_t)N * sizeof(float)); continue; }
+                /* One context per (i, t): the graph holds three tensors, and a
+                 * context sized for a handful would be exhausted by the second
+                 * iteration. ggml_view_2d takes (ctx, src, ne0, ne1, nb1, nb2)
+                 * and a zero offset: the expert's own base pointer and b's
+                 * slot/token offset go into the src pointer itself. */
+                ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(8, false) + 1024, nullptr, true };
+                ggml_context *ctx = ggml_init(ip);
+                if (!ctx) { ok = false; break; }
+                ggml_tensor *we = ggml_view_2d(ctx, const_cast<ggml_tensor *>(w), K, N, w->nb[1], 0);
+                we->data = (char *)w->data + (size_t)e * row_bytes;
+                we->buffer = w->buffer;
+                ggml_tensor *be_t = ggml_view_2d(ctx, const_cast<ggml_tensor *>(b), K, 1, b->nb[1], 0);
+                be_t->data = (char *)b->data + (size_t)(nb1 > 1 ? i % nb1 : 0) * b->nb[1] + (size_t)t * b->nb[2];
+                be_t->buffer = b->buffer;
+                ggml_tensor *out = ggml_mul_mat(ctx, we, be_t);
+                out->data = drow;
+                out->buffer = node->buffer;
+                ggml_cgraph *gf = ggml_new_graph_custom(ctx, 8, false);
+                ggml_graph_add_node(gf, out);
+                out->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                const int64_t row_stride = N * (int64_t)sizeof(float);
+                ok = out->nb[1] == row_stride &&
+                     ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+                ggml_free(ctx);
+            }
+        }
+    }
     return ok;
 }
 
@@ -2473,6 +2707,9 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         for (int i = 0; i < n; i++) {
             const ggml_tensor *nd = ggml_graph_node(cgraph, i);
             if (nd->op == GGML_OP_MUL_MAT && nd->src[1] && nd->src[1]->ne[1] > widest) widest = nd->src[1]->ne[1];
+            /* MUL_MAT_ID: one row per (slot, token) pair; the widest batch is
+             * src[1]->ne[2] (the slots of b). */
+            if (nd->op == GGML_OP_MUL_MAT_ID && nd->src[1] && nd->src[1]->ne[2] > widest) widest = nd->src[1]->ne[2];
         }
         if (widest > 0) s.graph_w[widest <= 1 ? 0 : widest <= 4 ? 1 : widest <= 8 ? 2 : 3]++;
     }
@@ -2501,6 +2738,255 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         if (done[i]) continue;
         ggml_tensor *node = ggml_graph_node(cgraph, i);
         if (sh_is_meta(node)) continue;
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            /* One exchange per SELECTED expert. b is encoded once per slot row
+             * (nb1 rows, gathered from b[:, i % nb1, t]) and the group's token
+             * rows are grouped by expert: expert e's rows are the (i, t) pairs
+             * whose id is e. Each group runs one sh_link_gemm on the expert's
+             * link node (<base>#e<e>, with that expert's own calibration site)
+             * and the result rows are scattered back into dst honoring the
+             * nb strides; rows whose id is -1 are zeroed.
+             * Fail closed: no registered link node, a dead link, or an exchange
+             * that fails computes the node on the enclave CPU path the way an
+             * unclaimed node is handled -- never GGML_STATUS_FAILED. */
+            const ggml_tensor *w = node->src[0];   /* [K, N, E] */
+            const ggml_tensor *b = node->src[1];   /* [K, nb1, T] f32 */
+            const ggml_tensor *ids = node->src[2]; /* [nused, T] i32 */
+            const int64_t K = w->ne[0], N = w->ne[1], E = w->ne[2];
+            const int64_t nb1 = b->ne[1], T = b->ne[2];
+            const int64_t nused = ids->ne[0];
+            const char *base = ggml_get_name(w);
+            bool local_ok = true;   /* the whole node computed in the enclave */
+            if (K % 32 != 0 || nb1 < 1 || nb1 > nused || (nused > 0 && nb1 > 0 && nused % nb1 != 0)) {
+                local_ok = false;   /* a shape the expert path cannot honour: enclave CPU, fail closed */
+            } else {
+                /* Group the (i, t) pairs by expert. */
+                std::vector<std::vector<int64_t>> rows((size_t)E);
+                for (int64_t i2 = 0; i2 < nused && local_ok; i2++) {
+                    for (int64_t t = 0; t < T; t++) {
+                        /* ids is [nused, T]: element (i2, t) is at
+                         * i2*ids->nb[0] + t*ids->nb[1], NOT i2*T + t. */
+                        const int32_t e = ((const int32_t *)((const char *)ids->data + (size_t)i2 * ids->nb[0] + (size_t)t * ids->nb[1]))[0];
+                        if (e < 0) continue;                 /* zeroed below */
+                        if (e >= E) { local_ok = false; break; }
+                        rows[(size_t)e].push_back(i2 * T + t);
+                    }
+                }
+                if (local_ok) {
+                    const bool live = s.link && !s.link_failed && sh_link_is_live(s.link);
+                    /* In the enclave: a contended card or a dead link, unless
+                     * the exact int64 path was asked for -- the same rule as
+                     * the dense MUL_MAT path. */
+                    if (!g_weight_verifier && (!live || (s.contention.contended && !s.probe_group.empty())))
+                        local_ok = false;
+                }
+                if (local_ok) {
+                    std::vector<int64_t> &xg = s.x_gpu;      /* scratch: m_e x K, reused per group */
+                    std::vector<float> xf;                   /* gathered inputs: NEVER the encode destination */
+                    /* Batched expert exchange (SHIELDED_EXPERT_BATCH=1, one token): every
+                     * selected expert contributes one row, each masked under its own
+                     * expert's pad, and the whole node is ONE paired round trip. */
+                    bool batched_done = false;
+                    if (T == 1 && sh_env_int("SHIELDED_EXPERT_BATCH", 0) == 1) {
+                        int sel[8]; int nsel = 0; bool can = true;
+                        for (int64_t e = 0; e < E && can; e++) {
+                            if (rows[(size_t)e].empty()) continue;
+                            if (rows[(size_t)e].size() != 1 || nsel >= 8) { can = false; break; }
+                            sel[nsel++] = (int)e;
+                        }
+                        const sh_state::entry *ents[8]; int nodes8[8];
+                        for (int j = 0; j < nsel && can; j++) {
+                            std::string ename = base; ename += "#e" + std::to_string(sel[j]);
+                            auto it = s.weights.find(ename);
+                            if (it == s.weights.end() || it->second.K != K || it->second.N != N) { can = false; break; }
+                            ents[j] = &it->second; nodes8[j] = it->second.node;
+                        }
+                        if (can && nsel > 0) {
+                            xf.resize((size_t)nsel * K);
+                            xg.resize((size_t)nsel * K);
+                            std::vector<std::vector<int64_t>> xts((size_t)nsel);
+                            for (int j = 0; j < nsel; j++) {
+                                const int64_t idx = rows[(size_t)sel[j]][0];
+                                const int64_t it2 = idx / T, t = idx % T;
+                                const float *src = (const float *)((char *)b->data + (size_t)(nb1 > 1 ? it2 % nb1 : 0) * b->nb[1] + (size_t)t * b->nb[2]);
+                                float *xr = xf.data() + (size_t)j * K;
+                                int64_t *gr = xg.data() + (size_t)j * K;
+                                memcpy(xr, src, (size_t)K * sizeof(float));
+                                bool wide = false;
+                                if (!simd->encode_checked(xr, (size_t)K, ents[j]->act_scale, (float)SH_FV_X_LIMIT, gr)) {
+                                    if (ents[j]->encode_limit <= (float)SH_FV_X_LIMIT ||
+                                        !simd->encode_checked(xr, (size_t)K, ents[j]->act_scale, ents[j]->encode_limit, gr)) {
+                                        fprintf(stderr, "[shielded] %s: nonfinite or unsupported activation range; aborting the graph\n", base);
+                                        return GGML_STATUS_FAILED;
+                                    }
+                                    wide = true;
+                                }
+                                const size_t nout = ents[j]->site ? ents[j]->site->outliers.size() : 0;
+                                xts[(size_t)j].resize(nout);
+                                for (size_t c = 0; c < nout; c++) {
+                                    const int64_t k = ents[j]->site->outliers[c];
+                                    xts[(size_t)j][c] = gr[k];
+                                    gr[k] = 0;
+                                }
+                                if (wide && !simd->values_within(gr, (size_t)K, SH_FV_X_LIMIT)) {
+                                    fprintf(stderr, "[shielded] %s: unsupported non-outlier activation range; aborting the graph\n", base);
+                                    return GGML_STATUS_FAILED;
+                                }
+                            }
+                            std::vector<int64_t> y((size_t)nsel * N);
+                            int64_t *yp[8];
+                            for (int j = 0; j < nsel; j++) yp[j] = y.data() + (size_t)j * N;
+                            const int rcb = sh_link_gemm_paired(s.link, nodes8, (size_t)nsel, xg.data(), yp);
+                            if (rcb == SH_ERR_VERIFY) {
+                                s.verify_fail++;
+                                fprintf(stderr, "[shielded] %s: batched expert verify failure\n", base);
+                                return GGML_STATUS_FAILED;
+                            }
+                            if (rcb != SH_OK) {
+                                static bool told_b = false;
+                                if (!told_b) { told_b = true; fprintf(stderr, "[shielded] %s: batched expert exchange failed (%s); using the per-expert path\n", base, sh_link_last_error(s.link)); }
+                            } else {
+                                for (int j = 0; j < nsel; j++) {
+                                    int64_t *yr = y.data() + (size_t)j * N;
+                                    const size_t nout = xts[(size_t)j].size();
+                                    if (nout) simd->outlier_add(xts[(size_t)j].data(), ents[j]->out_cols.data(), (int)nout, N, yr);
+                                    const int64_t idx = rows[(size_t)sel[j]][0];
+                                    const int64_t i2 = idx / T, t = idx % T;
+                                    float *drow = (float *)((char *)node->data + (size_t)i2 * node->nb[1] + (size_t)t * node->nb[2]);
+                                    simd->descale(yr, ents[j]->inv.data(), (size_t)N, drow);
+                                }
+                                s.offloaded_nodes += (uint64_t)nsel; s.exchanges++;
+                                s.macs += (uint64_t)nsel * (uint64_t)K * (uint64_t)N;
+                                batched_done = true;
+                            }
+                        }
+                    }
+                    for (int64_t e = 0; e < E && local_ok && !batched_done; e++) {
+                        const auto &grp = rows[(size_t)e];
+                        if (grp.empty()) continue;
+                        const int64_t m_e = (int64_t)grp.size();
+                        /* One link node per expert: <base>#e<e>. */
+                        std::string ename = base; ename += "#e" + std::to_string(e);
+                        auto it = s.weights.find(ename);
+                        if (it == s.weights.end()) {
+                            static std::set<std::string> told;
+                            if (told.insert(ename).second)
+                                fprintf(stderr, "[shielded] %s: claimed but expert %lld not registered; computing the node in the enclave\n", base, (long long)e);
+                            local_ok = false;
+                            break;
+                        }
+                        const sh_state::entry &e0 = it->second;
+                        if (e0.K != K || e0.N != N) { local_ok = false; break; }
+                        const size_t nout = e0.site ? e0.site->outliers.size() : 0;
+                        /* Gather the group's input rows: b[:, i % nb1, t].
+                         * The encoder reads packed floats and writes int64
+                         * results in parallel, so src and dst MUST be separate
+                         * buffers: encoding in place would let an 8-byte write
+                         * overwrite a float not yet read. */
+                        xf.resize((size_t)m_e * K);
+                        for (int64_t r = 0; r < m_e; r++) {
+                            const int64_t it2 = grp[(size_t)r] / T, t = grp[(size_t)r] % T;
+                            const float *src = (const float *)((char *)b->data + (size_t)(nb1 > 1 ? it2 % nb1 : 0) * b->nb[1] + (size_t)t * b->nb[2]);
+                            memcpy(xf.data() + (size_t)r * K, src, (size_t)K * sizeof(float));
+                        }
+                        xg.resize((size_t)m_e * K);
+                        /* Encode x_field = round(x * 2^af) with the outlier
+                         * channels held back -- the dense path's encoder. */
+                        struct sh_enc_range { const sh_simd *simd; const float *src; float scale, limit; int64_t *dst; std::atomic<int> bad, wide; }
+                            er = { simd, xf.data(), e0.act_scale, e0.encode_limit, xg.data(), {0}, {0} };
+                        sh_par_for((int64_t)m_e * K, 1024, [](void *ctx, int64_t lo, int64_t hi) {
+                            auto *e = (sh_enc_range *)ctx;
+                            if (!e->simd->encode_checked(e->src + lo, (size_t)(hi - lo), e->scale,
+                                                         (float)SH_FV_X_LIMIT, e->dst + lo)) {
+                                if (e->limit <= (float)SH_FV_X_LIMIT ||
+                                    !e->simd->encode_checked(e->src + lo, (size_t)(hi - lo), e->scale, e->limit, e->dst + lo))
+                                    e->bad.store(1, std::memory_order_relaxed);
+                                else e->wide.store(1, std::memory_order_relaxed);
+                            }
+                        }, &er);
+                        if (er.bad.load(std::memory_order_relaxed)) {
+                            fprintf(stderr, "[shielded] %s: nonfinite or unsupported activation range; aborting the graph\n", base);
+                            return GGML_STATUS_FAILED;
+                        }
+                        std::vector<int64_t> xt;
+                        if (nout) {
+                            xt.resize((size_t)m_e * nout);
+                            for (int64_t r = 0; r < m_e; r++)
+                                for (size_t c = 0; c < nout; c++) {
+                                    const int64_t k = e0.site->outliers[c];
+                                    xt[(size_t)r * nout + c] = xg[(size_t)r * K + k];
+                                    xg[(size_t)r * K + k] = 0;
+                                }
+                            if (er.wide.load(std::memory_order_relaxed) &&
+                                !simd->values_within(xg.data(), (size_t)m_e * K, SH_FV_X_LIMIT)) {
+                                fprintf(stderr, "[shielded] %s: unsupported non-outlier activation range; aborting the graph\n", base);
+                                return GGML_STATUS_FAILED;
+                            }
+                        }
+                        /* One exchange per selected expert, in max_m-row
+                         * chunks. A transport or bookkeeping failure drops the
+                         * WHOLE node to the enclave (fail closed); only a
+                         * verification failure is permanent. */
+                        int rc2 = SH_OK;
+                        for (int64_t at = 0; at < m_e && rc2 == SH_OK;) {
+                            const int32_t rows2 = (int32_t)std::min<int64_t>(sh_max_m(), m_e - at);
+                            std::vector<int64_t> y((size_t)rows2 * N);
+                            int64_t *yp[1] = { y.data() };
+                            int nodes2[1] = { e0.node };
+                            rc2 = sh_link_gemm(s.link, nodes2, 1, xg.data() + (size_t)at * K, rows2, yp);
+                            if (rc2 == SH_ERR_VERIFY) {
+                                s.verify_fail++;
+                                fprintf(stderr, "[shielded] %s: expert %lld verify failure\n", base, (long long)e);
+                                return GGML_STATUS_FAILED;
+                            }
+                            if (rc2 != SH_OK) break;
+                            for (int32_t r = 0; r < rows2; r++) {
+                                int64_t *yr = y.data() + (size_t)r * N;
+                                if (nout) simd->outlier_add(xt.data() + (size_t)(at + r) * nout, e0.out_cols.data(), (int)nout, N, yr);
+                                /* Scatter: dst[:, i, t] with nb strides. */
+                                const int64_t idx = grp[(size_t)(at + r)];
+                                const int64_t i2 = idx / T, t = idx % T;
+                                float *drow = (float *)((char *)node->data + (size_t)i2 * node->nb[1] + (size_t)t * node->nb[2]);
+                                simd->descale(yr, e0.inv.data(), (size_t)N, drow);
+                            }
+                            at += rows2;
+                            s.m_hist[rows2 < 1 ? 0 : rows2 > 9 ? 9 : rows2]++;
+                        }
+                        if (rc2 != SH_OK) {
+                            static std::set<std::string> told;
+                            if (told.insert(ename).second)
+                                fprintf(stderr, "[shielded] %s: expert %lld exchange failed (%s); computing the node in the enclave\n",
+                                        base, (long long)e, sh_link_last_error(s.link));
+                            local_ok = false;
+                            break;
+                        }
+                        s.offloaded_nodes++; s.exchanges++;
+                        s.macs += (uint64_t)m_e * (uint64_t)K * (uint64_t)N;
+                    }
+                }
+            }
+            if (!local_ok) {
+                if (!sh_cpu_mul_mat_id(node)) {
+                    /* The CPU fallback exists to keep the model correct; if it
+                     * too fails, failing the graph is the only honest answer --
+                     * a zeroed row would be a silently wrong token. */
+                    fprintf(stderr, "[shielded] %s: claimed MUL_MAT_ID could not be computed in the enclave; failing the graph\n", base);
+                    return GGML_STATUS_FAILED;
+                }
+                s.local_nodes++; done[i] = 1; if (!idx_of.empty()) produced[i] = 1;
+                continue;
+            }
+            /* Zero the rows whose id is -1. */
+            for (int64_t i2 = 0; i2 < nused; i2++) {
+                for (int64_t t = 0; t < T; t++) {
+                    const int32_t e = ((const int32_t *)((const char *)ids->data + (size_t)i2 * ids->nb[0] + (size_t)t * ids->nb[1]))[0];
+                    if (e < 0)
+                        memset((char *)node->data + (size_t)i2 * node->nb[1] + (size_t)t * node->nb[2], 0, (size_t)N * sizeof(float));
+                }
+            }
+            done[i] = 1; if (!idx_of.empty()) produced[i] = 1;
+            continue;
+        }
         if (node->op != GGML_OP_MUL_MAT) {
             sh_fusion_pattern pattern;
             if (sh_local_island_pattern(node, pattern)) {
@@ -3148,8 +3634,13 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
     // Direct backend callers do not necessarily run supports_op first.
     for (int i = 0; i < graph->n_nodes; i++) {
         const auto *node = graph->nodes[i];
-        if (node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[0]->data) continue;
+        /* MUL_MAT_ID expert weights take the same route: sh_plan registers the
+         * E per-expert link nodes from the [K, N, E] tensor once it is pending.
+         * A refused expert set (p.pending_refused) is never re-queued here. */
+        if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) ||
+            !node->src[0] || !node->src[0]->data) continue;
         const auto *w = node->src[0];
+        if (node->op == GGML_OP_MUL_MAT_ID && p.pending_refused.count(ggml_get_name(w))) continue;
         const char *name = ggml_get_name(w);
         int owner = sh_owner(p, w);
         if (!p.invalid && sh_source_type_ok(w->type) && sh_source_geometry_ok(w->type, w->ne[0]) &&
@@ -3166,8 +3657,12 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
         auto *node = graph->nodes[i];
         if (sh_is_meta(node)) { i++; continue; }
         sh_fusion_pattern local_pattern;
-        const bool local_island = node->op != GGML_OP_MUL_MAT && sh_local_island_pattern(node, local_pattern);
-        if (node->op != GGML_OP_MUL_MAT && !local_island) return GGML_STATUS_FAILED;
+        const bool local_island = node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID &&
+                                  sh_local_island_pattern(node, local_pattern);
+        /* A claimed MUL_MAT_ID is routed to compute like a claimed MUL_MAT:
+         * sh_card_compute's expert loop exchanges one node per selected
+         * expert. Unowned nodes fall through to the owner < 0 path below. */
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID && !local_island) return GGML_STATUS_FAILED;
         const int owner = sh_graph_node_owner(p, node);
         if (p.invalid || owner < 0) {
             if (local_island) {
@@ -3178,7 +3673,14 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
                 fprintf(stderr, "[shielded] no authenticated owner for %s; refusing source fallback\n", ggml_get_name(node->src[0]));
                 return GGML_STATUS_FAILED;
             }
-            sh_plain_mul_mat(node->src[0], node->src[1], node);
+            if (node->op == GGML_OP_MUL_MAT_ID) {
+                if (!sh_cpu_mul_mat_id(node)) {
+                    fprintf(stderr, "[shielded] %s: MUL_MAT_ID without an owner could not be computed in the enclave; failing the graph\n", ggml_get_name(node->src[0]));
+                    return GGML_STATUS_FAILED;
+                }
+            } else {
+                sh_plain_mul_mat(node->src[0], node->src[1], node);
+            }
             p.cards[0]->local_nodes++; i++; continue;
         }
         int end = i + 1;
@@ -3254,7 +3756,7 @@ static const struct ggml_backend_i ggml_backend_shielded_i = {
     /* .graph_compute       = */ ggml_backend_shielded_graph_compute,
     /* .event_record        = */ NULL,
     /* .event_wait          = */ NULL,
-    /* .graph_optimize      = */ NULL,
+    /* .graph_optimize      = */ NULL,   /* v3: (backend, cgraph, params*) - unused */
 };
 
 static ggml_guid_t ggml_backend_shielded_guid(void) {
@@ -3286,8 +3788,16 @@ static void sh_dev_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_pro
     props->description = sh_dev_get_description(dev);
     props->type        = sh_dev_get_type(dev);
     sh_dev_get_memory(dev, &props->memory_free, &props->memory_total);
-    props->caps = { /* async */ false, /* host_buffer */ false,
-                    /* buffer_from_host_ptr */ true, /* events */ false };
+    props->device_id = NULL;   /* PCI bus id unknown; NULL is the documented fallback */
+    /* v3 caps struct: zero-init all six, then name the ones that are true, so a
+     * future field insertion cannot silently shift the booleans. */
+    props->caps = { };
+    props->caps.async = false;
+    props->caps.host_buffer = false;
+    props->caps.buffer_from_host_ptr = true;   /* the activations live in host memory */
+    props->caps.events = false;
+    props->caps.mmap_support = false;
+    props->caps.fast_async_host_input = false;
 }
 static ggml_backend_t sh_dev_init_backend(ggml_backend_dev_t dev, const char *) {
     ggml_backend_t backend = new ggml_backend {
@@ -3310,7 +3820,9 @@ static bool sh_dev_supports_op(ggml_backend_dev_t, const struct ggml_tensor *op)
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW:
         case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
             return true;
-        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT: case GGML_OP_MUL_MAT_ID:
+            /* MUL_MAT_ID dispatches to sh_claimable_mul_mat_id inside
+             * sh_claimable; the site/geometry gates decide. */
             return sh_claimable(op, true);
         case GGML_OP_ADD: case GGML_OP_RMS_NORM: case GGML_OP_MUL:
             return sh_local_island_claimable(op);

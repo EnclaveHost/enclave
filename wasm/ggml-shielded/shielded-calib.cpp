@@ -116,6 +116,9 @@ static const int REF_AF = 8;
  * tables identical. */
 static std::string group_key(const std::string &name) {
     static const std::pair<const char *, const char *> members[] = {
+        { "hc_ffn_up",      "hc_ffn_up" },
+        { "ssm_beta_alpha", "attn_qkv_gate" },
+        { "ple_value",      "ple_key" },
         { "attn_k",    "attn_q" },   { "attn_v",    "attn_q" },
         { "ffn_up",    "ffn_gate" },
         { "attn_gate", "attn_qkv" }, { "ssm_alpha", "attn_qkv" }, { "ssm_beta", "attn_qkv" },
@@ -136,6 +139,12 @@ struct site {
     int64_t K = 0;
     std::vector<float> rows;               /* m_total x K, every captured activation row */
     int64_t m_total = 0;
+    /* MUL_MAT_ID only: span[i0] = [first_row, last_row) into s.rows, one entry
+     * per capture of the expert tensor's [K, nb1, T] input, laid down verbatim.
+     * The runtime groups (slot, token) rows by expert and encodes each expert's
+     * rows through ONE site, so pass B measures them against the whole
+     * flattened (N*E, K) weight, not per slot. */
+    std::vector<std::pair<size_t, size_t>> spans;
     std::set<std::string> members;         /* weight tensor names fed by this activation */
     std::map<std::string, const ggml_tensor *> weights;
 };
@@ -160,6 +169,30 @@ struct capture {
 /* The backend's claimability rules (sh_claimable), minus the MIN_MACS policy:
  * calibrate every site, the policy can change without a recalibration. */
 static bool claimable(const ggml_tensor *op) {
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        /* The same gates as the backend's sh_claimable_mul_mat_id, minus the
+         * sh_pool/site/owner machinery and the MIN_MACS policy: calibration
+         * reads the tensor, it does not claim it. */
+        const ggml_tensor *src0 = op->src[0], *src1 = op->src[1], *src2 = op->src[2];
+        if (!src0 || !src1 || !src2) return false;
+        if (!sh_source_type_ok(src0->type)) return false;
+        if (src1->type != GGML_TYPE_F32) return false;
+        if (src2->type != GGML_TYPE_I32) return false;
+        if (op->type != GGML_TYPE_F32) return false;
+        if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) return false;   /* src2 is NOT checked: the ids tensor is a ggml_view_4d of an argsort over all experts (ggml_argsort_top_k), so it is never contiguous; only its nb[0] == sizeof(int32_t) matters and every reader uses ids->nb[0]/nb[1] */
+        if (src2->nb[0] != sizeof(int32_t)) return false;
+        if (src0->ne[3] != 1) return false;                   /* [K, N, E], not higher rank */
+        if (src1->ne[3] != 1) return false;   /* token count is ne[2]; T > 1 is valid */
+        if (src2->ne[3] != 1) return false;   /* ids is [n_expert_used, T]; token count is ne[1], T > 1 is valid */
+            if (src2->nb[1] != (size_t)src2->ne[0] * sizeof(int32_t) && src2->nb[1] % sizeof(int32_t) != 0) return false;   /* ids row stride: any multiple of 4 bytes works (the argsort view's stride is expert_count*4); every reader uses ids->nb[1] */
+        if (src0->ne[0] == 0 || src0->ne[1] == 0 || src0->ne[2] == 0) return false;
+        if (src0->ne[0] % SH_QK != 0 || src0->ne[0] % 16 != 0) return false;
+        if (!sh_source_geometry_ok(src0->type, src0->ne[0])) return false;
+        if (op->src[3] || op->src[4]) return false;           /* no weight scales for q8_0 experts */
+        const char *nm = ggml_get_name(src0);
+        if (!nm || !*nm) return false;
+        return true;
+    }
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor *src0 = op->src[0], *src1 = op->src[1];
     if (!src0 || !src1) return false;
@@ -188,7 +221,7 @@ static std::string strip_blk(const std::string &name) {
 static bool eval_cb(struct ggml_tensor *t, bool ask, void *ud) {
     capture *c = (capture *)ud;
     if (ask) {
-        if (t->op == GGML_OP_MUL_MAT && t->src[0] && sh_source_type_ok(t->src[0]->type)) {
+        if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && t->src[0] && sh_source_type_ok(t->src[0]->type)) {
             if (claimable(t)) return true;
             const char *nm = ggml_get_name(t->src[0]);
             if (nm && *nm && c->skipped.insert(nm).second && c->verbose)
@@ -214,9 +247,33 @@ static bool eval_cb(struct ggml_tensor *t, bool ask, void *ud) {
     else if (pg->second != g) c->unmapped_sharing.insert(strip_blk(pg->second) + " + " + strip_blk(g));
 
     if (c->stored.insert({ { c->decode_id, (const void *)a }, g }).second) {
-        const float *x = (const float *)a->data;
-        s.rows.insert(s.rows.end(), x, x + (size_t)m * K);
-        s.m_total += m;
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            /* src[1] is [K, nb1, T]: nb1 == 1 shares one input row across all
+             * slots, nb1 == T gives each slot its own. Append the WHOLE input
+             * as one span; pass B measures it as nb1*T rows of K against the
+             * flattened (N*E, K) weight, so a shared row is simply measured
+             * once per slot -- the same products the runtime would encode. */
+            const int64_t nb1 = a->ne[1], T = a->ne[2];
+            /* nb1 is 1 (gate_up: one input row shared by every slot) or
+             * n_expert_used (down: each slot has its own row). It has NO
+             * relation to the token count T -- during decode T == 1 while
+             * down's nb1 is n_expert_used. */
+            if (nb1 != 1 && !(t->src[2] && nb1 == t->src[2]->ne[0])) {
+                fprintf(stderr, "[calib] %s: MUL_MAT_ID input is [K, %lld, %lld] with nb1 neither 1 nor n_expert_used (%lld)\n",
+                        name.c_str(), (long long)nb1, (long long)T, t->src[2] ? (long long)t->src[2]->ne[0] : -1LL);
+                exit(2);
+            }
+            const float *x = (const float *)a->data;
+            const size_t stride = (size_t)K;
+            const size_t off = s.rows.size();
+            s.rows.insert(s.rows.end(), x, x + (size_t)(nb1 * T) * stride);
+            s.m_total += nb1 * T;
+            s.spans.push_back({ off, off + (size_t)(nb1 * T) * stride });
+        } else {
+            const float *x = (const float *)a->data;
+            s.rows.insert(s.rows.end(), x, x + (size_t)m * K);
+            s.m_total += m;
+        }
     }
     return true;
 }
@@ -226,7 +283,10 @@ static bool eval_cb(struct ggml_tensor *t, bool ask, void *ud) {
  * in order. Threads split N. */
 static void peak_for_weight(const std::vector<int32_t> &xq, int64_t m, int64_t K,
                             const int8_t *w, int64_t N, const std::vector<int64_t> &order,
-                            int64_t peaks[], int threads) {
+                            int64_t peaks[], int threads,
+                            const std::vector<size_t> *rows = nullptr) {
+    /* rows == nullptr: the m rows are contiguous at xq.data() + r*K. Otherwise
+     * rows[r] is the row's start offset into xq. */
     const int nth = std::max(1, std::min(threads, 32));
     std::vector<std::vector<int64_t>> local(nth, std::vector<int64_t>(N_K, 0));
     std::vector<std::thread> th;
@@ -236,7 +296,7 @@ static void peak_for_weight(const std::vector<int32_t> &xq, int64_t m, int64_t K
             for (int64_t j = ti; j < N; j += nth) {
                 const int8_t *wj = w + (size_t)j * K;
                 for (int64_t r = 0; r < m; r++) {
-                    const int32_t *xr = xq.data() + (size_t)r * K;
+                    const int32_t *xr = xq.data() + (rows ? (*rows)[(size_t)r] : (size_t)r * K);
                     int64_t acc = 0;
                     for (int64_t k = 0; k < K; k++) acc += (int64_t)xr[k] * wj[k];
                     int64_t y = acc;
@@ -512,7 +572,13 @@ int main(int argc, char **argv) {
         bool ok = true;
         for (const auto &wn : s.weights) {
             const ggml_tensor *w = wn.second;
-            const int64_t N = w->ne[1];
+            /* A MUL_MAT_ID weight [K, N, E] is expert-major contiguous, so it
+             * is ONE flattened (N*E, K) matrix: expert e's rows are
+             * [e*N, (e+1)*N). Every expert's product is measured against every
+             * captured row, so the site's peak covers the whole expert tensor
+             * -- which is what one site per tensor means at runtime. */
+            const int64_t E = w->ne[2] > 0 ? w->ne[2] : 1;
+            const int64_t N = w->ne[1] * E;
             wbuf.resize((size_t)K * N); fw.resize((size_t)N);
             /* whatever this weight is quantized as, encoded the way the runtime
              * will encode it -- the exponent measured here has to be the one the
@@ -522,6 +588,10 @@ int main(int argc, char **argv) {
                 refused.insert(wn.first); ok = false; break;
             }
             int64_t p[N_K];
+            /* Every captured row is already quantized into xq contiguous at
+             * xq.data() + r*K (the loop above), and the flattened (N*E, K)
+             * weight covers every expert, so every weight -- expert or not --
+             * is measured against all rows uniformly. */
             peak_for_weight(xq, m, K, wbuf.data(), N, order, p, threads);
             for (int ki = 0; ki < N_K; ki++) peaks[ki] = std::max(peaks[ki], p[ki]);
         }

@@ -180,6 +180,13 @@ int sh_link_start(sh_link *l);
 int sh_link_gemm(sh_link *l, const int *nodes, size_t n_nodes,
                  const int64_t *x_field, int32_t m, int64_t **y_out);
 
+/* MoE experts: n <= 8 nodes of n DIFFERENT groups (one common K), one plaintext
+ * activation row per node: x_field is (n,K), y_out[i] receives (1,N_i). Row i is
+ * masked under a pad of node i's own group, one round trip for all of them.
+ * Needs a worker that understands the paired FIELD_GEMM (top bit of m). */
+int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
+                        const int64_t *x_field, int64_t **y_out);
+
 /* The same exchange, writing into a WIDER output row. y_out[i] points at the
  * first element of this link's column slice and y_stride[i] is the full row
  * length; NULL means the node's own N (the ordinary layout). This is what a

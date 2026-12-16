@@ -18,6 +18,10 @@
  * stays in the enclave. */
 static inline std::string sh_group_key(std::string_view name) {
     static constexpr std::pair<std::string_view, std::string_view> members[] = {
+        /* qwen4exp: these must come first, the generic rows below mis-fold them */
+        { "hc_ffn_up",      "hc_ffn_up" },       /* its own group; must not hit the ffn_up -> ffn_gate row */
+        { "ssm_beta_alpha", "attn_qkv_gate" },   /* reads the same norm output as attn_qkv_gate */
+        { "ple_value",      "ple_key" },         /* ple_key and ple_value read one activation */
         { "attn_k",    "attn_q" },   { "attn_v",    "attn_q" },
         { "ffn_up",    "ffn_gate" },
         { "attn_gate", "attn_qkv" }, { "ssm_alpha", "attn_qkv" }, { "ssm_beta", "attn_qkv" },
