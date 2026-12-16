@@ -247,6 +247,20 @@ Found on the way, and open:
   memory, a run whose drafts hit cold rows had verify passes of 116-170 ms while its plain
   tokens ran at full speed. Same cause as the withdrawn note above; it makes keeping the
   table resident matter more with a draft model than without.
+- **Keeping the embedding table in memory** (the cold runs above). The shim takes
+  `ENCLAVE_GGML_LAZY_MODE=off|auto|on` and the deployment config `nnLazyMode` sets it
+  (`wasm/wasm_manager.py`). Measured with the table evicted from the page cache (858 MiB
+  of 10.7 GiB resident), each on a prompt in a language not used before:
+
+  | | plain decode | prefill | verify pass | speculative | load + run | peak RSS |
+  |---|---|---|---|---|---|---|
+  | default (on demand) | 84.8 ms/tok | 2832 ms | 369.9 ms | 4.3 tok/s | 37 s | 22.4 GiB |
+  | `off` (read at load) | 12.8 ms/tok | 212 ms | 18.0 ms | 108.9 tok/s | 47 s | 33.2 GiB |
+
+  "off" costs 10.8 GiB of resident memory and about 10 s of load. It does not raise any
+  limit: a deployment that sets it has to have bought the room. Not looked at: what the
+  CVM's page cache and the dm-verity model volume do to either number, and whether the
+  platform should charge for the table by default for this model.
 - Not run: the wasmtime host itself with this shim (no tarball exists), a prompt longer
   than one micro-batch through the host's chunked feed, more than one sequence, vision
   rows, and DFlash2 through the shim together with the shielded backend (the two were

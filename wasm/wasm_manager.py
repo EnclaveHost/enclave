@@ -5826,6 +5826,26 @@ def _spawn_and_wait(rec, ctx):
         if lmtp is False:
             env = env if env is not None else dict(os.environ)
             env["ENCLAVE_GGML_LOAD_MTP"] = "0"
+        # On-demand tensors (`nnLazyMode: "off" | "auto" | "on"` -> the shim's
+        # ENCLAVE_GGML_LAZY_MODE). llama leaves a tensor its architecture marks
+        # for on-demand reading in the model file when it is over 4 GiB and
+        # reads rows through a mapping as tokens need them. Qwen4-35B-A3B's
+        # per-layer embedding table is one (10.7 GiB, read on the host for
+        # every token): a row not in the page cache comes from the volume, and
+        # measured with the table evicted that is 85 ms per token instead of 13
+        # and a speculative verify pass of 370 ms instead of 18. "off" reads
+        # the table into the tenant's memory at load: +10.8 GiB resident and
+        # ~10 s of load on that model, and the first token of any prompt is as
+        # fast as the thousandth. The RAM is the tenant's to buy - this knob
+        # does not raise any limit, a deployment that sets it needs the room.
+        # Absent = llama's default. Inert on engines predating the env read.
+        try:
+            lzm = json.loads(enclave_config).get("nnLazyMode")
+        except (ValueError, AttributeError):
+            lzm = None
+        if lzm in ("off", "auto", "on"):
+            env = env if env is not None else dict(os.environ)
+            env["ENCLAVE_GGML_LAZY_MODE"] = lzm
         # DFlash2 draft model (`nnDraftModel`): see _nn_draft_model_env.
         dm = _nn_draft_model_env(enclave_config)
         if dm:

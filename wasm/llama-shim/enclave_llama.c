@@ -223,6 +223,23 @@ void *ell_load_model(const char *path, int32_t n_gpu_layers) {
      * card; everyone else keeps the repacked kernels. */
     const char *xb = getenv("ENCLAVE_GGML_EXTRA_BUFTS");
     p.use_extra_bufts = !(xb && xb[0] == '0' && xb[1] == '\0');
+    /* ENCLAVE_GGML_LAZY_MODE=off|auto|on: how tensors the architecture marks
+     * for on-demand reading are loaded. llama's default (auto) leaves any such
+     * tensor over 4 GiB in the file and reads its rows through a mapping as
+     * tokens need them. Qwen4-35B-A3B has one: its per-layer embedding table,
+     * 10.7 GiB, read on the host for every token. Left like that, a row that is
+     * not in the page cache comes from the volume: a prompt in a language the
+     * deployment has not seen decodes at 90 ms per token instead of 13, and a
+     * speculative verify pass at 140 ms instead of 18, until its rows have been
+     * read once - and they can be evicted again. "off" reads the whole table
+     * into the process at load (anonymous memory: it stays), at the price of
+     * its size in RAM and of the time to read it. Unset = llama's default. */
+    const char *lz = getenv("ENCLAVE_GGML_LAZY_MODE");
+    if (lz && *lz) {
+        if (!strcmp(lz, "off"))       { p.lazy_mode = LLAMA_LAZY_MODE_OFF; }
+        else if (!strcmp(lz, "on"))   { p.lazy_mode = LLAMA_LAZY_MODE_ON; }
+        else if (!strcmp(lz, "auto")) { p.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
+    }
 #ifdef ELL_SHIELD_SOURCE_LOADER
     return ell_shield_load_model(path, p);
 #else
