@@ -335,6 +335,16 @@ jobs:
       - name: Build sd.cpp against the llama tree's ggml (shared, no CUDA compile)
         run: |
           cd /tmp/sd.cpp
+          # ggml at the llama pin 62e9a6c folded ggml_mul_mat_set_prec and
+          # ggml_flash_attn_ext_set_prec into ONE function, ggml_prec_set_acc,
+          # which writes the same op_params slots (0 for MUL_MAT, 3 for
+          # FLASH_ATTN_EXT). sd.cpp at SD_COMMIT still calls the old names -
+          # the first toolchain run at this pin died here (run 49927394326).
+          # Renaming at compile time is exact, and keeps SD_COMMIT where the
+          # image models were validated instead of bumping sd.cpp in the same
+          # move as llama. Drop this when sd.cpp is bumped past the rename.
+          SD_GGML_COMPAT="-Dggml_mul_mat_set_prec=ggml_prec_set_acc -Dggml_flash_attn_ext_set_prec=ggml_prec_set_acc"
+          grep -q "ggml_prec_set_acc" /tmp/ggml-prefix/include/ggml.h || { echo "::error::ggml has no ggml_prec_set_acc - the sd.cpp compat defines are wrong for this pin"; exit 1; }
           # -I in the flags: the installed ggml::ggml imported target carries
           # no INTERFACE_INCLUDE_DIRECTORIES at this ggml version (upstream
           # config quirk), so the include path rides the compiler flags next
@@ -345,8 +355,8 @@ jobs:
             -DSD_USE_SYSTEM_GGML=ON \
             -DSD_BUILD_EXAMPLES=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF \
             -DCMAKE_PREFIX_PATH=/tmp/ggml-prefix \
-            -DCMAKE_C_FLAGS="-DGGML_MAX_NAME=128 -I/tmp/ggml-prefix/include" \
-            -DCMAKE_CXX_FLAGS="-DGGML_MAX_NAME=128 -I/tmp/ggml-prefix/include"
+            -DCMAKE_C_FLAGS="-DGGML_MAX_NAME=128 -I/tmp/ggml-prefix/include $SD_GGML_COMPAT" \
+            -DCMAKE_CXX_FLAGS="-DGGML_MAX_NAME=128 -I/tmp/ggml-prefix/include $SD_GGML_COMPAT"
           cmake --build build -j"$(nproc)"
           objdump -p build/bin/libstable-diffusion.so | grep NEEDED
 

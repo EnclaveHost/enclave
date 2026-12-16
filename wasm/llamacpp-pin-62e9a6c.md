@@ -279,10 +279,31 @@ Found on the way, and open:
   tested separately).
 - Nothing ran in a CVM, on fleet cards, or against a production worker.
 
+## The toolchain workflow at the new pin
+
+First dispatch, 2026-12-16, run 49927394326 on this branch, tag
+`enclave-llamacpp-62e9a6c5-qwen4-c1`: on the real runner (ubuntu-22.04, CUDA 12.4) the seven
+patches applied with every guard passing, the engine built for sm_86 and sm_90, the shim
+compiled with its exports, and the parallel-copy check passed. It then failed building
+stable-diffusion.cpp: sd.cpp at `SD_COMMIT` calls `ggml_mul_mat_set_prec` and
+`ggml_flash_attn_ext_set_prec`, which this ggml folded into `ggml_prec_set_acc` (the same
+`op_params` slots). Nothing was packaged or uploaded.
+
+Fix: the sd.cpp build renames the two calls at compile time (`SD_GGML_COMPAT` in the
+workflow), with a guard that the target function exists. Reproduced locally: sd.cpp at its
+pin builds against this ggml with those two defines and nothing else, and the sd shim
+compiles and links. sd.cpp itself is not bumped. NOT checked: that an image model still
+generates correctly through this build.
+
+Also seen while dispatching: the tarball `Dockerfile.wasmtime` pins
+(`enclave-llamacpp-ddd4ec14-extra-bufts-20260914`) is not a release of this repository any
+more - the download URL answers 404, and the repository's releases are five `cli-v*`
+prereleases. The `enclave-llamacpp-*` git tags are still there. Where the deployed engine
+tarballs live now was not looked into.
+
 ## Not checked
 
-- this workflow has not run at the new pin (CUDA 12.4, ubuntu-22.04)
-- stable-diffusion.cpp at its pin against this ggml (the sd-shim, the WanVAE patch)
+- stable-diffusion.cpp at its pin generating an image through this ggml (it builds; see above)
 - wasmtime with `wasm/wasmtime-nn-ggml.patch` against this tarball; no app was served
 - any speed number: the fleet's sm_86 / sm_90 cards, the SNP guests, the 27B. Byte
   identity claims in the patch headers were made at `ddd4ec1` and are not re-proven
