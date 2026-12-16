@@ -76,7 +76,48 @@ What it does not say:
   upstream's `rs_replay`), MTP drafts, the prefix KV, vision, or several sequences.
 - `ggml-test` exits 1 with `test.calib` at BOTH pins (no node goes to the shielded
   backend under the scheduler); that is the same before and after, not a pin effect.
-- The Qwen4-35B changes on `shield/qwen4-35b-candidate` were not part of this.
+- The table above is main's backend. Qwen4-35B, with its own changes, is the next section.
+
+## Qwen4-35B-A3B through the shielded backend at the new pin (2026-12-16)
+
+`shield/qwen4-35b-candidate` is merged into this branch, together with the worker half of
+the paired expert exchange (`shielded/worker-cuda/worker.cu`), which the first commit of
+that candidate had left out. Backend, runner and a scratch worker were built from this
+branch against the engine at `62e9a6c` with the six patches; the model is
+`Qwen4-35B-A3B-Q8_0` with `qwen4-35b-a3b-q8.calib` (404 sites). There is no old-pin
+comparison for this model: `ddd4ec1` cannot load it.
+
+| configuration | completion | offloaded / local | verify fail | decode |
+|---|---|---|---|---|
+| experts in the enclave, 6 GB reserve (the `m3-run.sh` settings), "The capital of France is", 32 tokens | "Paris. The capital of France is not London. ..." | 8085 / 0 | 0 | 46.5 ms/tok |
+| dense sites on the card, ring + overlap settings, "Explain in one paragraph why the sky is blue ...", 64 tokens | a correct paragraph on Rayleigh scattering | 24648 / 0 | 0 | 81.7 ms/tok |
+| the same plus `SHIELDED_EXPERT_OFFLOAD=1 SHIELDED_EXPERT_BATCH=1`, experts of layers 31-39 kept local for VRAM, 32 tokens | the same text as far as it goes | 36136 / 0 | 0 | 167.4 ms/tok |
+
+Each masked run repeated gives bit-identical logits. The expert run adds about 85
+exchanges per decode step over the dense one, not the ~500 that one exchange per selected
+expert would add, which is what the paired exchange is for; the prefill (17 rows) still
+takes the per-expert loop and needs 120 s.
+
+Open, and NOT caused by the pin or by the 35B changes:
+- **Masked and local results differ.** `shielded-run` says a run with the worker and a run
+  with `SHIELDED_PORT` pointing nowhere must be character-identical, and on 2026-12-15 a
+  35B pair was (128 tokens, bit-identical logits, against the production worker and a
+  435-site calibration). Today they are not: logits differ from the first row by about
+  1-2 and the texts diverge after a few tokens. This holds for the 35B on this branch,
+  for the 0.5B and 0.8B models, for main's unmodified backend built at the OLD pin, and
+  for the binaries of 2026-12-15 against today's worker. Two independently built workers
+  give bit-identical masked logits, and no exchange fails verification, so the masked path
+  agrees with itself; what the local path computes instead is not explained. It has to be
+  understood before either path is called the reference.
+- Expert offload is slower than keeping the experts in the enclave in this run (167 vs
+  82 ms/tok), as it was in the runs of 2026-12-15.
+- The engine here is the portable build (`GGML_NATIVE=OFF`, as the toolchain builds it);
+  the numbers of 2026-12-15 (39 ms/tok dense) came from a native build and are not
+  comparable.
+- Speculative decoding (DFlash2), rollback, the prefix KV and more than one sequence did
+  not run. `llamacpp-qwen4-v100-fast.patch` is not applied here and has never run with
+  the shielded backend.
+- Nothing ran in a CVM, on fleet cards, or against a production worker.
 
 ## Not checked
 

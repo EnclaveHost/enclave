@@ -19,14 +19,30 @@ What it adds:
   selected MoE experts of a node go in one paired exchange; otherwise the existing
   per-expert loop. Plus the `qwen4exp` node handling of the step lists.
 - `shielded-calib.cpp`: calibration for the same graph.
+- `shielded/worker-cuda/worker.cu` (added to this candidate on 2026-12-16, it was missing
+  from the first commit): `field_gemm_paired()`, the worker half of the paired exchange.
+  A FIELD_GEMM frame with the top bit of m set carries n <= 8 nodes and n rows; the worker
+  computes the n x n products in one fused launch and returns the n diagonal rows. int32
+  replies only, not captured as a graph. Its step list is `qwen4-35b-candidate/TASK-p1.md`.
+  Without this worker `SHIELDED_EXPERT_BATCH=1` cannot be used: an older worker refuses the frame.
+
+Of the step lists, `TASK-b1`, `c1`-`c3`, `f1` and `p1` are the shielded engine and worker;
+`TASK-w1` and `w2` are edits to the local chat server's model list and are here only so the
+set is complete.
 
 Checked on this branch (2026-12-16): `ggml-shielded.cpp` compiles against llama.cpp
 `62e9a6c`; `field-selftest`, `dealt-selftest`, `half-selftest`, `spill-cpu-selftest`
 and `postmortem-selftest` pass.
 
-Not checked: any build against the toolchain's pinned llama.cpp (`ddd4ec1`, which
-has no `qwen4exp`); an end-to-end shielded run from this branch; the paired
-exchange against a real worker; pad accounting under the paired path.
+Checked again on 2026-12-16 on branch `engine/llamacpp-pin-qwen4`, where this candidate is
+merged with the llama.cpp pin move: Qwen4-35B-A3B Q8_0 runs end to end through the backend
+and a scratch worker built from the branch, with experts in the enclave and with
+`SHIELDED_EXPERT_OFFLOAD=1 SHIELDED_EXPERT_BATCH=1`, no verification failure in either.
+`wasm/llamacpp-pin-62e9a6c.md` has the table and the open questions, one of which (masked
+and local results differ) must be closed before this is trusted.
+
+Still not checked: a CVM, fleet cards, a production worker, pad accounting under the
+paired path, speculative decoding, and any review of this code.
 
 Left out on purpose: the local copy's Makefile edit (it dropped `-lenclave_llama`
 and linked a stub so `shielded-calib` built without the shim on one machine).
