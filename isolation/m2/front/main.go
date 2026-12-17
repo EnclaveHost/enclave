@@ -461,6 +461,10 @@ func (f *front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case readyPath:
 		f.ready.serve(w, r)
 		return
+	case localShieldPath:
+		if serveLocalShield(w, r) { // otherwise the path stays the app's, as before
+			return
+		}
 	case capacityKeyPath, capacityWorkPath, capacitySignPath:
 		if f.capacity != nil { // otherwise the paths stay the app's, as before
 			f.capacity.ServeHTTP(w, r)

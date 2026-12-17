@@ -5513,7 +5513,7 @@ async function cmdStatusIndependent(rest) {
 // Offline: no chain, relay or account. The guest is the per-app tier a host runs, verified by its launch measurement,
 // its AppID and the chip's signature - `unbound`, because no deployment exists for HOST_DATA to name.
 async function cmdLocal(rest) {
-  const sub = rest[0] && !rest[0].startsWith("-") && ["run", "ps", "ls", "stop", "logs", "connect"].includes(rest[0]) ? rest.shift() : "run";
+  const sub = rest[0] && !rest[0].startsWith("-") && ["run", "ps", "ls", "stop", "logs", "connect", "shield"].includes(rest[0]) ? rest.shift() : "run";
   const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f", "--shield", "--debug-console"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen", "--config", "--volume", "--nn-runtime", "--volume-store",
       "--shield-backend", "--shield-calib", "--shield-worker", "--shield-gpu", "--shield-vram-gb", "--shield-port", "--shield-threads", "--shield-refill", "--shield-experts", "--shield-bank-gb", "--shield-bank-dir", "--forward"] });
   if (rest.includes("--shield")) f.shield = true;
@@ -5522,7 +5522,7 @@ async function cmdLocal(rest) {
   const usage = "usage: enclave run <app.wasm|app.bundle|crate dir> [--name N] [--mem MiB] [--vcpus N] [--listen [127.x.y.z:]PORT] [-d|--detach] [--keep] [--repo PATH]\n"
     + "                   [--config app.json] [--volume NAME[=DIR][,…]] [--nn-runtime DIR] [--volume-store DIR]\n"
     + "                   [--shield [--shield-gpu UUID] [--shield-vram-gb N] [--shield-port N] [--shield-backend SO] [--shield-calib FILE] [--shield-worker BIN]]\n"
-    + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …]";
+    + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …] | shield <name> [on|off]";
   const listen = () => {
     const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
     if (!lm || +lm[2] > 65535) throw new Error("--listen takes [127.x.y.z:]PORT");
@@ -5564,6 +5564,15 @@ async function cmdLocal(rest) {
   if (sub === "connect") {
     if (!f._[0]) throw new Error(usage);
     return serve(f._[0], { stopAfter: false });
+  }
+  if (sub === "shield") {
+    // on: the model's products go to the card under one-time pads. off: everything is computed on the guest's CPUs
+    // and the card sees nothing. No argument: say which.
+    const want = f._[1] === undefined ? null : f._[1] === "on" ? true : f._[1] === "off" ? false : undefined;
+    if (!f._[0] || want === undefined) throw new Error(usage);
+    const r = await L.shieldSwitch({ name: f._[0], on: want, log: opt.json ? () => {} : log });
+    if (opt.json) jout(r); else say(`${r.name}: Shield ${r.on ? "on (masked offload to the card)" : "off (computed on the guest CPUs; the card sees nothing)"}`);
+    exit(0);
   }
   // run
   const input = f._[0];

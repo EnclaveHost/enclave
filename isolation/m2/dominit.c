@@ -1023,6 +1023,7 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             envp[ei++] = "ENCLAVE_GGML_POOLED=1";
             envp[ei++] = "SHIELDED_HOST=unix:/run/enclave-shield/gpu0";
             envp[ei++] = sl_port;
+            envp[ei++] = "SHIELDED_BYPASS_FILE=/run/enclave-shield/bypass";   /* the off switch: front/localrun.go */
             envp[ei++] = "SHIELDED_VSOCK_PORT=0";
             envp[ei++] = sl_calib;
             envp[ei++] = sl_reserve;

@@ -266,6 +266,9 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     // --shield-experts N/L: also offload the MoE experts of the first N of the model's L layers (each expert of each
     // layer is its own matrix on the card, with its own pads; the worker then learns which experts a token used).
     // The layers that do not fit are named as local, or the engine would claim them and fall back slowly.
+    // Shield off (enclave local shield <name> off) computes on the guest CPUs: the mint threads are idle then, so
+    // that path may use nearly all of them
+    const envLines = [`SHIELDED_LOCAL_THREADS=${Math.max(2, vcpus - 2)}`];
     if (shield.experts) {
       const m = /^(\d+)\/(\d+)$/.exec(shield.experts);
       if (!m || +m[1] < 1 || +m[1] > +m[2] || +m[2] > 512) throw new Error('--shield-experts takes N/L: the first N of the model\'s L layers');
@@ -274,9 +277,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       const lines = ['SHIELDED_EXPERT_OFFLOAD=1', 'SHIELDED_EXPERT_BATCH=2', 'SHIELDED_MIN_MACS=1000000', 'SHIELDED_FIELD_THREADS=8', 'SHIELDED_POOL_DEPTH=8',
         'SHIELDED_MAX_M=8',   // per-expert scratch on the card scales with this; 64 would triple each expert's footprint
         ...(local.length ? [`SHIELDED_LOCAL_SITES=${local.join(',')}`] : [])];
-      fs.writeFileSync(path.join(W, 'shield-local-env'), lines.join('\n') + '\n');
-      buildEnv.SHIELD_LOCAL_ENV_FILE = path.join(W, 'shield-local-env');
+      envLines.push(...lines);
     }
+    fs.writeFileSync(path.join(W, 'shield-local-env'), envLines.join('\n') + '\n');
+    buildEnv.SHIELD_LOCAL_ENV_FILE = path.join(W, 'shield-local-env');
     shieldUnit = `enclave-run-${name}-shield`;
     shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `MemoryMax=${Math.ceil(shield.vramGb + 8)}G`, '-p', 'MemorySwapMax=0', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
       '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []),
@@ -391,6 +395,19 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     minTcb: col.minTcb, vcek: col.vcek, amdChain: col.amdChain, kds: false }), shield: null });
   const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify, listen, log });
   return { meta, connect: c, product: col.product };
+}
+
+// The Shield off switch of a --shield guest (isolation/m2/front/localrun.go). on: true|false sets it, null only reads.
+// It goes over a fresh attested, key-pinned connection, like everything else said to the guest.
+export async function shieldSwitch({ name, on = null, log = () => {} }) {
+  const a = await attach({ name, log });
+  try {
+    const res = await fetch(a.connect.url.replace(/\/$/, '') + '/.well-known/enclave-shield', on === null ? {} :
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on }) });
+    if (res.status === 404) throw new Error(`"${name}" was not started with --shield`);
+    if (!res.ok) throw new Error(`the guest refused: ${res.status} ${(await res.text()).trim()}`);
+    return { name, ...(await res.json()) };
+  } finally { a.connect.stop(); }
 }
 
 export function stop(name) {
