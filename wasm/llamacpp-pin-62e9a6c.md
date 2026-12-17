@@ -295,6 +295,18 @@ pin builds against this ggml with those two defines and nothing else, and the sd
 compiles and links. sd.cpp itself is not bumped. NOT checked: that an image model still
 generates correctly through this build.
 
+Second dispatch, run 49935595856 (the workflow's run number 2 in this repository: these
+two are the only times it has run here), at commit `2abb2da32`: every step passed and the
+tarball is published as a PRERELEASE:
+
+    ELL_URL=https://github.com/EnclaveHost/enclave/releases/download/enclave-llamacpp-62e9a6c5-qwen4-c1/enclave-llamacpp-62e9a6c5-qwen4-c1.tgz
+    ELL_SHA256=dfaabdf78c1351eb45ace1c363bc5ba9a6eba0a0809973e45f4186dd9a7b2f82
+
+`Dockerfile.wasmtime` is NOT changed to it: pasting those two lines is the step that makes
+the image build use this engine, and nothing downstream of the tarball (wasmtime with
+`wasmtime-nn-ggml.patch`, the manager image, an app, a CVM) has been run against it. The
+changes pushed after `2abb2da32` on this branch are notes only.
+
 Also seen while dispatching: the tarball `Dockerfile.wasmtime` pins
 (`enclave-llamacpp-ddd4ec14-extra-bufts-20260914`) is not a release of this repository any
 more - the download URL answers 404, and the repository's releases are five `cli-v*`
