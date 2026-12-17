@@ -313,6 +313,89 @@ more - the download URL answers 404, and the repository's releases are five `cli
 prereleases. The `enclave-llamacpp-*` git tags are still there. Where the deployed engine
 tarballs live now was not looked into.
 
+## Through the wasm host: eyesoff-ai serving Qwen4-35B with DFlash2 drafts (2026-12-17)
+
+The first run of anything downstream of the tarball. wasmtime `ac0772970` with the 17
+patches of `Dockerfile.wasmtime` in its order (wasmparser 0.254.0 vendored and relaxed as
+there, crate hash matching), built NATIVELY with
+`cargo build --release --features "wasi-nn,wasmtime-wasi-nn/ggml,wasmtime-wasi-nn/sdcpp"`
+(stable rustc, not the image's 1.97) against the published tarball
+(`ELL_LIB_LOCATION` = its `lib/`, hash verified). Not the Docker build: its other two pinned
+downloads, the ONNX runtime and ffmpeg tarballs, answer 404 from this repository's
+releases like the old engine tarball, so `Dockerfile.wasmtime` cannot run as written, and
+the onnx-cuda and nvenc features were left out. The guest is `eyesoff-ai` from
+enclave-apps branch `eyesoff/local-35b-port`, `wasm32-wasip2`, its pinned nightly.
+
+One substitution, because the test card is a V100: the tarball's `libggml-cuda.so` is
+sm_86 + sm_90 only, so `ENCLAVE_GGML_BACKEND_DIR` held the tarball's `libggml-cpu.so` and
+the `libggml-cuda.so` built locally from the SAME patched tree for sm_70 (same soname, it
+binds to the tarball's `libggml-base.so.1`). Everything else - libllama, the shim, mtmd -
+is the tarball's. The fleet's own CUDA module has therefore not executed anything yet.
+
+Command (its own systemd user unit, loopback):
+
+    wasmtime serve -Scli -Shttp -Snn --addr 127.0.0.1:8481 \
+      -S nn-graph=ggml::<stage dir holding only links to the two GGUF parts> \
+      --dir <the model volume>::/models/qwen4-35b-a3b-gguf \
+      --env ENCLAVE_MODELS=qwen4-35b-a3b-gguf --env ENCLAVE_NN_PRELOADS=qwen4-35b-a3b-gguf \
+      --env ENCLAVE_VRAM_BYTES=33285996544 --env ENCLAVE_GGML_N_CTX=8192 \
+      --env ENCLAVE_GGML_MAX_SESSIONS=4 --env ENCLAVE_GGML_POOLED=1 \
+      --env ENCLAVE_CONFIG='{"model_volume":"qwen4-35b-a3b-gguf","backend":"ggml","name":"qwen4-35b-a3b",
+        "template":"chatml","n_layers":40,"kv_layers":10,"n_kv_heads":2,"head_dim":256,"vocab":248320,
+        "eos":[248046,248044],"tokenizer":"host","host_bytes":11520258048,"draft":"mtp","draft_tokens":3}' \
+      eyesoff_ai.wasm
+    # host process env: ENCLAVE_GGML_BACKEND_DIR, ENCLAVE_GGML_N_GPU_LAYERS=-1,
+    # ENCLAVE_GGML_MAX_SESSIONS=4, ENCLAVE_GGML_N_CTX=8192, ENCLAVE_GGML_N_RS_SEQ=3,
+    # ENCLAVE_GGML_LAZY_MODE=off, ENCLAVE_GGML_DFLASH2=<draft.gguf>, ENCLAVE_GGML_DFLASH2_NGL=99
+
+Result: `GET /models` lists the model as preloaded and fitting, `GET /warmup` loads it on
+the card (42/42 layers, 24.5 GB of VRAM, 12.3 GiB resident in the host process with the
+table read at load), and `POST /chat` answers. With `"draft":"mtp"` the guest reports
+"speculative decode via the model's MTP head" and the done frame carries `mtp_round`
+verbs, `rewind`, and `draft_accepted` / `draft_tokens`: the DFlash2 draft model is doing
+the drafting behind those verbs, with no change to the host patch. Four prompts, 128
+tokens, greedy, each run twice:
+
+| prompt | plain tok/s | drafting tok/s | drafts accepted | drafting tok/s at the true 31 GiB budget |
+|---|---|---|---|---|
+| C linked-list reversal | 78.1, 78.7 | 136.2, 136.0 | 81 / 123 | 126.4, 135.9 |
+| refrigerator | 78.6, 78.7 | 106.0, 107.7 | 66 / 140 | 106.3, 107.7 |
+| Python LRU cache | 78.5, 78.8 | 122.0, 121.6 | 75 / 134 | 121.9, 122.3 |
+| French Revolution | 78.6, 78.6 | 117.1, 121.7 | 74 / 130 | 121.8, 121.2 |
+
+296 of 527 drafts accepted (56%), 106-136 tok/s against 78.5 plain. Texts begin
+identically with and without drafting (compared on their first 60 characters only). No
+error in the host log in either mode.
+
+What it took, each a thing a deployment has to get right:
+- **The guest's fit check refused the model** on a 31 GiB budget: it charges the whole
+  32.8 GiB file to the card, table included ("cannot fit in the server's 31.0 GB of GPU
+  memory"). enclave-apps `9f51a32` adds `host_bytes` to a model entry and takes it off when
+  the budget is card memory (tested; the last column above is with it). The first two
+  result columns were measured with the budget overstated to 45 GiB instead. This is the
+  same double count the manager's VRAM budget still has.
+- `ENCLAVE_GGML_N_GPU_LAYERS` must be set for a preloaded model to be offloaded at all:
+  preloads arrive as CPU targets, and unset the model loaded entirely on the CPU while the
+  app reported "gpu".
+- The drafting rig opens a scratch session: `ENCLAVE_GGML_MAX_SESSIONS` >= 2, or the guest
+  says "MTP drafting unavailable (... all 1 inference session slot(s) are in use)" and
+  decodes plainly, with nothing but a status line to show for it.
+- With `ENCLAVE_GGML_N_RS_SEQ` 3 the guest's depth guard wants `ENCLAVE_GGML_N_CTX` <=
+  131072 in ITS environment (the manager forwards `nnCtx`); unset, it refuses MTP.
+- `-Scli -Shttp` on `wasmtime serve`, as the manager passes; the two-flag recipe in
+  `fetch-vision-model.sh` no longer starts this guest.
+- The guest's `/models` mount must be the real volume; the host's `nn-graph` directory is
+  the stage of links. A guest cannot follow links out of its preopen (an empty model list).
+- The draft GGUF must not sit in the directory the host loads the target from.
+
+Not covered by this run: the manager (`wasm_manager.py`) launching any of it - the new
+`nnDraftModel` / `nnLazyMode` keys and the RAM term were exercised by their tests only;
+the fleet CUDA module; the Docker image; a CVM; the shielded backend under the host;
+prompts longer than a micro-batch; more than one chat at a time; vision; the app's tools.
+The answers open with a `<think>` block although the entry does not declare thinking:
+the entry used the generic `chatml` template, and what Qwen4's own template should be in
+this app was not worked out.
+
 ## Not checked
 
 - stable-diffusion.cpp at its pin generating an image through this ggml (it builds; see above)
