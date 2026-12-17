@@ -32,6 +32,7 @@ extern "C" {
 #include <dirent.h>
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <map>
 #include <memory>
@@ -2242,6 +2243,32 @@ static bool sh_cpu_compute(ggml_tensor *node) {
 }
 static bool sh_local_exact() { static int v = -1; if (v < 0) v = sh_env_int("SHIELDED_LOCAL_EXACT", 0); return v != 0; }
 
+/* The off switch. While it is set nothing is offloaded: every claimed matmul is
+ * computed in the enclave on the CPU backend, from the weights the enclave holds,
+ * and no pad is spent. The card stays registered, so switching back on costs
+ * nothing. Two ways in, both from inside the trust boundary:
+ *   SHIELDED_BYPASS_FILE=<path>  the switch is on while that path exists (looked
+ *                                at once per graph; the guest's front makes and
+ *                                removes it for `enclave run --shield`);
+ *   ggml_backend_shielded_set_bypass(1|0) for an embedder.
+ * It is refused under a weight verifier: there the source bytes are not what was
+ * authenticated, so there is nothing trustworthy to compute from. */
+static std::atomic<int> g_bypass_set{0};
+extern "C" void ggml_backend_shielded_set_bypass(int on) { g_bypass_set.store(on ? 1 : 0); }
+static bool sh_bypass() {
+    static const char *path = getenv("SHIELDED_BYPASS_FILE");
+    static int last = -1;
+    bool on = g_bypass_set.load() != 0;
+    if (!on && path && *path) { struct stat st; on = stat(path, &st) == 0; }
+    if (on && g_weight_verifier) {
+        if (last != 2) { last = 2; fprintf(stderr, "[shielded] bypass asked for but refused: weights are verifier-authenticated, the source copy is not\n"); }
+        return false;
+    }
+    if ((int)on != last) { last = on; fprintf(stderr, "[shielded] masked offload %s\n", on ? "OFF: computing in the enclave" : "ON"); }
+    return on;
+}
+extern "C" int ggml_backend_shielded_bypassed(void) { return sh_bypass() ? 1 : 0; }
+
 /* Leading rows that stay in the enclave (ggml_backend_shielded_set_lead_rows).
  * A diffusion transformer runs one joint [caption, image] sequence through every
  * linear; the caption rows' activations are 10-200x the image rows' (Z-Image), and
@@ -3690,6 +3717,21 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
     for (auto *s : p.cards) {
         std::lock_guard<std::mutex> card_lock(s->mu);
         if (sh_card_integrity_failed(*s)) return GGML_STATUS_FAILED;
+    }
+    if (sh_bypass()) {
+        for (int i = 0; i < graph->n_nodes; i++) {
+            auto *node = graph->nodes[i];
+            if (sh_is_meta(node)) continue;
+            sh_fusion_pattern lp;
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                if (!sh_local_island_pattern(node, lp) || !sh_compute_local_island(*p.cards[0], node, lp)) return GGML_STATUS_FAILED;
+            } else if (!sh_cpu_compute(node)) {
+                if (node->op == GGML_OP_MUL_MAT_ID) { if (!sh_cpu_mul_mat_id(node)) return GGML_STATUS_FAILED; }
+                else sh_plain_mul_mat(node->src[0], node->src[1], node);
+            }
+            p.cards[0]->local_nodes++;
+        }
+        return GGML_STATUS_SUCCESS;
     }
     // Direct backend callers do not necessarily run supports_op first.
     for (int i = 0; i < graph->n_nodes; i++) {

@@ -770,3 +770,11 @@ not a single-stream figure: that is 27 - 38 tok/s. At 32 rows a step the same se
 59 - 69 rows/s in four runs and 89.2 once, so 32 rows is not a reliable 80. It lasts as
 long as the bank does (a 35B row takes about 1.7 GMAC of pad; the bank refills at about
 89 GMAC/s on 7 threads when idle).
+
+## Shield off switch (2026-12-17, candidate)
+
+`SHIELDED_BYPASS_FILE=<path>` (or `ggml_backend_shielded_set_bypass`): while the path exists the backend offloads
+nothing and computes every claimed matmul, experts included, on the CPU backend from the enclave's own weights. It
+is read once per graph, so it flips between requests with no reload, and it is refused under a weight verifier.
+Measured in the `enclave run --shield` guest (16 vCPU, 35B Q4, experts of 29/40 layers on the V100), 160 tokens of
+the same prompt, wall time including prefill: on 14.3 s with a filled pad bank, off 21.8 s with the card at 0 %.
