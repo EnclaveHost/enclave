@@ -859,10 +859,16 @@ static int ell_mtp_bind(void) {
     if (ell_nextn_set && ell_nextn_ith) {
         return 1;
     }
-    ell_nextn_set = (ell_nextn_set_fn)dlsym(
-        RTLD_DEFAULT, "_Z26llama_set_embeddings_nextnP13llama_contextbb");
-    ell_nextn_ith = (ell_nextn_ith_fn)dlsym(
-        RTLD_DEFAULT, "_Z30llama_get_embeddings_nextn_ithP13llama_contexti");
+    /* 62e9a6c exports these with C linkage (llama.h); ddd4ec1 had them as C++
+     * functions only, so the mangled names stay as the fallback. */
+    ell_nextn_set = (ell_nextn_set_fn)dlsym(RTLD_DEFAULT, "llama_set_embeddings_nextn");
+    if (!ell_nextn_set)
+        ell_nextn_set = (ell_nextn_set_fn)dlsym(
+            RTLD_DEFAULT, "_Z26llama_set_embeddings_nextnP13llama_contextbb");
+    ell_nextn_ith = (ell_nextn_ith_fn)dlsym(RTLD_DEFAULT, "llama_get_embeddings_nextn_ith");
+    if (!ell_nextn_ith)
+        ell_nextn_ith = (ell_nextn_ith_fn)dlsym(
+            RTLD_DEFAULT, "_Z30llama_get_embeddings_nextn_ithP13llama_contexti");
     return ell_nextn_set != NULL && ell_nextn_ith != NULL;
 }
 

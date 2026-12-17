@@ -45,6 +45,10 @@ static void json_text(const std::string &s) {
     for (char c : s) { if (c == '"') printf("\\\""); else if (c == '\\') printf("\\\\"); else if (c == '\n') printf(" "); else if ((unsigned char)c >= 32) putchar(c); }
 }
 
+#include <thread>
+#include <chrono>
+static void bench_idle() { const int ms = env_int("BENCH_IDLE_MS", 0); if (ms > 0 && ms <= 3600000) std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
 int main(int argc, char **argv) {
     const char *model_path = argc > 1 ? argv[1] : nullptr;
     const char *prompt     = argc > 2 ? argv[2] : "Explain in one paragraph why the sky is blue.";
@@ -126,6 +130,7 @@ int main(int argc, char **argv) {
     {
         const int64_t a = ggml_time_us();
         if (ell_decode_seq_full(ctx, model, seq, 0, toks.data(), n, plog.data())) { fprintf(stderr, "plain prefill failed\n"); return 2; }
+        bench_idle();   /* BENCH_IDLE_MS: let a pad spill fill between prefill and the timed decode */
         const int64_t b = ggml_time_us();
         plain_prefill_ms = (b - a) / 1e3;
         int t = argmax(plog.data() + (size_t)(n - 1) * nv);
@@ -159,6 +164,7 @@ int main(int argc, char **argv) {
             : ell_decode_seq_full(ctx, model, seq, 0, toks.data(), n, plog.data());
         if (prefill_rc) { fprintf(stderr, "spec prefill failed\n"); return 2; }
         ell_mtp_harvest(mtp, ctx, seq, n);
+        bench_idle();
         const int64_t b = ggml_time_us();
         spec_prefill_ms = (b - a) / 1e3;
         int id_last = argmax(plog.data() + (size_t)(n - 1) * nv);

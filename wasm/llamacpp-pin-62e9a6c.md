@@ -589,3 +589,37 @@ threads mint about 200 GMAC/s, and a fully offloaded row needs about 2.7 GMAC of
 so about 75 rows/s sustained, more in bursts from the bank. Not measurable on this box
 today: 40 layers of int8 experts are 32 GB on the cards (one 30 GB card is free here), the
 enclave keeps the same 32 GB to mint from, and the worker holds a host copy as well.
+
+### Dense 27B against the MoE 35B, both masked, on this engine (2026-12-16, night)
+
+The speeds recorded for the shielded 27B elsewhere in the repo were taken on older engines,
+so both models were run again here: same engine (tarball `c1` plus the shim fix below),
+same scratch worker on one V100, shm ring, 8 compute and 8 refill threads, pads minted in an
+idle pause before the timed decode, `shielded-run`, 64 tokens, one row a step.
+
+| model | on the card | decode |
+|---|---|---|
+| Qwen3.8-27B Q8_0, 262-site calibration, everything offloaded (0 local nodes) | 26.2 GB | 124.0, 73.7 ms/tok (8.1, 13.6 tok/s) |
+| Qwen4-35B-A3B Q4_K_M, 353-site calibration, experts in the enclave | 2.2 GB | 37.3, 36.4 ms/tok (26.8, 27.5 tok/s) |
+
+0 verification failures and 0 missed pads in all four. Not comparable with the app figures
+above (no drafts here).
+
+What else these runs showed:
+- **Regression in the shim at this pin, fixed here:** `ell_mtp_bind` looked up
+  `llama_set_embeddings_nextn` and `llama_get_embeddings_nextn_ith` by their C++ mangled
+  names; 62e9a6c exports them with C linkage, so `ell_mtp_new` returned NULL for every model
+  with an MTP head (seen on the 27B and on qwen3.5-0.8b, with and without Shield). The C
+  names are tried first now. The published tarball `c1` predates this.
+- `qwen3.8-27b-mtp-gguf.calib` (the Q6_K_XL file, 193 sites) has no site for `ffn_gate` and
+  `ffn_up`, which that file stores as Q6_K: they stay on the CPU (14.3 GB on the card) and
+  the model decodes at 3 tok/s plain. The Q8_0 file with its own calibration is the one to
+  measure.
+- Pads decide the sustained rate. A 27B row needs about 26 GMAC of pad, a 35B row about
+  1.7 (2.7 with experts offloaded); this CPU mints about 89 GMAC/s on 7 threads. A
+  128-token `bench-spec` run of the 27B outran its pads and fell to 2.5 tok/s plain,
+  4.4 with MTP drafts; the 35B in the same tool held 16 plain, 25 - 41 with drafts.
+- `bench-spec` (gained `BENCH_IDLE_MS`) is not a fair plain-decode measure under Shield:
+  with pads on hand it reports 1.1 tok/s for the 27B and 10.5 for the 35B where
+  `shielded-run` gives 13.6 and 27. Cause not found. No trustworthy with-drafts figure for
+  the masked 27B exists yet on this engine.
