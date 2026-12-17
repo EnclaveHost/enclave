@@ -722,3 +722,30 @@ part is the upload: each pair carries its own 6 KB masked copy of the activation
 each expert has its own pad. With the pad bank filled first, 10 expert layers offloaded
 against none, 8 rows: 134.9 ms against 117.0 ms a step. Offloading experts loses at every
 width measured.
+
+### Wide steps with the pad bank filled first: aggregate rows/s (2026-12-17, evening)
+
+`bench-batch`, 35B Q4_K_M, experts in the enclave and repacked, production pad profile,
+`SHIELDED_POOL_DEPTH=128`, NVMe pad bank filled in the idle pause and
+`SHIELDED_PAD_SPILL_BUSY_THREADS=0` (no minting during the steps), scratch worker limited to
+6.6 GB on GPU 0 beside the app's own GPU server. These are rows a second summed over the
+rows of one step (many streams batched, or a verify pass), not one stream's tok/s.
+
+| m | threads | step (median, 6 steps) | rows/s | machine |
+|---|---|---|---|---|
+| 32 | 12 | 358.9 ms | 89.2 | before the app's masked server existed |
+| 64 | 16 | 810.7 ms | 79.0 | same |
+| 32 | 12 | 461.9 ms, 471.6 ms | 69.3, 67.8 | shared: a masked llama-server at ~890% CPU |
+| 32 | 12, no bank (earlier table) | 442.5 ms | 72.3 | not shared |
+
+0 missed pads in every row. The 89.2 is one run and could not be repeated: by the time of
+the repeats another masked server was using about nine cores. A 16-thread run at m = 32
+taken while that server answered a chat read 14.9 rows/s and is discarded. What the rows
+support: with pads banked and no minting during the steps, the batch costs about 11 ms a
+row on 12 free cores against about 14 with live minting. A single stream is unchanged
+(28 - 38 tok/s in the app).
+
+The CPU expert kernel (`ggml_compute_forward_mul_mat_id`) already groups a step's rows by
+expert and passes over each chosen expert's weights once, so there is no traffic to save
+by regrouping; raw read bandwidth here is 108 - 118 GB/s at 12 - 16 threads (86 at 8) and
+the experts of a 4-row step read about 75 GB/s.
