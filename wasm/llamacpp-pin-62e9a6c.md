@@ -639,3 +639,40 @@ plain run in both prompts. The 27B runs report 275 - 282 missed pads over the wh
 whether any fell in the timed rounds was not separated. The 35B's with-drafts figures here
 are below the app's (26 - 36 tok/s over 128 tokens with the bank and 12 threads): acceptance
 in this short window was 31 - 39% against about 60 - 70% there.
+
+### Where the 35B's masked speed stops (2026-12-17)
+
+App, pad bank on NVMe, shm ring, 12 compute threads, experts in the enclave, four prompts of
+128 tokens. The launcher had `ENCLAVE_GGML_N_RS_SEQ=3`, which caps every draft at 3 tokens
+whatever `draft_tokens` says (that is why 5 and 7 changed nothing earlier); it now follows
+`draft_tokens`.
+
+| drafts | decode |
+|---|---|
+| none (rewind depth refused, k = 6 or 8) | 25 - 30 tok/s, steady 30 |
+| k = 3, p_min 0.4 | 38.1, 28.0, 29.2, 34.9 tok/s |
+| k = 4, p_min 0.4 | 36.8, 28.6, 24.7, 33.1 tok/s |
+
+So plain decode is 33 ms a token in the app and drafting adds under 10%. With k of 6 and 8
+the context does not grant the rewind depth and the app decodes plainly.
+
+Experts on the card at scale: 30 of 40 layers (27.6 GB, 23 k pad groups, bank filled in the
+idle, `SHIELDED_POOL_DEPTH=8`, app peak 31 GB): 21.1 - 24.6 tok/s, 288 us an expert node
+(link 208), 0 fallbacks, 160 - 185 k pads imported a prompt. A profile of the timed draft
+rounds with 10 layers offloaded: the paired exchanges 11.5% of a step (a third of that
+minting missed pads), the CPU experts of the other 30 layers about 33%, dense exchanges
+24%, `descale` and `outlier_add` 6.4%. A layer costs about the same either way.
+`SHIELDED_EXPERT_BATCH=2` now also splits a prefill batch into 64-pair exchanges.
+
+Why it stops near here, from the measurements above:
+- A plain step is about 23 ms of enclave CPU (experts 11, small products 4, the rest 8) and
+  10 - 13 ms in 192 exchanges that cannot be merged (each waits on the previous one's
+  result, and the field range does not allow chaining two products on the worker).
+- The experts are memory-bound, not arithmetic-bound: a 4-row step reads about 2.4 GB of
+  expert weights in about 30 ms. Offloading them needs a pad per (expert, row), and a pad
+  costs the enclave the same product in three planes, so the work moves to idle time
+  rather than away; per pair the exchange costs about 10.7 us against 9.6 us on the CPU.
+- A draft step's extra rows therefore cost about 19 ms each, which is why drafting buys
+  under 10% here against 2.5x on an unmasked card.
+- 80 tok/s is 12.5 ms a token. With 2.9 tokens a step that is a 36 ms step: 13 ms of
+  exchanges plus about 6 ms a row for everything else. Today a row is about 19 ms.

@@ -308,6 +308,7 @@ struct sh_state {
      * Before this every exchange constructed and destroyed x_gpu, x_tee, one
      * vector per member and the bookkeeping vectors around them. */
     std::vector<int64_t> x_gpu, x_tee, ys;
+    std::vector<int> bp_sel, bp_nodes; std::vector<int64_t> bp_idx; std::vector<const entry *> bp_ents;   /* batched expert pairs, reused */
     std::vector<int64_t *> yp;
     std::vector<int> nodes;
     std::vector<char> done;
@@ -2826,17 +2827,16 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                      *    may repeat -- needs a worker with the per-pair kernel. */
                     enum { SH_BATCH_PAIRS = 64 };
                     if ((batch_mode == 1 && T == 1) || batch_mode == 2) {
-                        int sel[SH_BATCH_PAIRS]; int64_t pidx[SH_BATCH_PAIRS]; int nsel = 0; bool can = true;
+                        std::vector<int> &sel = s.bp_sel; std::vector<int64_t> &pidx = s.bp_idx; sel.clear(); pidx.clear(); int nsel = 0; bool can = true;
                         for (int64_t e = 0; e < E && can; e++) {
                             const auto &grp = rows[(size_t)e];
                             if (grp.empty()) continue;
                             if (batch_mode == 1 && (grp.size() != 1 || nsel >= 8)) { can = false; break; }
                             for (size_t q = 0; q < grp.size(); q++) {
-                                if (nsel >= SH_BATCH_PAIRS) { can = false; break; }
-                                sel[nsel] = (int)e; pidx[nsel] = grp[q]; nsel++;
+                                sel.push_back((int)e); pidx.push_back(grp[q]); nsel++;
                             }
                         }
-                        const sh_state::entry *ents[SH_BATCH_PAIRS]; int nodes8[SH_BATCH_PAIRS];
+                        std::vector<const sh_state::entry *> &ents = s.bp_ents; std::vector<int> &nodes8 = s.bp_nodes; ents.assign((size_t)nsel, nullptr); nodes8.assign((size_t)nsel, -1);
                         for (int j = 0; j < nsel && can; j++) {
                             if (j > 0 && sel[j] == sel[j - 1]) { ents[j] = ents[j - 1]; nodes8[j] = nodes8[j - 1]; continue; }
                             std::string ename = base; ename += "#e" + std::to_string(sel[j]);
@@ -2877,10 +2877,16 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                                 }
                             }
                             std::vector<int64_t> y((size_t)nsel * N);
+                            /* A prefill batch has more pairs than one exchange carries: SH_BATCH_PAIRS at a time. */
                             int64_t *yp[SH_BATCH_PAIRS];
-                            for (int j = 0; j < nsel; j++) yp[j] = y.data() + (size_t)j * N;
                             const double tl0 = sh_now_ms();
-                            const int rcb = sh_link_gemm_paired(s.link, nodes8, (size_t)nsel, xg.data(), yp);
+                            int rcb = SH_OK; uint64_t nex = 0;
+                            for (int at = 0; at < nsel && rcb == SH_OK; at += SH_BATCH_PAIRS) {
+                                const int cnt = std::min<int>(SH_BATCH_PAIRS, nsel - at);
+                                for (int j = 0; j < cnt; j++) yp[j] = y.data() + (size_t)(at + j) * N;
+                                rcb = sh_link_gemm_paired(s.link, nodes8.data() + at, (size_t)cnt, xg.data() + (size_t)at * K, yp);
+                                nex++;
+                            }
                             g_mmid_link_ms += sh_now_ms() - tl0;
                             if (rcb == SH_ERR_VERIFY) {
                                 s.verify_fail++;
@@ -2900,7 +2906,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                                     float *drow = (float *)((char *)node->data + (size_t)i2 * node->nb[1] + (size_t)t * node->nb[2]);
                                     simd->descale(yr, ents[j]->inv.data(), (size_t)N, drow);
                                 }
-                                s.offloaded_nodes += (uint64_t)nsel; s.exchanges++;
+                                s.offloaded_nodes += (uint64_t)nsel; s.exchanges += nex;
                                 s.macs += (uint64_t)nsel * (uint64_t)K * (uint64_t)N;
                                 batched_done = true; g_mmid_batched++; g_mmid_pairs += nsel;
                             }
