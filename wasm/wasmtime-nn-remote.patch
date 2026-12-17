@@ -1,0 +1,435 @@
+diff --git a/crates/wasi-nn/src/lib.rs b/crates/wasi-nn/src/lib.rs
+--- a/crates/wasi-nn/src/lib.rs
++++ b/crates/wasi-nn/src/lib.rs
+@@ -1,6 +1,7 @@
+ pub mod arbiter;
+ pub mod backend;
+ mod registry;
++mod remote;
+ pub mod wit;
+ pub mod witx;
+ 
+@@ -68,6 +69,10 @@
+             eprintln!("wasi-nn: preload of {kind}::{path} FAILED ({e}); graph skipped");
+         }
+     }
++    // Enclave: the plain-engine switch (guest) and the service behind it (host); see remote.rs. Both are no-ops
++    // without their environment.
++    remote::wire(registry.graphs_mut());
++    remote::serve(registry.graphs_mut())?;
+     Ok(registry)
+ }
+ 
+diff --git a/crates/wasi-nn/src/registry/in_memory.rs b/crates/wasi-nn/src/registry/in_memory.rs
+--- a/crates/wasi-nn/src/registry/in_memory.rs
++++ b/crates/wasi-nn/src/registry/in_memory.rs
+@@ -16,6 +16,11 @@
+         Self(HashMap::new())
+     }
+ 
++    /// Enclave: the preloaded graphs, for remote.rs to wrap or serve.
++    pub(crate) fn graphs_mut(&mut self) -> &mut HashMap<String, Graph> {
++        &mut self.0
++    }
++
+     /// Load a graph from the files contained in the `path` directory.
+     ///
+     /// This expects the backend to know how to load graphs (i.e., ML model)
+diff --git a/crates/wasi-nn/src/remote.rs b/crates/wasi-nn/src/remote.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/wasi-nn/src/remote.rs
+@@ -0,0 +1,393 @@
++//! Enclave: a preloaded graph whose execution contexts can run in ANOTHER wasmtime process.
++//!
++//! `enclave run --shield` keeps the model inside the guest and sends its matrix products to the host's card under
++//! one-time masks. Its off switch is this module: while the switch is off, a new execution context of a wired graph
++//! is not opened here at all but on a plain engine the host runs on its own card, and every wasi-nn call of that
++//! context (`set-input`, `compute`, `get-output`) is carried there verbatim. Nothing is masked: the host engine sees
++//! the prompt's token ids and returns the logits. That is the point of the switch, and the reason it is one.
++//!
++//! Two halves, both in this file, both driven by the environment so neither needs a flag of its own:
++//!
++//!   the host:  `ENCLAVE_NN_SERVE=127.0.0.1:PORT`  serve every preloaded graph of this process to loopback clients
++//!              (one thread a connection, one execution context a connection);
++//!   the guest: `ENCLAVE_NN_PLAIN_ADDR=IP:PORT`    where that service is reached from here,
++//!              `ENCLAVE_NN_PLAIN_MODELS=a,b`      the preloaded graphs it serves (others always run here),
++//!              `ENCLAVE_NN_PLAIN_FILE=/path`      a context opens remotely while this path EXISTS.
++//!
++//! The choice is made when a context is opened and holds for its lifetime: a sequence's state lives in one engine.
++//! An unreachable service is an error the guest sees, never a silent return to the local engine (the caller asked
++//! for the plain card; answering from somewhere else would misreport where the conversation went).
++//!
++//! Wire format, little endian. Open: "ENN1", name. Then requests: op u8 (1 set-input, 2 compute, 3 get-output) and
++//! its arguments; replies: status u8 (0 ok, 1 error + message) and its results. A string is u32 length + bytes; a
++//! tensor is type u8, u32 rank, u32 dimensions, u64 length, bytes.
++
++use crate::backend::{BackendError, BackendExecutionContext, BackendGraph, Id, NamedTensor};
++use crate::wit::TensorType;
++use crate::{ExecutionContext, Graph, Tensor};
++use std::collections::HashMap;
++use std::io::{self, BufReader, BufWriter, Read, Write};
++use std::net::{SocketAddr, TcpListener, TcpStream};
++use std::path::PathBuf;
++use std::time::Duration;
++
++const MAGIC: &[u8; 4] = b"ENN1";
++const MAX_BYTES: u64 = 1 << 30; // one tensor: far above a logits row or a prompt, far below a mistake
++const MAX_ITEMS: u32 = 4096;
++
++fn err(msg: impl Into<String>) -> BackendError {
++    BackendError::BackendAccess(wasmtime::format_err!("{}", msg.into()))
++}
++fn bad(msg: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
++}
++
++fn ty_code(t: TensorType) -> u8 {
++    match t {
++        TensorType::Fp16 => 0,
++        TensorType::Fp32 => 1,
++        TensorType::Fp64 => 2,
++        TensorType::Bf16 => 3,
++        TensorType::U8 => 4,
++        TensorType::I32 => 5,
++        TensorType::I64 => 6,
++    }
++}
++fn ty_from(c: u8) -> io::Result<TensorType> {
++    Ok(match c {
++        0 => TensorType::Fp16,
++        1 => TensorType::Fp32,
++        2 => TensorType::Fp64,
++        3 => TensorType::Bf16,
++        4 => TensorType::U8,
++        5 => TensorType::I32,
++        6 => TensorType::I64,
++        _ => return Err(bad("unknown tensor type")),
++    })
++}
++
++fn w_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
++    w.write_all(&v.to_le_bytes())
++}
++fn r_u8(r: &mut impl Read) -> io::Result<u8> {
++    let mut b = [0u8; 1];
++    r.read_exact(&mut b)?;
++    Ok(b[0])
++}
++fn r_u32(r: &mut impl Read) -> io::Result<u32> {
++    let mut b = [0u8; 4];
++    r.read_exact(&mut b)?;
++    Ok(u32::from_le_bytes(b))
++}
++fn w_str(w: &mut impl Write, s: &str) -> io::Result<()> {
++    w_u32(w, s.len() as u32)?;
++    w.write_all(s.as_bytes())
++}
++fn r_str(r: &mut impl Read) -> io::Result<String> {
++    let n = r_u32(r)? as usize;
++    if n > 1 << 20 {
++        return Err(bad("string too long"));
++    }
++    let mut b = vec![0u8; n];
++    r.read_exact(&mut b)?;
++    String::from_utf8(b).map_err(|_| bad("string is not utf-8"))
++}
++fn w_tensor(w: &mut impl Write, t: &Tensor) -> io::Result<()> {
++    w.write_all(&[ty_code(t.ty)])?;
++    w_u32(w, t.dimensions.len() as u32)?;
++    for d in &t.dimensions {
++        w_u32(w, *d)?;
++    }
++    w.write_all(&(t.data.len() as u64).to_le_bytes())?;
++    w.write_all(&t.data)
++}
++fn r_tensor(r: &mut impl Read) -> io::Result<Tensor> {
++    let ty = ty_from(r_u8(r)?)?;
++    let rank = r_u32(r)?;
++    if rank > 16 {
++        return Err(bad("tensor rank"));
++    }
++    let mut dimensions = Vec::with_capacity(rank as usize);
++    for _ in 0..rank {
++        dimensions.push(r_u32(r)?);
++    }
++    let mut b = [0u8; 8];
++    r.read_exact(&mut b)?;
++    let n = u64::from_le_bytes(b);
++    if n > MAX_BYTES {
++        return Err(bad("tensor too large"));
++    }
++    let mut data = vec![0u8; n as usize];
++    r.read_exact(&mut data)?;
++    Ok(Tensor { dimensions, ty, data })
++}
++fn w_id(w: &mut impl Write, id: &Id) -> io::Result<()> {
++    match id {
++        Id::Index(i) => {
++            w.write_all(&[0])?;
++            w_u32(w, *i)
++        }
++        Id::Name(n) => {
++            w.write_all(&[1])?;
++            w_str(w, n)
++        }
++    }
++}
++fn r_id(r: &mut impl Read) -> io::Result<Id> {
++    Ok(match r_u8(r)? {
++        0 => Id::Index(r_u32(r)?),
++        1 => Id::Name(r_str(r)?),
++        _ => return Err(bad("tensor id")),
++    })
++}
++fn w_named(w: &mut impl Write, v: &Option<Vec<NamedTensor>>) -> io::Result<()> {
++    match v {
++        None => w.write_all(&[0]),
++        Some(v) => {
++            w.write_all(&[1])?;
++            w_u32(w, v.len() as u32)?;
++            for nt in v {
++                w_str(w, &nt.name)?;
++                w_tensor(w, &nt.tensor)?;
++            }
++            Ok(())
++        }
++    }
++}
++fn r_named(r: &mut impl Read) -> io::Result<Option<Vec<NamedTensor>>> {
++    if r_u8(r)? == 0 {
++        return Ok(None);
++    }
++    let n = r_u32(r)?;
++    if n > MAX_ITEMS {
++        return Err(bad("too many tensors"));
++    }
++    let mut v = Vec::with_capacity(n as usize);
++    for _ in 0..n {
++        let name = r_str(r)?;
++        v.push(NamedTensor { name, tensor: r_tensor(r)? });
++    }
++    Ok(Some(v))
++}
++
++/// What an error says to the other side: the cause, without this crate's own wrapper sentence, so that a marker a
++/// guest looks for ("[sessions_busy] ...") arrives where it would have been had the engine been local.
++fn cause(e: &BackendError) -> String {
++    match e {
++        BackendError::BackendAccess(e) => format!("{e:#}"),
++        other => other.to_string(),
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------- the guest
++
++struct RemoteContext {
++    r: BufReader<TcpStream>,
++    w: BufWriter<TcpStream>,
++    dead: bool,
++}
++
++impl RemoteContext {
++    fn open(addr: SocketAddr, name: &str) -> Result<Self, BackendError> {
++        let gone = |e: io::Error| err(format!("[plain_gpu] the host's plain engine at {addr} is not answering ({e}); Shield is off, so nothing was computed. Turn Shield on, or start the host engine"));
++        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(gone)?;
++        let _ = s.set_nodelay(true);
++        // a load or a long prefill on the far side is minutes, not seconds; a dead peer still ends the call
++        let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
++        let mut c = RemoteContext { r: BufReader::new(s.try_clone().map_err(gone)?), w: BufWriter::new(s), dead: false };
++        (|| -> io::Result<()> {
++            c.w.write_all(MAGIC)?;
++            w_str(&mut c.w, name)?;
++            c.w.flush()
++        })()
++        .map_err(gone)?;
++        c.status()?;
++        Ok(c)
++    }
++    fn lost(&mut self, e: io::Error) -> BackendError {
++        self.dead = true;
++        err(format!("[plain_gpu] the connection to the host's plain engine was lost ({e})"))
++    }
++    /// The reply's status byte; an error reply becomes this call's error and leaves the connection usable.
++    fn status(&mut self) -> Result<(), BackendError> {
++        match r_u8(&mut self.r) {
++            Ok(0) => Ok(()),
++            Ok(_) => match r_str(&mut self.r) {
++                Ok(m) => Err(err(m)),
++                Err(e) => Err(self.lost(e)),
++            },
++            Err(e) => Err(self.lost(e)),
++        }
++    }
++    fn call(&mut self, send: impl FnOnce(&mut BufWriter<TcpStream>) -> io::Result<()>) -> Result<(), BackendError> {
++        if self.dead {
++            return Err(err("[plain_gpu] this session's connection to the host's plain engine is gone; start a new one"));
++        }
++        if let Err(e) = send(&mut self.w).and_then(|_| self.w.flush()) {
++            return Err(self.lost(e));
++        }
++        self.status()
++    }
++}
++
++impl BackendExecutionContext for RemoteContext {
++    fn set_input(&mut self, id: Id, tensor: &Tensor) -> Result<(), BackendError> {
++        self.call(|w| {
++            w.write_all(&[1])?;
++            w_id(w, &id)?;
++            w_tensor(w, tensor)
++        })
++    }
++    fn get_output(&mut self, id: Id) -> Result<Tensor, BackendError> {
++        self.call(|w| {
++            w.write_all(&[3])?;
++            w_id(w, &id)
++        })?;
++        r_tensor(&mut self.r).map_err(|e| self.lost(e))
++    }
++    fn compute(&mut self, inputs: Option<Vec<NamedTensor>>) -> Result<Option<Vec<NamedTensor>>, BackendError> {
++        self.call(|w| {
++            w.write_all(&[2])?;
++            w_named(w, &inputs)
++        })?;
++        r_named(&mut self.r).map_err(|e| self.lost(e))
++    }
++}
++
++/// A preloaded graph with the switch in front of it.
++struct SwitchGraph {
++    local: Graph,
++    name: String,
++    addr: SocketAddr,
++    file: PathBuf,
++}
++
++impl BackendGraph for SwitchGraph {
++    fn init_execution_context(&self) -> Result<ExecutionContext, BackendError> {
++        if self.file.exists() {
++            let ctx: Box<dyn BackendExecutionContext> = Box::new(RemoteContext::open(self.addr, &self.name)?);
++            return Ok(ctx.into());
++        }
++        self.local.init_execution_context()
++    }
++}
++
++/// The guest half: put the switch in front of the graphs the environment names. A setting that cannot be honoured
++/// is said once and leaves the graph as it was (local, masked): the safe direction.
++pub(crate) fn wire(graphs: &mut HashMap<String, Graph>) {
++    let (Ok(addr), Ok(models), Ok(file)) =
++        (std::env::var("ENCLAVE_NN_PLAIN_ADDR"), std::env::var("ENCLAVE_NN_PLAIN_MODELS"), std::env::var("ENCLAVE_NN_PLAIN_FILE"))
++    else {
++        return;
++    };
++    let Ok(addr) = addr.parse::<SocketAddr>() else {
++        eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_ADDR={addr} is not IP:PORT; the plain engine is not wired");
++        return;
++    };
++    for name in models.split(',').map(str::trim).filter(|s| !s.is_empty()) {
++        match graphs.remove(name) {
++            Some(local) => {
++                let g: Box<dyn BackendGraph> = Box::new(SwitchGraph { local, name: name.to_string(), addr, file: PathBuf::from(&file) });
++                graphs.insert(name.to_string(), g.into());
++                eprintln!("wasi-nn: {name}: sessions open on the host's plain engine at {addr} while {file} exists");
++            }
++            None => eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_MODELS names {name}, which is not preloaded here"),
++        }
++    }
++}
++
++// ----------------------------------------------------------------------------------------------------- the host
++
++fn serve_one(s: TcpStream, graphs: &HashMap<String, Graph>) -> io::Result<()> {
++    let _ = s.set_nodelay(true);
++    let mut r = BufReader::new(s.try_clone()?);
++    let mut w = BufWriter::new(s);
++    let mut magic = [0u8; 4];
++    r.read_exact(&mut magic)?;
++    if &magic != MAGIC {
++        return Err(bad("not a wasi-nn remote client"));
++    }
++    let name = r_str(&mut r)?;
++    let fail = |w: &mut BufWriter<TcpStream>, m: String| -> io::Result<()> {
++        w.write_all(&[1])?;
++        w_str(w, &m)?;
++        w.flush()
++    };
++    let Some(graph) = graphs.get(&name) else {
++        return fail(&mut w, format!("[plain_gpu] the host's plain engine does not serve \"{name}\""));
++    };
++    let mut ctx = match graph.init_execution_context() {
++        Ok(c) => c,
++        Err(e) => return fail(&mut w, cause(&e)),
++    };
++    w.write_all(&[0])?;
++    w.flush()?;
++    loop {
++        let op = match r_u8(&mut r) {
++            Ok(op) => op,
++            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()), // the session ended
++            Err(e) => return Err(e),
++        };
++        match op {
++            1 => {
++                let id = r_id(&mut r)?;
++                let t = r_tensor(&mut r)?;
++                match ctx.0.set_input(id, &t) {
++                    Ok(()) => w.write_all(&[0])?,
++                    Err(e) => fail(&mut w, cause(&e))?,
++                }
++            }
++            2 => {
++                let inputs = r_named(&mut r)?;
++                match ctx.0.compute(inputs) {
++                    Ok(out) => {
++                        w.write_all(&[0])?;
++                        w_named(&mut w, &out)?;
++                    }
++                    Err(e) => fail(&mut w, cause(&e))?,
++                }
++            }
++            3 => {
++                let id = r_id(&mut r)?;
++                match ctx.0.get_output(id) {
++                    Ok(t) => {
++                        w.write_all(&[0])?;
++                        w_tensor(&mut w, &t)?;
++                    }
++                    Err(e) => fail(&mut w, cause(&e))?,
++                }
++            }
++            _ => return Err(bad("unknown request")),
++        }
++        w.flush()?;
++    }
++}
++
++/// The host half: serve this process's preloaded graphs on ENCLAVE_NN_SERVE. Loopback only: the service has no
++/// authentication of its own, and who may reach a loopback port is the host's own business (for a local guest, the
++/// forwarder `enclave run` starts).
++pub(crate) fn serve(graphs: &HashMap<String, Graph>) -> wasmtime::Result<()> {
++    let Ok(at) = std::env::var("ENCLAVE_NN_SERVE") else { return Ok(()) };
++    let addr: SocketAddr = at.parse().map_err(|_| wasmtime::format_err!("ENCLAVE_NN_SERVE={at} is not IP:PORT"))?;
++    if !addr.ip().is_loopback() {
++        wasmtime::bail!("ENCLAVE_NN_SERVE={at}: only a loopback address is served");
++    }
++    let l = TcpListener::bind(addr).map_err(|e| wasmtime::format_err!("ENCLAVE_NN_SERVE={at}: {e}"))?;
++    let graphs = graphs.clone();
++    let mut names: Vec<_> = graphs.keys().cloned().collect();
++    names.sort();
++    eprintln!("wasi-nn: serving {} to loopback clients on {addr} (plain, unmasked inference)", names.join(", "));
++    std::thread::Builder::new().name("nn-serve".into()).spawn(move || {
++        let graphs = std::sync::Arc::new(graphs);
++        for s in l.incoming() {
++            let Ok(s) = s else { continue };
++            let graphs = graphs.clone();
++            let _ = std::thread::Builder::new().name("nn-session".into()).spawn(move || {
++                if let Err(e) = serve_one(s, &graphs) {
++                    eprintln!("wasi-nn: a remote session ended badly: {e}");
++                }
++            });
++        }
++    })?;
++    Ok(())
++}

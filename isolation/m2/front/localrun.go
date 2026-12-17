@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,11 +49,14 @@ func localRunConfig() (string, []byte, bool, error) {
 
 // The Shield off switch of a local run (`enclave run --shield`).
 //
-// The engine's Shield backend computes every product in the guest, on the guest's CPUs, for as long as
-// shieldBypassFile exists (SHIELDED_BYPASS_FILE, set by init for a local Shield guest); nothing is sent to the card
-// and no pad is spent. The front is the only process that can make or remove the file: the app is another user and
+// What off means is fixed by the measured image. Started with --shield-plain-gpu, the runtime opens every new
+// inference session on a plain engine the host runs on its own card (wasm/wasmtime-nn-remote.patch,
+// ENCLAVE_NN_PLAIN_*): fast, and UNMASKED, so the host sees the tokens of those sessions. Without it the engine's
+// Shield backend computes every product in the guest, on the guest's CPUs (SHIELDED_BYPASS_FILE), and the card sees
+// nothing. Either way the switch is the existence of shieldBypassFile, and no pad is spent while it is off. The front is the only process that can make or remove the file: the app is another user and
 // the directory is root's. The route is served on the guest's own attested TLS, so only someone who verified this
-// guest can flip it, and it never widens what the host sees: off means the host's card sees nothing at all.
+// guest can flip it. The reply's "off" says which of the two this image does ("gpu" or "cpu"), so a client can say
+// plainly what turning Shield off will expose.
 //
 //	GET  -> {"available":true,"on":<masked offload in use>}
 //	POST {"on":true|false} -> the same, after the change
@@ -94,8 +98,14 @@ func serveLocalShield(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	_, err := os.Stat(shieldBypassFile)
+	// what off means in this image: "gpu" when it names a plain engine on the host (sessions open there, unmasked),
+	// "cpu" when it does not (the guest computes everything itself)
+	off := "cpu"
+	if env, e := os.ReadFile("/rt/shield-local-env"); e == nil && bytes.Contains(env, []byte("\nENCLAVE_NN_PLAIN_ADDR=")) {
+		off = "gpu"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(map[string]bool{"available": true, "on": err != nil})
+	json.NewEncoder(w).Encode(map[string]any{"available": true, "on": err != nil, "off": off})
 	return true
 }

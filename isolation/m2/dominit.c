@@ -325,7 +325,9 @@ static void shield_local_env_read(void) {
     for (char *line = sl_env_buf; line && *line && sl_env_n < SL_ENV_MAX; ) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = 0;
-        if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
+        /* the plain engine Shield OFF opens its sessions on (wasmtime's ENCLAVE_NN_PLAIN_*): measured like the rest */
+        if (strncmp(line, "ENCLAVE_NN_PLAIN_", 17) == 0 && strchr(line, '=')) sl_env[sl_env_n++] = line;
+        else if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
             && !strstr(line, "SHIELDED_WORKERS=") && !strstr(line, "SHIELDED_SHM") && !strstr(line, "SHIELDED_CALIB=") && !strstr(line, "SHIELDED_PAD_SPILL="))
             sl_env[sl_env_n++] = line;
         line = nl ? nl + 1 : NULL;

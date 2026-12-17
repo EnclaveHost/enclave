@@ -152,6 +152,19 @@ async function collateral({ root, origin, measurement, appId, W, log }) {
 }
 
 // "NAME:PORT=HOST:PORT[,…]" -> [{ name, port, target }]: the app reaches NAME:PORT, the host connects it to HOST:PORT
+// What the plain engine's wasmtime runs: nothing. The process exists for its preloaded model (ENCLAVE_NN_SERVE), and
+// this module sleeps an hour at a time so that it stays up.
+const PLAIN_IDLE_WAT = `(module
+  (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "_start")
+    (i32.store (i32.const 16) (i32.const 1))
+    (i64.store (i32.const 24) (i64.const 3600000000000))
+    (loop $l
+      (drop (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128)))
+      (br $l))))
+`;
+
 export function parseForwards(spec) {
   return String(spec || '').split(',').map((v) => v.trim()).filter(Boolean).map((v) => {
     const m = /^([a-z0-9][a-z0-9.-]{0,252}):(\d{1,5})=([^=\s]+:\d{1,5})$/.exec(v);
@@ -251,6 +264,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   }
   // Shield: the backend + calibration + broker into the image, and a worker on the host for this guest alone
   let shieldUnit = null, shieldArgs = null;
+  let plainUnit = null, plainArgs = null, plainLog = null;
   if (shield) {
     if (volumes.length < 1) throw new Error('--shield masks a model: give its --volume first (further volumes run unmasked on the guest CPUs)');
     for (const [k, f] of [['backend', shield.backend], ['calibration', shield.calib], ['worker', shield.worker]])
@@ -269,6 +283,34 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     // Shield off (enclave local shield <name> off) computes on the guest CPUs: the mint threads are idle then, so
     // that path may use nearly all of them
     const envLines = [`SHIELDED_LOCAL_THREADS=${Math.max(2, vcpus - 2)}`];
+    // --shield-plain-gpu: what Shield OFF means. A plain engine on one of the host's cards serves the same model
+    // unmasked (the host sees the tokens), and the guest's runtime opens its sessions there while the switch is off
+    // (wasmtime-nn-remote.patch). It is reached over the first measured route; without it, off computes on the
+    // guest's CPUs.
+    if (shield.plain) {
+      const pl = shield.plain, rt = path.resolve(pl.runtime);
+      for (const f of ['wasmtime', 'backends/libggml-cuda.so']) if (!fs.existsSync(path.join(rt, f))) throw new Error(`--shield-plain-runtime ${rt}: no ${f}`);
+      const hasGguf = (d) => fs.existsSync(d) && fs.readdirSync(d).some((n) => n.endsWith('.gguf'));
+      const src = pl.dir ? path.resolve(pl.dir) : hasGguf(volumes[0].dir) ? volumes[0].dir : path.join(volumeStore(), '.src', volumes[0].name);
+      if (!hasGguf(src)) throw new Error(`--shield-plain-dir: no .gguf in ${src} (the host engine loads the model's files, not the volume image)`);
+      const tcp = sh(root, ['ss', '-ltnH']).stdout || '';
+      if (new RegExp(`:${pl.port}\\b`).test(tcp)) throw new Error(`TCP port ${pl.port} is already in use on this host: choose another --shield-plain-port`);
+      // the engine names a graph after its directory: it must be the volume's name
+      const mdir = path.join(W, 'plain-models'), link = path.join(mdir, volumes[0].name);
+      fs.rmSync(mdir, { recursive: true, force: true }); fs.mkdirSync(mdir); fs.symlinkSync(src, link);
+      fs.writeFileSync(path.join(W, 'plain-idle.wat'), PLAIN_IDLE_WAT);
+      forwards = [{ name: 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port}` }, ...forwards];
+      envLines.push('ENCLAVE_NN_PLAIN_ADDR=127.64.0.10:7411', `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
+      plainUnit = `enclave-run-${name}-plain`;
+      const plog = path.join(W, 'plain-engine.log');
+      plainArgs = ['systemd-run', '--user', `--unit=${plainUnit}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0',
+        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${pl.gpu}`,
+        '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
+        '-E', 'ENCLAVE_GGML_N_CTX=16384', '-E', 'ENCLAVE_GGML_MAX_SESSIONS=4', '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off',
+        '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${pl.port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
+        path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, path.join(W, 'plain-idle.wat')];
+      plainLog = plog;
+    }
     if (shield.experts) {
       const m = /^(\d+)\/(\d+)$/.exec(shield.experts);
       if (!m || +m[1] < 1 || +m[1] > +m[2] || +m[2] > 512) throw new Error('--shield-experts takes N/L: the first N of the model\'s L layers');
@@ -344,6 +386,11 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     await sleep(1500);
     if (!unitActive(shieldUnit)) throw new Error(`the Shield worker did not stay up:\n${(() => { try { return fs.readFileSync(path.join(W, 'shield-worker.log'), 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })()}`);
   }
+  if (plainArgs) {
+    spawnSync('systemctl', ['--user', 'stop', plainUnit]);
+    log(`starting the plain engine for Shield off (${shield.plain.gpu}, unmasked, loopback port ${shield.plain.port})`);
+    must(root, plainArgs, 'starting the plain engine');
+  }
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
   const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
   fs.writeFileSync(path.join(W, `${tag}.host`), host);
@@ -364,6 +411,15 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (short) { stop(name); throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): ${short[0].replace(/^DOM /, '')}. Give more --mem`); }
   }
   if (shield && !/DOM Shield \(local run\)/.test(fs.readFileSync(serial, 'latin1'))) { stop(name); throw new Error('the guest came up without Shield: see `enclave local logs ' + name + '`'); }
+  if (plainUnit) {
+    // it loaded beside the guest; the switch is only offered once it serves
+    if (!await waitFor(plainLog, /wasi-nn: serving /, 600000, () => unitActive(plainUnit))) {
+      const tail = (() => { try { return fs.readFileSync(plainLog, 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })();
+      stop(name);
+      throw new Error(`the plain engine did not come up:\n${tail}`);
+    }
+    meta.plainUnit = plainUnit; meta.plainGpu = shield.plain.gpu;
+  }
   let routeUnit = null;
   if (routeArgs) {
     routeUnit = `enclave-run-${name}-routes`;
@@ -415,6 +471,7 @@ export function stop(name) {
   if (!meta) throw new Error(`no local guest named "${name}"`);
   if (meta.fwdUnit) spawnSync('systemctl', ['--user', 'stop', meta.fwdUnit]);
   if (meta.shieldUnit) spawnSync('systemctl', ['--user', 'stop', meta.shieldUnit]);
+  spawnSync('systemctl', ['--user', 'stop', `enclave-run-${name}-plain`]);
   if (meta.routeUnit) spawnSync('systemctl', ['--user', 'stop', meta.routeUnit]);
   if (meta.padBank) fs.rmSync(meta.padBank, { force: true });   // sealed under keys that died with the guest
   const was = unitActive(meta.unit);
