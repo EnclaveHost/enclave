@@ -169,6 +169,13 @@ int main(int argc, char **argv) {
     if (n > 0 && llama_decode(ctx, batch)) { fprintf(stderr, "decode(prompt) failed\n"); return 2; }
     const int64_t t_pp1 = ggml_time_us();
 
+    // Test-only: sit idle between prefill and decode so the pad spill
+    // (SHIELDED_PAD_SPILL) can fill, as it does between requests on a server.
+    if (const char *idle = getenv("SHIELDED_RUN_IDLE_MS")) {
+        const int ms = atoi(idle);
+        if (ms > 0 && ms <= 3600000) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+
     // Test-only opt-in: compare every logit, not just the selected text, across
     // single-card, pooled and exact CPU runs of the same public prompt.
     FILE *logits_out = nullptr;

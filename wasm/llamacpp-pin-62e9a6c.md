@@ -453,3 +453,53 @@ What this does not show:
   (`llamacpp-gdn-*`, `llamacpp-conv-inplace`, `llamacpp-kv-*`, ...): all still at `ddd4ec1`
 - `bench-batch` (wasm/ggml-shielded) fails on Qwen4-35B at this pin: it replays
   positions the model's position check now refuses
+
+## Shield speed for Qwen4-35B: where the time goes, and the pad bank (2026-12-16)
+
+Scratch worker on one V100 (loopback TCP), Q4_K_M with the 353-site calibration, experts in
+the enclave, tarball engine, 8 compute threads, EPYC 9115 (16 cores). `shielded-run`, 64
+tokens, one row per step; each run in its own unit with a hard memory limit. The run's own
+memory peaks at 9.5 GiB (the model file's page cache is not counted; 8 GiB is not enough to
+load it).
+
+| setting | decode |
+|---|---|
+| as before (16 refill threads minting live) | 42.5 - 43.8 ms/tok |
+| 16 or 4 compute threads | 49.0, 52.6 ms/tok |
+| shm ring; ring + overlap verify + split cols | 43.3, 43.6 ms/tok |
+| `OMP_WAIT_POLICY=active`; `GOMP_SPINCOUNT=infinite`; `passive`; `OMP_PROC_BIND=close` | 42.0, 43.4, 60.8, 88.7 ms/tok |
+| 2 refill threads, no bank | 43.8 ms/tok, 856 pads missed |
+| pad bank, defaults (half the refill threads keep minting while busy) | 63.7 ms/tok |
+| pad bank, `SHIELDED_PAD_SPILL_BUSY_THREADS=0`, `SHIELDED_REFILL_THREADS=2`, `OMP_WAIT_POLICY=active` | 37.7 ms/tok, 0 missed |
+| the same with 12 or 16 compute threads | 39.0, 37.9 ms/tok |
+
+The pad bank is `SHIELDED_PAD_SPILL=fd:N` on a 64 GiB sparse file on NVMe
+(`SHIELDED_PAD_SPILL_PARTS=1`); 45 GiB of pads were written in a 60 s idle (11397 pads per
+group over 243 groups). `shielded-run` gained `SHIELDED_RUN_IDLE_MS` (a pause between
+prefill and decode) so a one-shot run can fill it.
+
+Where a decode step goes (profile counters and a gdb stack sampler over 160 tokens):
+about 1/3 in the masked exchanges (192 a token, ~57 us each, almost all of it waiting on
+the worker), about 2/3 on the enclave's CPU. Of the CPU part roughly 60% is the experts
+(K-quant kernels, 1.0 GMAC a token against 1.67 GMAC offloaded) and the rest the recurrent
+state, norms and the hc operations; the graph is cut into 486 pieces a step. No exchange
+ever waited for a pad, so the bank's gain is the cores it gives back, not shorter waits.
+
+In the app (eyesoff-ai under the wasm host, DFlash2 drafts k = 3, four prompts of 128
+tokens, same text in both runs, 0 verification failures):
+
+| setting | decode |
+|---|---|
+| live minting | 26.2, 21.8, 21.1, 25.7 tok/s |
+| pad bank on NVMe, settings of the last table row | 30.0, 24.5, 24.7, 29.3 tok/s |
+
+Not done, and the larger levers left:
+- Experts cannot be offloaded from this file: the backend takes Q8_0 expert tensors only
+  and Q4_K_M carries them as Q4_K/Q5_K/Q6_K/IQ4_XS. With the Q8_0 file they can
+  (`SHIELDED_EXPERT_OFFLOAD=1`, which shows the worker each token's expert routing), but
+  40 layers of Q8_0 experts are about 32 GB on the cards. A comparison on 2026-12-16 was
+  stopped before it finished because the Q8 file plus the worker took the host to 121 GiB;
+  it has no result.
+- `ENCLAVE_GGML_LAZY_MODE=off` matters more than any row above when the per-layer table is
+  not in the page cache (122 - 173 ms/tok cold in these runs, more than half of it in
+  `madvise` under `llama_prefetch_rows`).
