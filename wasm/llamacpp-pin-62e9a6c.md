@@ -619,7 +619,23 @@ What else these runs showed:
   1.7 (2.7 with experts offloaded); this CPU mints about 89 GMAC/s on 7 threads. A
   128-token `bench-spec` run of the 27B outran its pads and fell to 2.5 tok/s plain,
   4.4 with MTP drafts; the 35B in the same tool held 16 plain, 25 - 41 with drafts.
-- `bench-spec` (gained `BENCH_IDLE_MS`) is not a fair plain-decode measure under Shield:
-  with pads on hand it reports 1.1 tok/s for the 27B and 10.5 for the 35B where
-  `shielded-run` gives 13.6 and 27. Cause not found. No trustworthy with-drafts figure for
-  the masked 27B exists yet on this engine.
+- `bench-spec` timed the weight registration and link start as decode: through the shim
+  they happen on the first decode steps, not in the prefill (profile of the timed window:
+  44% in `sh_plan > sh_register`, 46% in `sh_link_start`; about 40 s once for the 27B). That
+  is where its 1.1 - 2.5 tok/s for the 27B and 10 - 16 for the 35B came from. `BENCH_WARM=n`
+  now leaves the first n plain tokens and n rounds untimed and puts the idle pause after
+  them.
+
+With `BENCH_WARM=4`, ring pads minted in the pause (no bank), 8 + 8 threads, K = 3, about
+48 timed tokens, two prompts:
+
+| model | plain | with drafts | tokens a round | draft / verify a round |
+|---|---|---|---|---|
+| Qwen3.8-27B Q8_0, MTP head | 12.0, 13.8 tok/s | 14.5, 11.7 tok/s | 3.15, 3.00 | 53 - 73 ms / 149 - 176 ms |
+| Qwen4-35B-A3B Q4_K_M, DFlash2 | 26.6, 26.3 tok/s | 21.9, 18.4 tok/s | 2.17, 1.92 | 13 - 14 ms / 85 - 87 ms |
+
+The plain figures agree with `shielded-run` (13.6 and 27). The 27B text is identical to its
+plain run in both prompts. The 27B runs report 275 - 282 missed pads over the whole process;
+whether any fell in the timed rounds was not separated. The 35B's with-drafts figures here
+are below the app's (26 - 36 tok/s over 128 tokens with the bank and 12 threads): acceptance
+in this short window was 31 - 39% against about 60 - 70% there.

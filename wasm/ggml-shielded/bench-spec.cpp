@@ -47,6 +47,10 @@ static void json_text(const std::string &s) {
 
 #include <thread>
 #include <chrono>
+/* BENCH_WARM=n: the first n plain tokens / speculative rounds are not timed. Under Shield the first
+ * decodes register the weights and start the link (tens of seconds for a 27B), and the idle pause
+ * that lets pads mint moves to after them. */
+static int bench_warm() { static const int w = env_int("BENCH_WARM", 0); return w < 0 ? 0 : w; }
 static void bench_idle() { const int ms = env_int("BENCH_IDLE_MS", 0); if (ms > 0 && ms <= 3600000) std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 int main(int argc, char **argv) {
@@ -126,12 +130,12 @@ int main(int argc, char **argv) {
     /* ---- 1. plain greedy reference (before the MTP head flips nextn output
      * on the target: this is the engine WITHOUT speculation) ---- */
     std::vector<int32_t> plain;
-    double plain_ms = 0, plain_prefill_ms = 0;
+    double plain_ms = 0, plain_prefill_ms = 0; int plain_skip = 0, spec_skip = 0;
     {
         const int64_t a = ggml_time_us();
         if (ell_decode_seq_full(ctx, model, seq, 0, toks.data(), n, plog.data())) { fprintf(stderr, "plain prefill failed\n"); return 2; }
-        bench_idle();   /* BENCH_IDLE_MS: let a pad spill fill between prefill and the timed decode */
-        const int64_t b = ggml_time_us();
+        if (!bench_warm()) bench_idle();   /* BENCH_IDLE_MS: let a pad spill fill between prefill and the timed decode */
+        int64_t b = ggml_time_us();
         plain_prefill_ms = (b - a) / 1e3;
         int t = argmax(plog.data() + (size_t)(n - 1) * nv);
         int pos = n;
@@ -141,6 +145,7 @@ int main(int argc, char **argv) {
             if (ell_decode_seq_full(ctx, model, seq, pos, &t, 1, logits.data())) { fprintf(stderr, "plain decode failed\n"); return 2; }
             pos++;
             t = argmax(logits.data());
+            if (bench_warm() && i + 1 == bench_warm()) { bench_idle(); b = ggml_time_us(); plain_skip = i + 1; }
         }
         plain_ms = (ggml_time_us() - b) / 1e3;
         ell_seq_remove(ctx, seq);
@@ -164,8 +169,8 @@ int main(int argc, char **argv) {
             : ell_decode_seq_full(ctx, model, seq, 0, toks.data(), n, plog.data());
         if (prefill_rc) { fprintf(stderr, "spec prefill failed\n"); return 2; }
         ell_mtp_harvest(mtp, ctx, seq, n);
-        bench_idle();
-        const int64_t b = ggml_time_us();
+        if (!bench_warm()) bench_idle();
+        int64_t b = ggml_time_us();
         spec_prefill_ms = (b - a) / 1e3;
         int id_last = argmax(plog.data() + (size_t)(n - 1) * nv);
         int n_past = n;
@@ -209,6 +214,10 @@ int main(int argc, char **argv) {
             if ((int)spec.size() < n_predict) spec.push_back(t_new);
             n_past += acc + 1;
             id_last = t_new;
+            if (bench_warm() && !spec_skip && rounds == bench_warm()) {
+                bench_idle(); b = ggml_time_us(); spec_skip = (int)spec.size() - 1;
+                rounds = 0; drafted = 0; accepted = 0; draft_ms = 0; verify_ms = 0;
+            }
             if (acc < k) { bool eog = false; for (int i = 0; i < acc; i++) if (llama_vocab_is_eog(vocab, drafts[i])) eog = true; if (eog) break; }
         }
         spec_ms = (ggml_time_us() - b) / 1e3;
@@ -218,6 +227,7 @@ int main(int argc, char **argv) {
         if (llama_vocab_is_eog(vocab, spec[i])) { spec.resize(i + 1); break; }
     }
     const int spec_gen = (int)spec.size();
+    const int plain_n = plain_gen - 1 - plain_skip, spec_n = spec_gen - 1 - spec_skip;   /* timed tokens */
     const bool same = (spec == plain);
     /* where the streams part, when they do: a CUDA verify pass (m > 1) runs
      * different kernels than the m = 1 step, so a near-tie argmax can flip -
@@ -240,9 +250,9 @@ int main(int argc, char **argv) {
            rounds ? (double)accepted / rounds : 0, rounds ? (double)(accepted + rounds) / rounds : 0,
            drafted ? (double)accepted / drafted : 0,
            rounds ? draft_ms / rounds : 0, rounds ? verify_ms / rounds : 0,
-           spec_prefill_ms, spec_gen > 1 ? spec_ms / (spec_gen - 1) : 0, spec_gen > 1 ? (spec_gen - 1) * 1e3 / spec_ms : 0,
-           plain_gen, plain_prefill_ms, plain_gen > 1 ? plain_ms / (plain_gen - 1) : 0, plain_gen > 1 ? (plain_gen - 1) * 1e3 / plain_ms : 0,
-           (spec_ms > 0 && plain_ms > 0 && spec_gen > 1 && plain_gen > 1) ? (plain_ms / (plain_gen - 1)) / (spec_ms / (spec_gen - 1)) : 0,
+           spec_prefill_ms, spec_n > 0 ? spec_ms / spec_n : 0, spec_n > 0 ? spec_n * 1e3 / spec_ms : 0,
+           plain_gen, plain_prefill_ms, plain_n > 0 ? plain_ms / plain_n : 0, plain_n > 0 ? plain_n * 1e3 / plain_ms : 0,
+           (spec_ms > 0 && plain_ms > 0 && spec_n > 0 && plain_n > 0) ? (plain_ms / plain_n) / (spec_ms / spec_n) : 0,
            obs_fail, same ? "true" : "false", first_diff);
     json_text(text);
     printf("\"}\n");
