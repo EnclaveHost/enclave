@@ -396,6 +396,53 @@ The answers open with a `<think>` block although the entry does not declare thin
 the entry used the generic `chatml` template, and what Qwen4's own template should be in
 this app was not worked out.
 
+## Enclave Shield for Qwen4-35B inside eyesoff-ai (2026-12-17)
+
+`eyesoff-ai` under the patched wasmtime (the build of the previous section), with the engine
+configured the way `wasm_manager.py`'s `_shielded_tenant_env` configures a Shield tenant:
+no local card (`CUDA_VISIBLE_DEVICES=`), `ENCLAVE_GGML_N_GPU_LAYERS=0`, the shielded backend
+through `GGML_BACKEND_PATH`, `ENCLAVE_GGML_EXTRA_BUFTS=0`, a worker address, a calibration
+file and a reservation. `libggml-shielded.so` built from this branch against the published
+tarball; the worker a scratch `shielded/worker-cuda` build from this branch on a V100
+(loopback TCP, its own port). Model: Qwen4-35B-A3B Q4_K_M (its dense matrices are Q8_0)
+with the 353-site calibration; experts stay in the enclave (`SHIELDED_EXPERT_OFFLOAD`
+unset). The launcher is `wasm/qwen4-35b-host/run-shield-host.sh`.
+
+Result: the app answers through the masked path. 243 weights registered with the worker,
+no verification failure in any run. Four prompts, 128 tokens, greedy, through
+`POST /v1/chat/completions`:
+
+| | tok/s | drafts accepted | exchanges by rows |
+|---|---|---|---|
+| Shield, no drafting | 21.3, 13.7, 20.7, 16.1 | - | all 1-row |
+| Shield + DFlash2 drafting (draft model on the enclave CPU, k = 3) | 24.5, 20.4, 20.3, 24.7 | 300 / 494 = 61% | 32851 of 49152 carried 4 rows |
+
+With drafting the draft model's two same-named tensors were declined by the backend as
+designed ("a second tensor of this name ... stays in the enclave"). This is the first time
+DFlash2 through the shim and the shielded backend ran together.
+
+Exactness for the file the app used: with the tarball's engine, `shielded-run` on the
+Q4_K_M model gives bit-identical logits with the worker and with
+`SHIELDED_LOCAL_EXACT=1` and no worker (12 tokens; 47.8 against 786 ms per token).
+
+The two calibration files are now where the manager looks for them, named by model volume:
+`metal/shielded-overlay/calib/qwen4-35b-a3b-gguf.calib` (Q4_K_M, 353 sites) and
+`qwen4-35b-a3b-q8-gguf.calib` (Q8_0, 404 sites). They were produced on 2026-12-15 by the
+candidate `shielded-calib` of this branch; each has now passed the bit-identity check above
+(the Q8_0 one over 16 tokens).
+
+What this does not show:
+- Speed. 14-25 tok/s is an untuned loopback run with the engine's portable CPU build doing
+  everything that is not a dense matmul (the experts, the recurrent layers, the draft
+  model). The plain figures also vary a lot between prompts (13.7 to 21.3); not explained.
+- A production worker, the shared-memory ring, vsock, pads from a bank, a CVM.
+- The manager launching it: `_shielded_tenant_env` was mirrored by hand in the launcher.
+- Expert offload from inside the app, more than one chat at a time, long prompts.
+- Texts with and without drafting part after 100-300 characters, as in every other
+  4-row-against-1-row comparison here.
+- The app still uses the generic `chatml` template for this model (answers open with a
+  think block).
+
 ## Not checked
 
 - stable-diffusion.cpp at its pin generating an image through this ggml (it builds; see above)

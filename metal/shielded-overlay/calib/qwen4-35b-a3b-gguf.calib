@@ -1,0 +1,357 @@
+# shielded-calib 2
+# from Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf: 353 sites, reference exponent 8
+# shielded-calib (C, engine-observed): 4 texts, 205 tokens, per-column weight encoding -> SHIELDED_AF_DELTA=0
+# MTP rows: 0; public images: 0
+site blk.0.attn_qkv_gate.weight 6 0
+site blk.0.ffn_down_shexp.weight 9 0
+site blk.0.ffn_gate_shexp.weight 9 4 382 406 1150 1359
+site blk.0.hc_attn_down_inject.weight 5 0
+site blk.0.hc_attn_up.weight 7 0
+site blk.0.hc_ffn_down_inject.weight 7 0
+site blk.0.hc_ffn_up.weight 8 4 23 45 61 150
+site blk.0.ssm_beta_alpha.weight 8 0
+site blk.0.ssm_out.weight 10 4 44 2911 3501 3560
+site blk.1.attn_qkv_gate.weight 8 0
+site blk.1.ffn_down_shexp.weight 11 4 2 60 127 478
+site blk.1.ffn_gate_shexp.weight 9 0
+site blk.1.hc_attn_down_inject.weight 6 0
+site blk.1.hc_attn_up.weight 8 0
+site blk.1.hc_ffn_down_inject.weight 6 0
+site blk.1.hc_ffn_up.weight 8 0
+site blk.1.ssm_beta_alpha.weight 8 0
+site blk.1.ssm_out.weight 10 0
+site blk.10.attn_qkv_gate.weight 7 0
+site blk.10.ffn_down_shexp.weight 11 0
+site blk.10.ffn_gate_shexp.weight 9 0
+site blk.10.hc_attn_down_inject.weight 5 0
+site blk.10.hc_attn_up.weight 7 0
+site blk.10.hc_ffn_down_inject.weight 7 16 2445 2510 2677 3467 4002 4389 4493 5159 5509 5688 5867 6050 6541 7598 7888 7956
+site blk.10.hc_ffn_up.weight 9 0
+site blk.10.ssm_beta_alpha.weight 9 8 228 280 397 410 629 1812 1954 1981
+site blk.10.ssm_out.weight 10 0
+site blk.11.attn_output.weight 8 0
+site blk.11.attn_q.weight 8 4 462 629 1812 1954
+site blk.11.ffn_down_shexp.weight 12 0
+site blk.11.ffn_gate_shexp.weight 9 0
+site blk.11.hc_attn_down_inject.weight 6 4 2510 2677 4002 6050
+site blk.11.hc_attn_up.weight 9 4 42 139 198 245
+site blk.11.hc_ffn_down_inject.weight 6 0
+site blk.11.hc_ffn_up.weight 9 0
+site blk.12.attn_qkv_gate.weight 7 0
+site blk.12.ffn_down_shexp.weight 12 0
+site blk.12.ffn_gate_shexp.weight 9 0
+site blk.12.hc_attn_down_inject.weight 6 0
+site blk.12.hc_attn_up.weight 8 4 216 222 237 247
+site blk.12.hc_ffn_down_inject.weight 6 0
+site blk.12.hc_ffn_up.weight 9 0
+site blk.12.ssm_beta_alpha.weight 9 16 280 397 410 588 1026 1056 1077 1142 1278 1413 1664 1771 1820 1872 1954 1981
+site blk.12.ssm_out.weight 11 0
+site blk.13.attn_qkv_gate.weight 8 0
+site blk.13.ffn_down_shexp.weight 12 0
+site blk.13.ffn_gate_shexp.weight 9 0
+site blk.13.hc_attn_down_inject.weight 6 0
+site blk.13.hc_attn_up.weight 8 0
+site blk.13.hc_ffn_down_inject.weight 6 0
+site blk.13.hc_ffn_up.weight 9 0
+site blk.13.ssm_beta_alpha.weight 8 0
+site blk.13.ssm_out.weight 12 0
+site blk.14.attn_qkv_gate.weight 7 0
+site blk.14.ffn_down_shexp.weight 9 0
+site blk.14.ffn_gate_shexp.weight 8 0
+site blk.14.hc_attn_down_inject.weight 6 0
+site blk.14.hc_attn_up.weight 8 4 40 122 187 243
+site blk.14.hc_ffn_down_inject.weight 6 0
+site blk.14.hc_ffn_up.weight 8 0
+site blk.14.ssm_beta_alpha.weight 9 8 228 280 410 588 1279 1413 1771 1954
+site blk.14.ssm_out.weight 11 0
+site blk.15.attn_output.weight 10 8 403 659 1171 1427 1939 2347 2603 3371
+site blk.15.attn_q.weight 9 4 228 695 1454 1954
+site blk.15.ffn_down_shexp.weight 11 4 219 239 316 455
+site blk.15.ffn_gate_shexp.weight 9 0
+site blk.15.hc_attn_down_inject.weight 6 0
+site blk.15.hc_attn_up.weight 8 0
+site blk.15.hc_ffn_down_inject.weight 6 0
+site blk.15.hc_ffn_up.weight 9 0
+site blk.16.attn_qkv_gate.weight 7 0
+site blk.16.ffn_down_shexp.weight 12 0
+site blk.16.ffn_gate_shexp.weight 9 0
+site blk.16.hc_attn_down_inject.weight 5 0
+site blk.16.hc_attn_up.weight 8 0
+site blk.16.hc_ffn_down_inject.weight 7 0
+site blk.16.hc_ffn_up.weight 10 4 25 55 168 231
+site blk.16.ssm_beta_alpha.weight 9 0
+site blk.16.ssm_out.weight 12 0
+site blk.17.attn_qkv_gate.weight 8 0
+site blk.17.ffn_down_shexp.weight 12 0
+site blk.17.ffn_gate_shexp.weight 9 0
+site blk.17.hc_attn_down_inject.weight 5 0
+site blk.17.hc_attn_up.weight 8 0
+site blk.17.hc_ffn_down_inject.weight 6 0
+site blk.17.hc_ffn_up.weight 9 0
+site blk.17.ssm_beta_alpha.weight 9 0
+site blk.17.ssm_out.weight 12 0
+site blk.18.attn_qkv_gate.weight 7 0
+site blk.18.ffn_down_shexp.weight 11 4 50 133 273 475
+site blk.18.ffn_gate_shexp.weight 8 0
+site blk.18.hc_attn_down_inject.weight 6 0
+site blk.18.hc_attn_up.weight 8 0
+site blk.18.hc_ffn_down_inject.weight 6 0
+site blk.18.hc_ffn_up.weight 9 4 18 99 110 184
+site blk.18.ssm_beta_alpha.weight 9 0
+site blk.18.ssm_out.weight 11 0
+site blk.19.attn_output.weight 11 4 1784 2068 2836 3860
+site blk.19.attn_q.weight 9 4 695 799 1413 1787
+site blk.19.ffn_down_shexp.weight 11 4 45 166 362 415
+site blk.19.ffn_gate_shexp.weight 9 0
+site blk.19.hc_attn_down_inject.weight 7 0
+site blk.19.hc_attn_up.weight 9 0
+site blk.19.hc_ffn_down_inject.weight 6 0
+site blk.19.hc_ffn_up.weight 9 0
+site blk.2.attn_qkv_gate.weight 7 0
+site blk.2.ffn_down_shexp.weight 11 4 165 258 341 416
+site blk.2.ffn_gate_shexp.weight 9 0
+site blk.2.hc_attn_down_inject.weight 6 0
+site blk.2.hc_attn_up.weight 8 0
+site blk.2.hc_ffn_down_inject.weight 7 0
+site blk.2.hc_ffn_up.weight 8 0
+site blk.2.ssm_beta_alpha.weight 9 4 160 988 1627 1891
+site blk.2.ssm_out.weight 9 0
+site blk.20.attn_qkv_gate.weight 8 0
+site blk.20.ffn_down_shexp.weight 11 0
+site blk.20.ffn_gate_shexp.weight 9 32 7 64 146 281 287 410 588 593 620 630 647 695 852 916 950 1032 1034 1089 1175 1227 1334 1413 1454 1665 1711 1715 1771 1821 1891 1944 1954 1968
+site blk.20.hc_attn_down_inject.weight 6 0
+site blk.20.hc_attn_up.weight 8 0
+site blk.20.hc_ffn_down_inject.weight 6 0
+site blk.20.hc_ffn_up.weight 9 4 68 73 181 219
+site blk.20.ssm_beta_alpha.weight 9 0
+site blk.20.ssm_out.weight 12 8 408 1643 1747 2734 3059 3129 3286 4088
+site blk.21.attn_qkv_gate.weight 8 0
+site blk.21.ffn_down_shexp.weight 11 0
+site blk.21.ffn_gate_shexp.weight 8 0
+site blk.21.hc_attn_down_inject.weight 6 0
+site blk.21.hc_attn_up.weight 8 0
+site blk.21.hc_ffn_down_inject.weight 7 0
+site blk.21.hc_ffn_up.weight 9 0
+site blk.21.ssm_beta_alpha.weight 9 0
+site blk.21.ssm_out.weight 12 0
+site blk.22.attn_qkv_gate.weight 6 0
+site blk.22.ffn_down_shexp.weight 10 0
+site blk.22.ffn_gate_shexp.weight 8 0
+site blk.22.hc_attn_down_inject.weight 6 0
+site blk.22.hc_attn_up.weight 8 0
+site blk.22.hc_ffn_down_inject.weight 6 0
+site blk.22.hc_ffn_up.weight 9 4 179 196 217 254
+site blk.22.ssm_beta_alpha.weight 9 0
+site blk.22.ssm_out.weight 11 0
+site blk.23.attn_output.weight 10 0
+site blk.23.attn_q.weight 8 0
+site blk.23.ffn_down_shexp.weight 10 4 14 104 168 362
+site blk.23.ffn_gate_shexp.weight 8 0
+site blk.23.hc_attn_down_inject.weight 6 0
+site blk.23.hc_attn_up.weight 8 0
+site blk.23.hc_ffn_down_inject.weight 6 0
+site blk.23.hc_ffn_up.weight 9 0
+site blk.24.attn_qkv_gate.weight 8 32 7 258 259 281 351 353 394 410 453 468 470 492 568 589 621 695 720 848 916 1026 1056 1063 1201 1259 1388 1413 1585 1744 1771 1789 1802 1872
+site blk.24.ffn_down_shexp.weight 10 4 218 239 339 372
+site blk.24.ffn_gate_shexp.weight 8 0
+site blk.24.hc_attn_down_inject.weight 6 0
+site blk.24.hc_attn_up.weight 8 0
+site blk.24.hc_ffn_down_inject.weight 6 0
+site blk.24.hc_ffn_up.weight 9 0
+site blk.24.ssm_beta_alpha.weight 10 32 7 258 259 281 351 353 394 410 453 468 470 492 568 589 621 695 720 848 916 1026 1056 1063 1201 1259 1388 1413 1585 1744 1771 1789 1802 1872
+site blk.24.ssm_out.weight 10 0
+site blk.25.attn_qkv_gate.weight 8 32 7 218 248 282 351 353 410 423 453 468 492 493 621 629 695 1026 1056 1172 1201 1259 1393 1413 1454 1544 1585 1596 1711 1734 1789 1802 1820 1954
+site blk.25.ffn_down_shexp.weight 11 4 87 166 248 464
+site blk.25.ffn_gate_shexp.weight 8 0
+site blk.25.hc_attn_down_inject.weight 6 0
+site blk.25.hc_attn_up.weight 8 0
+site blk.25.hc_ffn_down_inject.weight 6 0
+site blk.25.hc_ffn_up.weight 9 4 48 92 129 163
+site blk.25.ssm_beta_alpha.weight 9 32 7 218 248 282 351 353 410 423 453 468 492 493 621 629 695 1026 1056 1172 1201 1259 1393 1413 1454 1544 1585 1596 1711 1734 1789 1802 1820 1954
+site blk.25.ssm_out.weight 10 0
+site blk.26.attn_qkv_gate.weight 7 0
+site blk.26.ffn_down_shexp.weight 9 4 198 333 482 499
+site blk.26.ffn_gate_shexp.weight 7 0
+site blk.26.hc_attn_down_inject.weight 6 0
+site blk.26.hc_attn_up.weight 8 0
+site blk.26.hc_ffn_down_inject.weight 5 0
+site blk.26.hc_ffn_up.weight 9 4 89 107 157 212
+site blk.26.ssm_beta_alpha.weight 9 4 629 1413 1711 1954
+site blk.26.ssm_out.weight 10 0
+site blk.27.attn_output.weight 11 8 349 508 764 1020 2122 2378 2502 3644
+site blk.27.attn_q.weight 8 0
+site blk.27.ffn_down_shexp.weight 9 0
+site blk.27.ffn_gate_shexp.weight 8 0
+site blk.27.hc_attn_down_inject.weight 7 0
+site blk.27.hc_attn_up.weight 8 0
+site blk.27.hc_ffn_down_inject.weight 6 0
+site blk.27.hc_ffn_up.weight 9 4 25 57 70 87
+site blk.28.attn_qkv_gate.weight 7 32 7 281 353 410 470 568 616 620 621 629 695 696 848 863 916 1026 1077 1089 1328 1393 1413 1454 1493 1592 1711 1744 1789 1802 1820 1821 1872 1954
+site blk.28.ffn_down_shexp.weight 10 0
+site blk.28.ffn_gate_shexp.weight 8 0
+site blk.28.hc_attn_down_inject.weight 6 0
+site blk.28.hc_attn_up.weight 8 0
+site blk.28.hc_ffn_down_inject.weight 6 0
+site blk.28.hc_ffn_up.weight 9 0
+site blk.28.ssm_beta_alpha.weight 9 0
+site blk.28.ssm_out.weight 11 0
+site blk.29.attn_qkv_gate.weight 7 32 7 248 281 352 353 410 470 526 616 621 629 695 760 863 929 947 1026 1061 1142 1157 1239 1278 1393 1413 1479 1592 1711 1732 1774 1820 1821 1954
+site blk.29.ffn_down_shexp.weight 10 0
+site blk.29.ffn_gate_shexp.weight 8 0
+site blk.29.hc_attn_down_inject.weight 5 0
+site blk.29.hc_attn_up.weight 8 4 3 56 147 183
+site blk.29.hc_ffn_down_inject.weight 6 32 616 695 1413 1454 2178 2574 2664 3640 3759 4002 4519 4712 4791 5153 5197 5509 5550 5917 6050 6409 6485 6760 6773 6839 6934 6974 7169 7345 7557 7598 7964 8098
+site blk.29.hc_ffn_up.weight 9 0
+site blk.29.ssm_beta_alpha.weight 8 0
+site blk.29.ssm_out.weight 9 0
+site blk.3.attn_output.weight 10 0
+site blk.3.attn_q.weight 8 0
+site blk.3.ffn_down_shexp.weight 12 8 17 32 69 128 336 367 504 510
+site blk.3.ffn_gate_shexp.weight 9 0
+site blk.3.hc_attn_down_inject.weight 6 0
+site blk.3.hc_attn_up.weight 8 0
+site blk.3.hc_ffn_down_inject.weight 6 0
+site blk.3.hc_ffn_up.weight 9 4 32 100 189 198
+site blk.30.attn_qkv_gate.weight 8 16 248 351 353 470 616 621 629 863 1026 1089 1328 1393 1413 1711 1812 1820
+site blk.30.ffn_down_shexp.weight 10 4 22 25 195 446
+site blk.30.ffn_gate_shexp.weight 8 0
+site blk.30.hc_attn_down_inject.weight 6 0
+site blk.30.hc_attn_up.weight 8 0
+site blk.30.hc_ffn_down_inject.weight 6 0
+site blk.30.hc_ffn_up.weight 9 0
+site blk.30.ssm_beta_alpha.weight 9 0
+site blk.30.ssm_out.weight 11 0
+site blk.31.attn_output.weight 10 0
+site blk.31.attn_q.weight 8 0
+site blk.31.ffn_down_shexp.weight 10 4 268 440 485 505
+site blk.31.ffn_gate_shexp.weight 8 0
+site blk.31.hc_attn_down_inject.weight 6 0
+site blk.31.hc_attn_up.weight 8 0
+site blk.31.hc_ffn_down_inject.weight 6 0
+site blk.31.hc_ffn_up.weight 9 4 12 38 209 248
+site blk.32.attn_qkv_gate.weight 8 4 616 1413 1711 1820
+site blk.32.ffn_down_shexp.weight 9 4 141 320 435 462
+site blk.32.ffn_gate_shexp.weight 8 0
+site blk.32.hc_attn_down_inject.weight 6 0
+site blk.32.hc_attn_up.weight 8 0
+site blk.32.hc_ffn_down_inject.weight 6 0
+site blk.32.hc_ffn_up.weight 9 4 2 4 137 156
+site blk.32.ssm_beta_alpha.weight 9 0
+site blk.32.ssm_out.weight 10 0
+site blk.33.attn_qkv_gate.weight 7 0
+site blk.33.ffn_down_shexp.weight 10 8 20 95 316 317 326 363 410 491
+site blk.33.ffn_gate_shexp.weight 7 0
+site blk.33.hc_attn_down_inject.weight 6 0
+site blk.33.hc_attn_up.weight 8 4 25 131 164 174
+site blk.33.hc_ffn_down_inject.weight 5 0
+site blk.33.hc_ffn_up.weight 9 0
+site blk.33.ssm_beta_alpha.weight 8 16 353 455 616 863 878 1026 1142 1157 1278 1393 1413 1479 1711 1820 1915 1954
+site blk.33.ssm_out.weight 9 0
+site blk.34.attn_qkv_gate.weight 7 0
+site blk.34.ffn_down_shexp.weight 9 0
+site blk.34.ffn_gate_shexp.weight 8 0
+site blk.34.hc_attn_down_inject.weight 6 0
+site blk.34.hc_attn_up.weight 8 0
+site blk.34.hc_ffn_down_inject.weight 6 0
+site blk.34.hc_ffn_up.weight 9 0
+site blk.34.ssm_beta_alpha.weight 9 0
+site blk.34.ssm_out.weight 11 0
+site blk.35.attn_output.weight 11 32 62 234 522 564 566 567 568 574 596 605 619 628 636 661 674 760 764 766 1002 1080 1148 1404 1592 1770 1844 1848 1917 2260 2289 2772 3081 3796
+site blk.35.attn_q.weight 9 0
+site blk.35.ffn_down_shexp.weight 8 0
+site blk.35.ffn_gate_shexp.weight 8 4 616 942 1592 1821
+site blk.35.hc_attn_down_inject.weight 7 0
+site blk.35.hc_attn_up.weight 8 0
+site blk.35.hc_ffn_down_inject.weight 6 16 616 695 1031 1454 1592 2664 2977 4712 4791 5550 5807 6050 6202 7169 7557 7598
+site blk.35.hc_ffn_up.weight 9 4 32 82 101 122
+site blk.36.attn_qkv_gate.weight 7 0
+site blk.36.ffn_down_shexp.weight 9 4 29 233 284 332
+site blk.36.ffn_gate_shexp.weight 7 0
+site blk.36.hc_attn_down_inject.weight 6 0
+site blk.36.hc_attn_up.weight 8 4 16 64 112 175
+site blk.36.hc_ffn_down_inject.weight 6 0
+site blk.36.hc_ffn_up.weight 8 0
+site blk.36.ssm_beta_alpha.weight 9 16 248 468 532 616 695 878 916 942 970 1312 1454 1585 1728 1771 1812 1954
+site blk.36.ssm_out.weight 8 0
+site blk.37.attn_qkv_gate.weight 6 0
+site blk.37.ffn_down_shexp.weight 9 8 66 135 223 380 415 467 479 501
+site blk.37.ffn_gate_shexp.weight 7 0
+site blk.37.hc_attn_down_inject.weight 5 0
+site blk.37.hc_attn_up.weight 7 0
+site blk.37.hc_ffn_down_inject.weight 6 0
+site blk.37.hc_ffn_up.weight 9 4 29 58 201 222
+site blk.37.ssm_beta_alpha.weight 9 32 130 248 332 353 537 580 616 625 682 738 833 878 929 970 1026 1142 1157 1205 1393 1413 1430 1493 1558 1592 1627 1711 1755 1812 1820 1821 1925 1954
+site blk.37.ssm_out.weight 10 0
+site blk.38.attn_qkv_gate.weight 7 0
+site blk.38.ffn_down_shexp.weight 9 4 92 139 178 183
+site blk.38.ffn_gate_shexp.weight 8 32 91 149 248 350 382 389 448 484 560 616 695 699 833 878 945 1005 1014 1119 1130 1157 1205 1244 1278 1413 1449 1592 1597 1627 1651 1665 1711 1972
+site blk.38.hc_attn_down_inject.weight 7 4 2977 3198 3759 5025
+site blk.38.hc_attn_up.weight 8 0
+site blk.38.hc_ffn_down_inject.weight 6 0
+site blk.38.hc_ffn_up.weight 8 0
+site blk.38.ssm_beta_alpha.weight 9 0
+site blk.38.ssm_out.weight 10 4 48 461 1498 3008
+site blk.39.attn_output.weight 10 0
+site blk.39.attn_q.weight 8 0
+site blk.39.ffn_down_shexp.weight 7 0
+site blk.39.ffn_gate_shexp.weight 7 0
+site blk.39.hc_attn_down_inject.weight 7 0
+site blk.39.hc_attn_up.weight 8 0
+site blk.39.hc_ffn_down_inject.weight 6 0
+site blk.39.hc_ffn_up.weight 8 0
+site blk.4.attn_qkv_gate.weight 8 0
+site blk.4.ffn_down_shexp.weight 11 4 28 191 209 494
+site blk.4.ffn_gate_shexp.weight 9 0
+site blk.4.hc_attn_down_inject.weight 5 0
+site blk.4.hc_attn_up.weight 8 0
+site blk.4.hc_ffn_down_inject.weight 7 0
+site blk.4.hc_ffn_up.weight 9 4 37 86 169 196
+site blk.4.ssm_beta_alpha.weight 9 0
+site blk.4.ssm_out.weight 9 0
+site blk.5.attn_qkv_gate.weight 7 0
+site blk.5.ffn_down_shexp.weight 11 4 261 262 323 407
+site blk.5.ffn_gate_shexp.weight 9 0
+site blk.5.hc_attn_down_inject.weight 6 0
+site blk.5.hc_attn_up.weight 7 0
+site blk.5.hc_ffn_down_inject.weight 6 0
+site blk.5.hc_ffn_up.weight 9 4 47 52 59 75
+site blk.5.ssm_beta_alpha.weight 9 0
+site blk.5.ssm_out.weight 10 0
+site blk.6.attn_qkv_gate.weight 8 4 258 410 947 988
+site blk.6.ffn_down_shexp.weight 11 4 261 408 412 460
+site blk.6.ffn_gate_shexp.weight 8 0
+site blk.6.hc_attn_down_inject.weight 6 0
+site blk.6.hc_attn_up.weight 8 0
+site blk.6.hc_ffn_down_inject.weight 7 8 258 2445 2450 3670 4354 5688 5883 8098
+site blk.6.hc_ffn_up.weight 9 0
+site blk.6.ssm_beta_alpha.weight 9 8 228 258 280 397 410 947 988 1954
+site blk.6.ssm_out.weight 9 0
+site blk.7.attn_output.weight 10 0
+site blk.7.attn_q.weight 8 0
+site blk.7.ffn_down_shexp.weight 11 0
+site blk.7.ffn_gate_shexp.weight 9 16 69 284 293 397 484 985 1089 1150 1157 1279 1413 1726 1787 1811 1852 1954
+site blk.7.hc_attn_down_inject.weight 6 0
+site blk.7.hc_attn_up.weight 8 0
+site blk.7.hc_ffn_down_inject.weight 6 0
+site blk.7.hc_ffn_up.weight 9 4 5 62 64 248
+site blk.8.attn_qkv_gate.weight 7 0
+site blk.8.ffn_down_shexp.weight 11 0
+site blk.8.ffn_gate_shexp.weight 9 0
+site blk.8.hc_attn_down_inject.weight 6 0
+site blk.8.hc_attn_up.weight 8 0
+site blk.8.hc_ffn_down_inject.weight 6 0
+site blk.8.hc_ffn_up.weight 9 0
+site blk.8.ssm_beta_alpha.weight 7 0
+site blk.8.ssm_out.weight 11 0
+site blk.9.attn_qkv_gate.weight 7 0
+site blk.9.ffn_down_shexp.weight 12 0
+site blk.9.ffn_gate_shexp.weight 9 0
+site blk.9.hc_attn_down_inject.weight 6 16 410 1954 2445 2677 3480 3529 3850 4354 4493 5249 5688 6050 7029 7132 7286 7964
+site blk.9.hc_attn_up.weight 7 0
+site blk.9.hc_ffn_down_inject.weight 7 0
+site blk.9.hc_ffn_up.weight 10 4 77 95 139 214
+site blk.9.ssm_beta_alpha.weight 7 0
+site blk.9.ssm_out.weight 11 4 61 1570 1802 3064
+site output.weight 5 0
+site output_hc_down.weight 5 0
+site output_hc_up.weight 7 4 5 84 130 157
