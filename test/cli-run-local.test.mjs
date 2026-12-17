@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { detectBackend, list, stop, start, parseVolumes } from '../cli/run-local.mjs';
+import { detectBackend, list, stop, start, parseVolumes, parseForwards } from '../cli/run-local.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'enclave.mjs');
 const sevFile = (v) => (p) => { if (p === '/sys/module/kvm_amd/parameters/sev_snp') { if (v == null) throw new Error('ENOENT'); return v; } throw new Error('unexpected ' + p); };
@@ -64,4 +64,12 @@ test('--volume takes names from the store, NAME=DIR, and refuses a bad name', ()
   assert.deepEqual(parseVolumes(undefined, '/store'), []);
   assert.throws(() => parseVolumes('../etc', '/store'), /not a model volume name/);
   assert.throws(() => parseVolumes('Bad Name', '/store'), /not a model volume name/);
+});
+
+test('--forward takes NAME:PORT=HOST:PORT and refuses anything else', () => {
+  assert.deepEqual(parseForwards('api.example.com:443=api.example.com:443,machine:80=127.0.0.1:18700'),
+    [{ name: 'api.example.com', port: 443, target: 'api.example.com:443' }, { name: 'machine', port: 80, target: '127.0.0.1:18700' }]);
+  assert.deepEqual(parseForwards(''), []);
+  for (const bad of ['machine=127.0.0.1:1', 'Machine:80=127.0.0.1:1', 'm:0=h:1', 'm:80=nohostport', 'm:80=a b:1'])
+    assert.throws(() => parseForwards(bad), /--forward takes/);
 });

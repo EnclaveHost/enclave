@@ -284,6 +284,53 @@ static char shield_workers[512], shield_vram_env[80];
  * guest's CPUs behind the shielded ggml backend and sends its dense products, under one-time pads, to the worker the
  * measured line names. /rt/shield-local: "port reserveBytes vramBytes calibName threads refillThreads". */
 static int shield_local, shield_local_ring;
+/* /rt/shield-local-env (measured, optional): further engine settings for this image, one SHIELDED_NAME=value a line.
+ * Only SHIELDED_* names are taken - the engine's own tuning and placement switches (expert offload, which sites stay
+ * on the CPU, pool depths) - never a path, a loader variable or anything the runtime itself reads. */
+/* The local pad bank: a scratch disk the host attached with the serial "padbank" (run-domain.sh, <img>.shield-bank).
+ * The engine fills it with one-time pads while idle and reads them back under load; everything on it is sealed under
+ * keys that never leave this guest, so the host learns nothing from it and it is worthless after the guest ends. */
+static char sl_bank_dev[64];
+static int shield_local_bank_find(void) {
+    DIR *d = opendir("/sys/block");
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "vd", 2) != 0) continue;
+        char p[160], ser[32] = "";
+        snprintf(p, sizeof p, "/sys/block/%s/serial", e->d_name);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, ser, sizeof ser - 1);
+        close(fd);
+        if (n > 0 && strncmp(ser, "padbank", 7) == 0 && (ser[7] == 0 || ser[7] == '\n')) {
+            snprintf(sl_bank_dev, sizeof sl_bank_dev, "/dev/%s", e->d_name);
+            closedir(d);
+            return 1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+#define SL_ENV_MAX 24
+static char sl_env_buf[8192], *sl_env[SL_ENV_MAX];
+static int sl_env_n;
+static void shield_local_env_read(void) {
+    int fd = open("/rt/shield-local-env", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, sl_env_buf, sizeof sl_env_buf - 1);
+    close(fd);
+    if (n <= 0) return;
+    sl_env_buf[n] = 0;
+    for (char *line = sl_env_buf; line && *line && sl_env_n < SL_ENV_MAX; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
+            && !strstr(line, "SHIELDED_WORKERS=") && !strstr(line, "SHIELDED_SHM") && !strstr(line, "SHIELDED_CALIB=") && !strstr(line, "SHIELDED_PAD_SPILL="))
+            sl_env[sl_env_n++] = line;
+        line = nl ? nl + 1 : NULL;
+    }
+}
 static unsigned shield_local_port;
 static char sl_port[40], sl_calib[160], sl_reserve[64], sl_vram[64], sl_threads[40], sl_tbatch[48], sl_refill[48], sl_omp[40];
 static int shield_local_read(void) {
@@ -724,6 +771,11 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
         /* The pad spill, opened before the drop like the sources above. A
          * disk that will not open now just means no spill: the engine mints. */
         int spill_fd = -1;
+        if (shield_local && drop && sl_bank_dev[0]) {
+            int fd = open(sl_bank_dev, O_RDWR);
+            if (fd >= 0 && dup2(fd, SHIELD_SPILL_FD) == SHIELD_SPILL_FD) spill_fd = SHIELD_SPILL_FD;   /* dup2 clears CLOEXEC */
+            if (fd >= 0 && fd != SHIELD_SPILL_FD) close(fd);
+        }
         if (shield_on && shield_load_allowed && (shield_large || shield_sd) && drop && shield_spill_ok) {
             int fd = open(shield_spill_dev(), O_RDWR | O_CLOEXEC);
             if (fd >= 0 && dup2(fd, SHIELD_SPILL_FD) == SHIELD_SPILL_FD) spill_fd = SHIELD_SPILL_FD;   /* dup2 clears CLOEXEC */
@@ -963,6 +1015,12 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             /* the volume's model on the guest CPUs, its dense products masked to the local worker (mv_env adds the
              * model names, the preloads, the CPU backend directory and N_GPU_LAYERS=0) */
             envp[ei++] = "GGML_BACKEND_PATH=/rt/backends/libggml-shielded.so";
+            /* the image's own settings first: getenv takes the first match, so they win over the defaults below */
+            for (int q = 0; q < sl_env_n && ei < 50; q++) envp[ei++] = sl_env[q];
+            /* a tool-using turn holds more than one session (the turn, its router pass, a sub-agent) */
+            envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=4";
+            envp[ei++] = "ENCLAVE_GGML_N_CTX=16384";
+            envp[ei++] = "ENCLAVE_GGML_POOLED=1";
             envp[ei++] = "SHIELDED_HOST=unix:/run/enclave-shield/gpu0";
             envp[ei++] = sl_port;
             envp[ei++] = "SHIELDED_VSOCK_PORT=0";
@@ -978,6 +1036,11 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             envp[ei++] = "SHIELDED_SPLIT_COLS=1";
             envp[ei++] = "SHIELDED_OVERLAP_VERIFY=1";
             envp[ei++] = "SHIELDED_WEIGHT_BUDGET_FRAC=0.95";
+            if (spill_fd == SHIELD_SPILL_FD) {
+                envp[ei++] = "SHIELDED_PAD_SPILL=fd:197";
+                envp[ei++] = "SHIELDED_PAD_SPILL_PARTS=1";
+                envp[ei++] = "SHIELDED_PAD_SPILL_BUSY_THREADS=0";   /* mint only while idle: a request takes its pads from the bank */
+            }
             if (shield_local_ring) {
                 envp[ei++] = "SHIELDED_SHM=/dev/enclave-shielded-shm/card-0";
                 envp[ei++] = "SHIELDED_SHM_BYTES=67108864";
@@ -1089,7 +1152,12 @@ static int app_argv(char *const *base, char **app, const char *cfg_env) {
             app[k++] = "--env"; app[k++] = "ENCLAVE_ENC_API";
             app[k++] = "--env"; app[k++] = "ENCLAVE_ENC_TOKEN";
         }
-        if (shield_local && strcmp(base[i], "/app.wasm") == 0) { app[k++]="--env"; app[k++]="ENCLAVE_VRAM_BYTES"; }
+        if (shield_local && strcmp(base[i], "/app.wasm") == 0) {
+            app[k++]="--env"; app[k++]="ENCLAVE_VRAM_BYTES";
+            app[k++]="--env"; app[k++]="ENCLAVE_GGML_N_CTX";
+            app[k++]="--env"; app[k++]="ENCLAVE_GGML_MAX_SESSIONS";
+            app[k++]="--env"; app[k++]="ENCLAVE_GGML_POOLED";
+        }
         if (shield_on && strcmp(base[i], "/app.wasm") == 0) {
             app[k++]="-S"; app[k++]="nn";
             if (shield_load_allowed) { app[k++]="-S"; app[k++]=shield_graph; }
@@ -1341,6 +1409,26 @@ int main(void) {
         struct sysinfo msi;
         mv_preloads(sysinfo(&msi) == 0 ? (unsigned long long)msi.totalram * msi.mem_unit : 0);
     }
+    /* `enclave run --forward`: the measured route list. Each "name ip port vsockPort" line gets an /etc/hosts entry,
+     * and the root broker carries the app's connections to that name out over vsock. */
+    pid_t routes_pid = -1;
+    if (!shield_on && access("/rt/local-routes", R_OK) == 0 && access("/localbridge", X_OK) == 0) {
+        mkdir("/etc", 0755);   /* the image has none; the file is the app's only name source */
+        FILE *rf = fopen("/rt/local-routes", "r"), *hf = fopen("/etc/hosts", "a");
+        int nroutes = 0;
+        if (rf && hf) {
+            char rname[256], rip[32]; unsigned rport, rvs;
+            if (ftell(hf) == 0) fprintf(hf, "127.0.0.1 localhost\n");
+            while (fscanf(rf, "%255s %31s %u %u", rname, rip, &rport, &rvs) == 4) { fprintf(hf, "%s %s\n", rip, rname); nroutes++; }
+        }
+        if (rf) fclose(rf);
+        if (hf) fclose(hf);
+        char *rav[] = {"/localbridge", NULL};
+        routes_pid = spawn(rav, NULL, -1, 0);
+        printf("DOM local routes: %d named destination%s reachable through the host (measured list)\n", nroutes, nroutes == 1 ? "" : "s");
+        usleep(200000);
+    }
+    (void)routes_pid;
     if (!shield_on && mv_n && shield_local_read()) {
         char *av[] = {"/shieldbroker", NULL};
         shield_pid = spawn(av, NULL, -1, 0);
@@ -1349,11 +1437,14 @@ int main(void) {
             usleep(10000);
         }
         shield_local = 1;
+        shield_local_env_read();
+        if (sl_env_n) printf("DOM Shield (local run): %d measured engine settings\n", sl_env_n);
         /* the ring is the host's to give (availability, like the worker): masked data only ever crosses it, and
          * without one the engine uses the broker's socket route */
         shield_local_ring = shield_rings_n(1) == 0;
         printf("DOM Shield (local run): the model's dense products go to the worker on host vsock port %u under one-time pads; replies are verified here\n", shield_local_port);
         printf("DOM Shield (local run): masked-data ring %s\n", shield_local_ring ? "mapped" : "absent, using the socket route");
+        printf("DOM Shield (local run): pad bank %s\n", shield_local_bank_find() ? "attached; pads are minted while idle and read back under load" : "absent; pads are minted as they are used");
     }
     if (shield_spill_ok) {
         /* the same reading spawn() applies to the app's engine (see shieldPadBusyMint there) */
@@ -1369,7 +1460,12 @@ int main(void) {
     char **base = port ? run : serve, *app[160];
     app_argv(base, app, cfg_env);
     unsigned long long app_oom_before = shield_oom_events();
-    pid_t app_pid = spawn_app(app, cfg_env, SPAWN_QUIET | SPAWN_DROP | SPAWN_FILTER);   /* quiet, dropped to APP_UID, filtered */
+    /* `enclave run --debug-console` (a measured marker in a LOCAL-RUN image only): the app's own output goes to this
+     * console instead of /dev/null. That shows the host whatever the app and its engine print, which can include
+     * user text - a developer's choice for their own machine, visible in the launch measurement. */
+    const int app_quiet = access("/rt/local-debug-console", R_OK) == 0 ? 0 : SPAWN_QUIET;
+    if (!app_quiet) printf("DOM app output is on this console (local debug image): NOT private from the host\n");
+    pid_t app_pid = spawn_app(app, cfg_env, app_quiet | SPAWN_DROP | SPAWN_FILTER);   /* quiet, dropped to APP_UID, filtered */
     if (app_pid == -2) {
         fflush(stdout);
         reboot(RB_POWER_OFF);

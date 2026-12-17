@@ -57,6 +57,21 @@ fi
 (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build $tags -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/front" ./front)
 mkdir -p "$t/proc" "$t/sys" "$t/dev" "$t/tmp"
 "$here/runtime-set.sh" compose "$t/rt"
+if [ "${LOCAL_DEBUG_CONSOLE:-}" = 1 ]; then
+  [ "${ISOLATION_LOCAL_RUN:-}" = 1 ] || { echo "app-image-template.sh: the debug console is for local-run images only" >&2; exit 2; }
+  printf '1\n' > "$t/rt/local-debug-console"
+  echo "app-image-template.sh: DEBUG image: the app's output is visible on the guest console" >&2
+fi
+# `enclave run --forward` (local-run images only): the measured list of TCP destinations this guest may reach, and
+# the root broker that carries them out over vsock (m2/localbridge). LOCAL_ROUTES_FILE: "name ip port vsockPort" lines.
+if [ -n "${LOCAL_ROUTES_FILE:-}" ]; then
+  [ "${ISOLATION_LOCAL_RUN:-}" = 1 ] || { echo "app-image-template.sh: routes are for local-run images only" >&2; exit 2; }
+  [ -r "$LOCAL_ROUTES_FILE" ] && grep -qvE '^[a-z0-9][a-z0-9.-]{0,252} 127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3} [0-9]{1,5} [0-9]{4,5}$' "$LOCAL_ROUTES_FILE" && {
+    echo "app-image-template.sh: LOCAL_ROUTES_FILE lines are 'name 127.x.y.z port vsockPort'" >&2; exit 2; }
+  cp "$LOCAL_ROUTES_FILE" "$t/rt/local-routes"
+  (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/localbridge" ./localbridge)
+  echo "app-image-template.sh: $(wc -l < "$LOCAL_ROUTES_FILE") local route(s) and their broker added: not a production image" >&2
+fi
 # `enclave run --shield` (local-run images only): the Shield backend, the model's calibration and a one-route broker.
 # SHIELD_LOCAL_BACKEND = libggml-shielded.so, SHIELD_LOCAL_CALIB = <volume>.calib, SHIELD_LOCAL_SPEC = the line init
 # reads from /rt/shield-local ("port reserveBytes vramBytes calibName threads refillThreads"). All of it is measured.
@@ -71,6 +86,11 @@ if [ -n "${SHIELD_LOCAL_BACKEND:-}" ]; then
   cp "$SHIELD_LOCAL_BACKEND" "$t/rt/backends/libggml-shielded.so"
   cp "$SHIELD_LOCAL_CALIB" "$t/rt/calib/$(printf '%s' "$SHIELD_LOCAL_SPEC" | cut -d' ' -f4).calib"
   printf '%s\n' "$SHIELD_LOCAL_SPEC" > "$t/rt/shield-local"
+  # optional further engine settings (SHIELDED_NAME=value lines; init takes SHIELDED_* names only)
+  if [ -n "${SHIELD_LOCAL_ENV_FILE:-}" ]; then
+    [ -r "$SHIELD_LOCAL_ENV_FILE" ] && [ "$(wc -c < "$SHIELD_LOCAL_ENV_FILE")" -le 8000 ] || { echo "app-image-template.sh: SHIELD_LOCAL_ENV_FILE unreadable or over 8000 bytes" >&2; exit 2; }
+    cp "$SHIELD_LOCAL_ENV_FILE" "$t/rt/shield-local-env"
+  fi
   (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/shieldbroker" ./shieldbroker-local)
   echo "app-image-template.sh: local Shield backend and one-route broker added: not a production image" >&2
 fi

@@ -85,7 +85,8 @@ function buildTools(root, log) {
   log('building the bundle and forwarder tools');
   must(path.join(root, 'isolation', 'contract'), ['go', 'build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w -buildid=', '-o', path.join(bin, 'bundle'), './cmd/bundle'], 'building the bundle tool', { env: goEnv });
   must(path.join(root, 'isolation', 'm2'), ['go', 'build', '-trimpath', '-o', path.join(bin, 'fwd'), './fwd'], 'building the forwarder', { env: goEnv });
-  return { bundle: path.join(bin, 'bundle'), fwd: path.join(bin, 'fwd') };
+  must(path.join(root, 'isolation', 'm2'), ['go', 'build', '-trimpath', '-o', path.join(bin, 'local-forward'), './cmd/local-forward'], 'building the route forwarder', { env: goEnv });
+  return { bundle: path.join(bin, 'bundle'), fwd: path.join(bin, 'fwd'), forward: path.join(bin, 'local-forward') };
 }
 
 // app -> a contract bundle in W. `input` is a .bundle, a .wasm component, or a cargo crate directory.
@@ -150,6 +151,15 @@ async function collateral({ root, origin, measurement, appId, W, log }) {
     minTcb: JSON.parse(fs.readFileSync(path.join(dir, 'min-tcb.json'), 'utf8')) };
 }
 
+// "NAME:PORT=HOST:PORT[,…]" -> [{ name, port, target }]: the app reaches NAME:PORT, the host connects it to HOST:PORT
+export function parseForwards(spec) {
+  return String(spec || '').split(',').map((v) => v.trim()).filter(Boolean).map((v) => {
+    const m = /^([a-z0-9][a-z0-9.-]{0,252}):(\d{1,5})=([^=\s]+:\d{1,5})$/.exec(v);
+    if (!m || +m[2] < 1 || +m[2] > 65535) throw new Error(`--forward takes NAME:PORT=HOST:PORT, not "${v}"`);
+    return { name: m[1], port: +m[2], target: m[3] };
+  });
+}
+
 // ---- model volumes ---------------------------------------------------------------------------------------------------
 export const volumeStore = () => process.env.METAL_VOLUME_STORE || '/vm/enclave-volumes';
 
@@ -200,7 +210,7 @@ async function volumeRow(root, vol, log) {
 
 // Start one app in its own guest. Returns its record once the guest is serving and the forwarder is up; nothing is
 // trusted yet (attach() does that).
-export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, shield = null, log = () => {} }) {
+export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, shield = null, forwards = [], debugConsole = false, log = () => {} }) {
   if (!NAME_RE.test(name)) throw new Error('a name is 1-31 characters of a-z, 0-9 and "-", starting with a letter or digit');
   const be = detectBackend();
   if (!be.backend) throw new Error(`cannot run a confidential guest here: ${be.why}`);
@@ -208,7 +218,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const prior = readMeta(name);
   if (prior && unitActive(prior.unit)) throw new Error(`"${name}" is already running: enclave local stop ${name}`);
   const W = path.join(stateRoot(), name);
-  fs.rmSync(W, { recursive: true, force: true }); fs.mkdirSync(W, { recursive: true });
+  fs.rmSync(W, { recursive: true, force: true }); fs.mkdirSync(W, { recursive: true, mode: 0o700 }); fs.chmodSync(W, 0o700);   // a config may carry a developer's own keys
   const tools = buildTools(root, log);
   // config + volumes: the config names its volumes (wasm_manager's "volumes" list), so --volume adds to that list
   let cfg = null;
@@ -217,6 +227,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('--config holds a JSON object');
   }
   const buildEnv = {};
+  if (debugConsole) { buildEnv.LOCAL_DEBUG_CONSOLE = '1'; buildEnv.ISOLATION_LOCAL_RUN = '1'; }
   let volLines = '', modelBytes = 0;
   if (volumes.length) {
     if (!nnRuntime) throw new Error('a model volume needs a runtime with the model engine: --nn-runtime DIR (wasmtime, ld-linux-x86-64.so.2, its libraries, backends/libggml-cpu.so)');
@@ -241,7 +252,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   // Shield: the backend + calibration + broker into the image, and a worker on the host for this guest alone
   let shieldUnit = null, shieldArgs = null;
   if (shield) {
-    if (volumes.length !== 1) throw new Error('--shield masks one model: give exactly one --volume');
+    if (volumes.length < 1) throw new Error('--shield masks a model: give its --volume first (further volumes run unmasked on the guest CPUs)');
     for (const [k, f] of [['backend', shield.backend], ['calibration', shield.calib], ['worker', shield.worker]])
       if (!f || !fs.existsSync(f)) throw new Error(`--shield: no ${k} at ${f || '(unset)'}`);
     const port = shield.port;
@@ -252,18 +263,47 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     const reserve = Math.floor(shield.vramGb * 0.9 * 2 ** 30), vram = modelBytes + 4 * 2 ** 30;
     Object.assign(buildEnv, { SHIELD_LOCAL_BACKEND: path.resolve(shield.backend), SHIELD_LOCAL_CALIB: path.resolve(shield.calib),
       SHIELD_LOCAL_SPEC: `${port} ${reserve} ${vram} ${volumes[0].name} ${threads} ${refill}` });
+    // --shield-experts N/L: also offload the MoE experts of the first N of the model's L layers (each expert of each
+    // layer is its own matrix on the card, with its own pads; the worker then learns which experts a token used).
+    // The layers that do not fit are named as local, or the engine would claim them and fall back slowly.
+    if (shield.experts) {
+      const m = /^(\d+)\/(\d+)$/.exec(shield.experts);
+      if (!m || +m[1] < 1 || +m[1] > +m[2] || +m[2] > 512) throw new Error('--shield-experts takes N/L: the first N of the model\'s L layers');
+      const local = [];
+      for (let l = +m[1]; l < +m[2]; l++) for (const w of ['ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps']) local.push(`blk.${l}.${w}.weight`);
+      const lines = ['SHIELDED_EXPERT_OFFLOAD=1', 'SHIELDED_EXPERT_BATCH=2', 'SHIELDED_MIN_MACS=1000000', 'SHIELDED_FIELD_THREADS=8', 'SHIELDED_POOL_DEPTH=8',
+        'SHIELDED_MAX_M=8',   // per-expert scratch on the card scales with this; 64 would triple each expert's footprint
+        ...(local.length ? [`SHIELDED_LOCAL_SITES=${local.join(',')}`] : [])];
+      fs.writeFileSync(path.join(W, 'shield-local-env'), lines.join('\n') + '\n');
+      buildEnv.SHIELD_LOCAL_ENV_FILE = path.join(W, 'shield-local-env');
+    }
     shieldUnit = `enclave-run-${name}-shield`;
-    shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
+    shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `MemoryMax=${Math.ceil(shield.vramGb + 8)}G`, '-p', 'MemorySwapMax=0', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
       '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []),
       path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), '--vsock-port', String(port), '--vram-gb', String(shield.vramGb),
       '--shm', path.join(W, 'shield-ring')];
     // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
     fs.writeFileSync(path.join(W, 'shield-ring'), ''); fs.truncateSync(path.join(W, 'shield-ring'), 64 << 20);
   }
+  // --forward NAME:PORT=HOST:PORT: a measured list of TCP destinations (m2/localbridge in the guest, local-forward here)
+  let routeArgs = null;
+  if (forwards.length) {
+    cfg = cfg || {};
+    const busy = sh(root, ['ss', '-lH', '--vsock']).stdout || '';
+    let vs = 19460;
+    const lines = [], args = [];
+    forwards.forEach((f, i) => {
+      while (new RegExp(`:${vs}\\b`).test(busy)) vs++;
+      lines.push(`${f.name} 127.64.0.${10 + i} ${f.port} ${vs}`); args.push('-route', `${vs}=${f.target}`); vs++;
+    });
+    fs.writeFileSync(path.join(W, 'local-routes'), lines.join('\n') + '\n');
+    buildEnv.LOCAL_ROUTES_FILE = path.join(W, 'local-routes');
+    routeArgs = args;
+  }
   let configFile = null;
   if (cfg) {
     configFile = path.join(W, 'config.json');
-    fs.writeFileSync(configFile, JSON.stringify(cfg));
+    fs.writeFileSync(configFile, JSON.stringify(cfg), { mode: 0o600 });
     buildEnv.ISOLATION_LOCAL_RUN = '1';   // the front that hands a no-deployment guest its bundle's config
   }
   // A model is preloaded only when the RAM the guest SEES, less 256 MiB, covers its weights (modelvol.h), and the
@@ -271,7 +311,9 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   // runtime sit in RAM too. Short of that the volume is mounted but the engine has no graph, and the first request
   // fails. So: 7% over the volume's bytes plus 1 GiB, rounded up to 256 MiB.
   const need = modelBytes ? Math.ceil((modelBytes * 1.07 + 1024 * 2 ** 20) / (256 * 2 ** 20)) * 256 : 512;
-  const needAll = need + (shield ? 6144 : 0);   // + the engine's encoded copy of the offloaded weights and its pad rings
+  // with experts offloaded the engine also keeps an encoded copy of every expert it placed, to mint their pads from
+  const expertMiB = shield?.experts ? Math.ceil(modelBytes * 0.9 * (+shield.experts.split('/')[0] / +shield.experts.split('/')[1]) / 2 ** 20) : 0;
+  const needAll = need + (shield ? 6144 : 0) + expertMiB;   // + the engine's encoded copy of the offloaded weights and its pad rings
   if (mem == null) mem = needAll;
   else if (modelBytes && mem < needAll) throw new Error(`--mem ${mem} is too small for this model${shield ? ' with Shield' : ''}: give at least ${needAll}`);
   else if (false) throw new Error(`--mem ${mem} is too small for ${(modelBytes / 2 ** 30).toFixed(1)} GiB of model: give at least ${need}`);
@@ -282,6 +324,12 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const built = must(root, ['sh', 'isolation/m4/build-app-guest.sh', bundle, img, String(vcpus)], 'building the guest image', { env: buildEnv });
   if (volLines) fs.writeFileSync(`${img}.volumes`, volLines);
   if (shield) fs.writeFileSync(`${img}.shield-ring`, path.join(W, 'shield-ring') + '\n');
+  if (shield?.bankGb > 0) {
+    // the pad bank: a sparse scratch file next to the guest's state (put the state directory on fast storage)
+    const bank = path.join(shield.bankDir || W, `${name}.padbank`);
+    fs.rmSync(bank, { force: true }); fs.writeFileSync(bank, ''); fs.truncateSync(bank, shield.bankGb * 2 ** 30);
+    fs.writeFileSync(`${img}.shield-bank`, bank + '\n');
+  }
   const measurement = /^predicted measurement: ([0-9a-f]{96})$/m.exec(built)?.[1];
   if (!measurement) throw new Error(`the image build printed no measurement:\n${built}`);
   const tag = `er-${name}`;
@@ -298,7 +346,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const unit = / unit=(\S+)/.exec(host)?.[1], cid = Number(/ cid=(\d+)/.exec(host)?.[1]);
   if (!unit || !cid) throw new Error(`the launcher printed no unit/cid:\n${host}`);
   const meta = { name, backend: be.backend, tag, unit, cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString(),
-    volumes: volumes.map((v) => v.name), config: !!cfg, shieldUnit, shieldPort: shield ? shield.port : null };
+    volumes: volumes.map((v) => v.name), config: !!cfg, shieldUnit, shieldPort: shield ? shield.port : null,
+    padBank: shield?.bankGb > 0 ? path.join(shield.bankDir || W, `${name}.padbank`) : null };
   fs.writeFileSync(path.join(W, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
   const serial = path.join(W, `${tag}.serial`);
   if (!await waitFor(serial, /DOM serving vsock=443/, volumes.length ? 900000 : 90000, () => unitActive(unit))) {
@@ -311,6 +360,14 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (short) { stop(name); throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): ${short[0].replace(/^DOM /, '')}. Give more --mem`); }
   }
   if (shield && !/DOM Shield \(local run\)/.test(fs.readFileSync(serial, 'latin1'))) { stop(name); throw new Error('the guest came up without Shield: see `enclave local logs ' + name + '`'); }
+  let routeUnit = null;
+  if (routeArgs) {
+    routeUnit = `enclave-run-${name}-routes`;
+    spawnSync('systemctl', ['--user', 'stop', routeUnit]);
+    must(root, ['systemd-run', '--user', `--unit=${routeUnit}`, '--collect', '-q', '-p', `BindsTo=${unit}.service`, '-p', `StandardOutput=file:${path.join(W, 'routes.log')}`,
+      '-p', `StandardError=file:${path.join(W, 'routes.log')}`, tools.forward, '-cid', String(cid), ...routeArgs], 'starting the route forwarder');
+    meta.routeUnit = routeUnit; meta.routes = forwards.map((f) => `${f.name}:${f.port} -> ${f.target}`);
+  }
   const fwdUnit = `enclave-run-${name}-fwd`, fwdLog = path.join(W, 'fwd.log');
   spawnSync('systemctl', ['--user', 'stop', fwdUnit]);
   must(root, ['systemd-run', '--user', `--unit=${fwdUnit}`, '--collect', '-q', '-p', `BindsTo=${unit}.service`, '-p', `StandardOutput=file:${fwdLog}`, '-p', `StandardError=file:${fwdLog}`,
@@ -341,6 +398,8 @@ export function stop(name) {
   if (!meta) throw new Error(`no local guest named "${name}"`);
   if (meta.fwdUnit) spawnSync('systemctl', ['--user', 'stop', meta.fwdUnit]);
   if (meta.shieldUnit) spawnSync('systemctl', ['--user', 'stop', meta.shieldUnit]);
+  if (meta.routeUnit) spawnSync('systemctl', ['--user', 'stop', meta.routeUnit]);
+  if (meta.padBank) fs.rmSync(meta.padBank, { force: true });   // sealed under keys that died with the guest
   const was = unitActive(meta.unit);
   if (was) spawnSync('systemctl', ['--user', 'stop', meta.unit]);
   return { name, stopped: was };

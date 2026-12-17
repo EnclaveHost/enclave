@@ -174,6 +174,17 @@ start)
     [ -f "$ring" ] && [ ! -L "$ring" ] && [ "$(stat -c %s "$ring")" = 67108864 ] || { echo "bad Shield ring" >&2; exit 2; }
     set -- "$@" -object "memory-backend-file,id=sh0,mem-path=$ring,size=64M,share=on" -device "ivshmem-plain,memdev=sh0,addr=5"
   fi
+  # ... and its pad bank: a scratch file the guest's engine fills with sealed one-time pads while idle. Found in the
+  # guest by its serial. 4 KiB logical blocks, as the engine aligns its slots to them.
+  if [ -f "$img.shield-bank" ]; then
+    [ -f "$img.shield-ring" ] || { echo "a pad bank belongs to a local Shield guest" >&2; exit 2; }
+    lbank=$(cat "$img.shield-bank")
+    case "$lbank" in /*) ;; *) echo "the pad bank path must be absolute" >&2; exit 2 ;; esac
+    case "$lbank" in *,*) echo "commas are forbidden in QEMU asset paths" >&2; exit 2 ;; esac
+    [ -f "$lbank" ] && [ ! -L "$lbank" ] || { echo "bad pad bank" >&2; exit 2; }
+    set -- "$@" -drive "file=$lbank,format=raw,if=none,id=lpadbank,cache=none,discard=ignore" \
+      -device "virtio-blk-pci,drive=lpadbank,serial=padbank,logical_block_size=4096,physical_block_size=4096"
+  fi
   unit="m2-$tag-$$"
   t0=$(date +%s%3N)
   # CPU domains have only the console and vsock. Shield additionally maps two
