@@ -74,6 +74,9 @@ int main(int argc, char **argv) {
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;                       /* no in-enclave card; ACCEL is separate */
+    /* SHIELDED_RUN_NO_REPACK=1: keep k-quant weights in their GGUF layout (a repacked
+     * expert tensor cannot be offloaded; the app's ENCLAVE_GGML_EXTRA_BUFTS=0). */
+    if (const char *nr = getenv("SHIELDED_RUN_NO_REPACK")) if (nr[0] == '1') mp.use_extra_bufts = false;
     llama_model *model = llama_model_load_from_file(model_path, mp);
     if (!model) { fprintf(stderr, "model load failed\n"); return 2; }
     const llama_vocab *vocab = llama_model_get_vocab(model);

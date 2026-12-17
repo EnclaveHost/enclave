@@ -503,3 +503,48 @@ Not done, and the larger levers left:
 - `ENCLAVE_GGML_LAZY_MODE=off` matters more than any row above when the per-layer table is
   not in the page cache (122 - 173 ms/tok cold in these runs, more than half of it in
   `madvise` under `llama_prefetch_rows`).
+
+### Later the same day: transport in the app, and expert offload from the Q4_K_M file
+
+App runs as above (DFlash2 drafts, four prompts of 128 tokens, text identical in every row):
+
+| setting | decode |
+|---|---|
+| live minting, loopback TCP | 26.2, 21.8, 21.1, 25.7 tok/s |
+| + pad bank on NVMe | 30.0, 24.5, 24.7, 29.3 tok/s |
+| + shm ring (`SHIELDED_SHM`, `SHIELDED_SHM_RING=-1`, `SHIELDED_OVERLAP_VERIFY=1`) | 33.5, 26.1, 26.7, 31.2 tok/s |
+
+With drafts the exchanges are the larger part: 49152 exchanges (two thirds of them 4 rows
+wide), link 4444 ms of 6448 ms `graph_compute` over TCP; the ring takes the wire time from
+3198 to 1849 ms. Left per exchange: about 37 us wire, 8 us mask, 8 us unmask, 5 us rhs,
+11 us post. The config's `draft_tokens` (3, 5, 7) changes nothing for DFlash2: the draft
+counts are identical, so the value does not reach that path.
+
+Expert offload from Q4_K_M: the expert branch of `sh_register` now takes any source the
+dense path converts (it required Q8_0), so k-quant experts are re-encoded row by row like
+k-quant dense weights. `shielded-run` gained `SHIELDED_RUN_NO_REPACK=1`. Run with
+`SHIELDED_EXPERT_OFFLOAD=1 SHIELDED_EXPERT_BATCH=1 SHIELDED_MIN_MACS=1000000` (an expert
+matrix is 1.05 M MACs, under the default 2 M floor) and the expert sites of the Q8_0
+calibration appended to the Q4_K_M one (a stand-in: those sites were measured on the Q8_0
+file). Experts of layers 0-8 on the card (9.5 GB), the rest named in
+`SHIELDED_LOCAL_SITES`, 64 tokens, two alternating runs each, table warmed before each:
+
+| | decode |
+|---|---|
+| experts in the enclave | 44.0, 46.3 ms/tok |
+| experts of 9 layers offloaded | 49.2, 51.8 ms/tok |
+
+0 verification failures; the text departs from the in-enclave run after about 340
+characters (the re-encoding is not bit-exact to the k-quant). So offloading experts costs
+about 0.6 ms a layer more than computing them, as it did with the Q8_0 file: three paired
+exchanges a layer cost more than eight small k-quant products. Not worth its routing leak
+as it stands.
+
+Defect seen on the way: an expert tensor that is claimed but does not fit the reservation
+is computed through `sh_cpu_mul_mat_id` (a one-node CPU graph per call), which is far
+slower than leaving the node to the CPU backend (195 ms/tok with 30 layers in that state).
+Until the claim is declined at scheduling, over-budget expert layers must be named in
+`SHIELDED_LOCAL_SITES`.
+
+Measurement note: any run after the page cache lost the per-layer table reads 2 - 4x slow
+(94.9 ms/tok once for a 50 ms/tok setting); `cat` the second GGUF part first.

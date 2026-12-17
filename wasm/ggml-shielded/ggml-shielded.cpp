@@ -1038,7 +1038,9 @@ static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *p
     if (expert_id < 0 && w->ne[2] > 1) {
         if (split_ncols > 0) { s.refused.insert(name); return false; }
         if (E < 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) { s.refused.insert(name); return false; }
-        if (K % 32 != 0 || K % SH_QK != 0 || w->type != GGML_TYPE_Q8_0) { s.refused.insert(name); return false; }
+        /* Any source the dense path converts (shielded-source-quant.h) is taken here too: a
+         * k-quant expert is re-encoded row by row exactly like a k-quant dense weight. */
+        if (K % 32 != 0 || K % SH_QK != 0 || !sh_source_type_ok(w->type) || !sh_source_geometry_ok(w->type, K)) { s.refused.insert(name); return false; }
         if (w->buffer && strstr(ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)), "REPACK")) {
             SH_LOG("%s: lives in a %s buffer - the CPU backend repacked its expert rows; staying in the enclave\n",
                    name.c_str(), ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)));
