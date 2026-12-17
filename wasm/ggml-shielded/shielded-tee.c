@@ -3100,6 +3100,7 @@ int sh_link_gemm_stride(sh_link *l, const int *nodes, size_t n_nodes,
     return SH_OK;
 }
 
+#define SH_PAIR_MAX 64
 int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
                         const int64_t *x_field, int64_t **y_out) {
     if (!l || !nodes || !x_field || !y_out) return SH_ERR_PROTO;
@@ -3108,16 +3109,15 @@ int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
         return SH_ERR_VERIFY;
     }
     if (!n) return SH_OK;
-    if (n > 8) { snprintf(l->err, sizeof l->err, "paired exchange takes at most 8 nodes"); return SH_ERR_PROTO; }
+    if (n > SH_PAIR_MAX) { snprintf(l->err, sizeof l->err, "paired exchange takes at most %d pairs", SH_PAIR_MAX); return SH_ERR_PROTO; }
     if (l->dealt) { snprintf(l->err, sizeof l->err, "paired exchange does not support dealt pads"); return SH_ERR_PROTO; }
-    sh_group *gs[8]; const int32_t *rp[8]; const int32_t *up[8]; int took[8] = {0};
+    sh_group *gs[SH_PAIR_MAX]; const int32_t *rp[SH_PAIR_MAX]; const int32_t *up[SH_PAIR_MAX]; int took[SH_PAIR_MAX] = {0};
     size_t ulen_max = 0, want = 0;
     for (size_t i = 0; i < n; i++) {
         if (nodes[i] < 0 || (size_t)nodes[i] >= l->n_nodes || !y_out[i]) return SH_ERR_PROTO;
         gs[i] = &l->groups[l->nodes[nodes[i]].group];
-        if (gs[i]->K != gs[0]->K || (int)n > gs[i]->max_m) { snprintf(l->err, sizeof l->err, "paired nodes disagree on K or exceed max_m"); return SH_ERR_PROTO; }
-        for (size_t j = 0; j < i; j++)
-            if (gs[j] == gs[i]) { snprintf(l->err, sizeof l->err, "paired nodes must be in different groups"); return SH_ERR_PROTO; }
+        /* A group may repeat (two rows of one step on the same expert): each pair takes its own pad. */
+        if (gs[i]->K != gs[0]->K) { snprintf(l->err, sizeof l->err, "paired nodes disagree on K"); return SH_ERR_PROTO; }
         if ((size_t)gs[i]->u_len > ulen_max) ulen_max = (size_t)gs[i]->u_len;
         want += (size_t)l->nodes[nodes[i]].N * 4;
     }

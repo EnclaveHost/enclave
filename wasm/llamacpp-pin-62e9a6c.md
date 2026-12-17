@@ -548,3 +548,44 @@ Until the claim is declined at scheduling, over-budget expert layers must be nam
 
 Measurement note: any run after the page cache lost the per-layer table reads 2 - 4x slow
 (94.9 ms/tok once for a 50 ms/tok setting); `cat` the second GGUF part first.
+
+### Per-pair expert exchange, and what a decode step is made of (2026-12-16, evening)
+
+Timing build of ggml-cpu (scratch, not committed) gives CPU time per operation. One row a
+step, Q4_K_M, experts in the enclave, 8 threads: 23 ms of CPU a step = experts
+(`MUL_MAT_ID`, 120 nodes) 11.0, local `MUL_MAT` (138 nodes under the MAC floor) 3.9,
+`GATED_DELTA_NET` 1.7, `CPY` 1.4, the two hc operations 1.3, everything else about 3.6.
+In the app with DFlash2 (about 4 rows a step, 126 steps): 72.6 ms of CPU and about 13 ms
+of link a step. By weight: `ffn_down_exps` 10.5, `ffn_gate_exps` 7.3, `ffn_up_exps` 7.2,
+the draft model 8.6 (its `output.weight` alone 4.2; it is not offloaded at all), the three
+`*_shexp` 2.8, `ffn_gate_inp` 1.2, attention k/v 0.6; non-matmul operations about 16.
+
+Changes:
+- worker: `GemmTab::xo` gives each node of a launch its own activation row; the paired
+  FIELD_GEMM takes up to 64 (node, row) pairs, a node may repeat, computes exactly those
+  products (it computed n x n and returned the diagonal) and writes them into the mapped
+  reply. `GEMM_TAB_NODES` 8 -> 32. Dense exchange time unchanged in the same run.
+- link: `sh_link_gemm_paired` takes up to 64 pairs, groups may repeat (a pad each).
+- backend: `SHIELDED_EXPERT_BATCH=2` sends every (expert, row) pair of a `MUL_MAT_ID`
+  node in one exchange for any step of up to 64 pairs (mode 1 was one token only, so a
+  draft step fell to one exchange per expert). Counters under `SHIELDED_PROFILE=1`.
+
+Measured: one row, 9 layers of experts offloaded: 146 -> 113 us an expert node (link
+111 -> 78), same text as the old paired form, 0 verification failures; the CPU does the
+same node in 92 - 103 us. Draft steps (27 pairs a node on average): 268 - 283 us a node,
+link 184 - 201; the CPU takes about 250 us for the same node at 12 threads.
+
+Why the app is still slower with experts offloaded (12 of 40 layers; 4.5 - 19 tok/s
+against 27 - 33): not the exchanges. Each offloaded expert is its own pad group (6467
+groups with 12 layers), and every pad costs the enclave the same product the worker does
+(u = W.r). The refill threads minting and importing those pads share the cores with the
+28 layers of experts still computed there; the remaining CPU experts were measured at up
+to 10 ms a node in that state. The pad bank filled in 134 s (8.87 M pads, about 89 GMAC/s
+on 7 threads); a prompt of 128 tokens imported about 100 k pads.
+
+What follows: partial expert offload is the worst case; the design only pays when no
+model product is left on the CPU and the cores mint. At about 12.7 GMAC/s a thread, 16
+threads mint about 200 GMAC/s, and a fully offloaded row needs about 2.7 GMAC of pads,
+so about 75 rows/s sustained, more in bursts from the bank. Not measurable on this box
+today: 40 layers of int8 experts are 32 GB on the cards (one 30 GB card is free here), the
+enclave keeps the same 32 GB to mint from, and the worker holds a host copy as well.

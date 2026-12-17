@@ -301,12 +301,13 @@ __device__ __forceinline__ int32_t crt3(int32_t a0, int32_t a1, int32_t a2) {
  * the kernel (see the unrolled selects) so nothing is copied to local memory. */
 #ifndef SH_VULKAN
 #endif
-static const int GEMM_TAB_NODES = 8;
+static const int GEMM_TAB_NODES = 32;   /* 8 until the per-pair expert exchange: one launch carries a 4-row step's 32 (expert, row) pairs */
 struct GemmTab {
     const int8_t *W[GEMM_TAB_NODES];   /* (N,K) int8 */
     uint8_t *Y[GEMM_TAB_NODES];        /* [m][N] destination: int32, or 3-byte values when pack */
     int N[GEMM_TAB_NODES];
     int blk0[GEMM_TAB_NODES];
+    int xo[GEMM_TAB_NODES];            /* per-node activation offset, in 16-byte units (paired exchanges: node i reads its own row) */
     int n;
     int pack;                          /* FIELD_GEMM24: the epilogue writes int24 (see pack24 below) */
 };
@@ -385,10 +386,10 @@ field_gemm_kernel(const GemmTab tab, int K,
     int ni = 0;
 #pragma unroll
     for (int i = 1; i < GEMM_TAB_NODES; i++) if (i < tab.n && (int)blockIdx.x >= tab.blk0[i]) ni = i;
-    const int8_t *W = tab.W[0]; uint8_t *Y = tab.Y[0]; int N = tab.N[0]; int blk0 = 0;
+    const int8_t *W = tab.W[0]; uint8_t *Y = tab.Y[0]; int N = tab.N[0]; int blk0 = 0; int xo = tab.xo[0];
 #pragma unroll
     for (int i = 1; i < GEMM_TAB_NODES; i++)
-        if (ni == i) { W = tab.W[i]; Y = tab.Y[i]; N = tab.N[i]; blk0 = tab.blk0[i]; }
+        if (ni == i) { W = tab.W[i]; Y = tab.Y[i]; N = tab.N[i]; blk0 = tab.blk0[i]; xo = tab.xo[i]; }
 
     const int jbase = (blockIdx.x - blk0) * RB;
     const int j0 = jbase + rg * WR;                       /* this warp's first row */
@@ -400,7 +401,7 @@ field_gemm_kernel(const GemmTab tab, int K,
         const int j = min(j0 + w, N - 1);                 /* clamp: a row past N is computed and dropped */
         wrow[w] = reinterpret_cast<const int4 *>(W + (size_t)j * K);
     }
-    const int4 *xp = reinterpret_cast<const int4 *>(X);
+    const int4 *xp = reinterpret_cast<const int4 *>(X) + xo;
     const int xs16 = (int)(xstride >> 4), ps16 = (int)(pstride >> 4);
 
     /* Partial sums, flat and padded so they reduce in chunks of <= 32. */
@@ -681,9 +682,9 @@ static GemmPlan gemm_plan(const int8_t *const *W, uint8_t *const *Y, const int *
     int blocks = 0;
     for (int i = 0; i < GEMM_TAB_NODES; i++) {
         if (i < nn) {
-            pl.tab.W[i] = W[i]; pl.tab.Y[i] = Y[i]; pl.tab.N[i] = N[i]; pl.tab.blk0[i] = blocks;
+            pl.tab.W[i] = W[i]; pl.tab.Y[i] = Y[i]; pl.tab.N[i] = N[i]; pl.tab.blk0[i] = blocks; pl.tab.xo[i] = 0;
             blocks += (N[i] + rpb - 1) / rpb;
-        } else { pl.tab.W[i] = nullptr; pl.tab.Y[i] = nullptr; pl.tab.N[i] = 0; pl.tab.blk0[i] = 0x7fffffff; }
+        } else { pl.tab.W[i] = nullptr; pl.tab.Y[i] = nullptr; pl.tab.N[i] = 0; pl.tab.blk0[i] = 0x7fffffff; pl.tab.xo[i] = 0; }
     }
     pl.tab.n = nn;
     return pl;
@@ -2351,25 +2352,26 @@ struct Conn {
         return ge;
     }
 
-    /* Paired FIELD_GEMM (MoE experts): n nodes, n rows, row i x node i only.
-     * One upload, one fused kernel computing the n x n products into device
-     * scratch, then the n diagonal rows copied to pinned host staging. Not
+    /* Paired FIELD_GEMM (MoE experts): n (node, row) pairs, row i x node i only.
+     * A node may appear more than once (several rows of a step picked the same
+     * expert). One upload; one fused kernel per 8 pairs, each node reading its
+     * OWN row (GemmTab::xo) and writing its one product row; one copy back. Not
      * captured: the node combination is different on every call. int32 reply. */
+    static const int PAIR_MAX = 64;
     void field_gemm_paired(const uint8_t *p, size_t n, uint32_t nn, uint32_t m, bool packed) {
         if (packed) VIOLATE("paired FIELD_GEMM is int32 only");
-        if (nn < 1 || nn > (uint32_t)GEMM_TAB_NODES || m != nn) VIOLATE("paired FIELD_GEMM wants 1..%d nodes and m == n, got n=%u m=%u", GEMM_TAB_NODES, nn, m);
+        if (nn < 1 || nn > (uint32_t)PAIR_MAX || m != nn) VIOLATE("paired FIELD_GEMM wants 1..%d pairs and m == n, got n=%u m=%u", PAIR_MAX, nn, m);
         if (n < 8 + 4 * (size_t)nn) VIOLATE("truncated node list");
-        Node *nds[GEMM_TAB_NODES];
-        int64_t K = -1; size_t ybytes = 0, scratch = 0;
+        Node *nds[PAIR_MAX];
+        int64_t K = -1; size_t ybytes = 0;
         for (uint32_t i = 0; i < nn; i++) {
             Node &nd = node_ok(rd_u32(p + 8 + 4 * i));
             if (K < 0) K = nd.K;
             if (nd.K != K) VIOLATE("paired FIELD_GEMM nodes disagree on K");
-            if ((uint64_t)m > (uint64_t)nd.max_m) VIOLATE("m=%u outside [1,%d] for node %s", m, nd.max_m, nd.id.c_str());
             nds[i] = &nd;
             ybytes += (size_t)nd.N * 4;
-            scratch += (size_t)m * nd.N * 4;
         }
+        if (K % 16 != 0) VIOLATE("paired FIELD_GEMM wants K a multiple of 16");
         const size_t xbytes = (size_t)3 * m * K;
         if (n != 8 + 4 * (size_t)nn + xbytes)
             VIOLATE("paired FIELD_GEMM payload is %zu bytes, expected %zu", n, 8 + 4 * (size_t)nn + xbytes);
@@ -2379,30 +2381,33 @@ struct Conn {
         {
             GpuTurn turn(sched, reserve, g_vram_budget);
             ensure_dx(xbytes);
-            ensure_dy32(scratch);
-            ensure_host_out(ybytes);
-            out_in_ring = false;
+            /* Products land where the reply is read from, as in FIELD_GEMM: the
+             * ring's mapped payload when it fits, mapped host staging otherwise. */
+            const bool to_ring = ring_serving && ring_out_d && ybytes <= RING_REP_CAP;
+            if (!to_ring) ensure_host_out(ybytes);
+            uint8_t *out_h = to_ring ? ring_out_h : h_out;
+            uint8_t *out_d = to_ring ? ring_out_d : (uint8_t *)d_out;
+            out_in_ring = to_ring;
             ck(cudaMemcpyAsync(d_x, planes, xbytes, cudaMemcpyHostToDevice, stream), "paired planes upload");
-            const int8_t *Ws[GEMM_TAB_NODES]; uint8_t *Ys[GEMM_TAB_NODES]; int Ns[GEMM_TAB_NODES];
             size_t yoff = 0;
-            for (uint32_t i = 0; i < nn; i++) {
-                Ws[i] = nds[i]->w; Ns[i] = (int)nds[i]->N;
-                Ys[i] = (uint8_t *)d_y32 + yoff;
-                yoff += (size_t)m * nds[i]->N * 4;
-            }
-            gemm_launch_planned(gemm_plan(Ws, Ys, Ns, (int)nn, (int)m), (int)K, d_x, K, (long long)m * K, stream);
-            size_t off = 0;
-            for (uint32_t i = 0; i < nn; i++) {
-                const size_t rowb = (size_t)Ns[i] * 4;
-                ck(cudaMemcpyAsync(h_out + off, Ys[i] + (size_t)i * rowb, rowb, cudaMemcpyDeviceToHost, stream), "paired diagonal copy");
-                off += rowb;
+            for (uint32_t i0 = 0; i0 < nn; i0 += GEMM_TAB_NODES) {
+                const int cnt = std::min((int)(nn - i0), GEMM_TAB_NODES);
+                const int8_t *Ws[GEMM_TAB_NODES]; uint8_t *Ys[GEMM_TAB_NODES]; int Ns[GEMM_TAB_NODES];
+                for (int i = 0; i < cnt; i++) {
+                    Ws[i] = nds[i0 + i]->w; Ns[i] = (int)nds[i0 + i]->N;
+                    Ys[i] = out_d + yoff;
+                    yoff += (size_t)Ns[i] * 4;
+                }
+                GemmPlan pl = gemm_plan(Ws, Ys, Ns, cnt, 1);
+                for (int i = 0; i < cnt; i++) pl.tab.xo[i] = (int)(((size_t)(i0 + i) * (size_t)K) >> 4);
+                gemm_launch_planned(pl, (int)K, d_x, K, (long long)m * K, stream);
             }
             ck(cudaStreamSynchronize(stream), "paired exchange sync");
-            resp_host = h_out;
+            resp_host = out_h;
         }
         gemm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         exchanges++;
-        resp_ptr = (const void *)h_out;
+        resp_ptr = (const void *)resp_host;
         resp_len = ybytes;
     }
 

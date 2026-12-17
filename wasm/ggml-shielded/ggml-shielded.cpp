@@ -981,6 +981,8 @@ static int sh_required_cache_read(void *ctx, uint64_t, uint8_t *, size_t) {
     return -1;
 }
 
+static double g_mmid_ms = 0, g_mmid_link_ms = 0, g_mmid_fb_ms = 0; static long g_mmid_n = 0, g_mmid_fb = 0, g_mmid_batched = 0, g_mmid_pairs = 0;
+static struct sh_mmid_report { ~sh_mmid_report() { if (g_mmid_n && sh_env_int("SHIELDED_PROFILE", 0) == 1) fprintf(stderr, "[shielded] expert nodes: n=%ld total=%.1fms (%.1f us each) of which link=%.1fms\n", g_mmid_n, g_mmid_ms, 1000.0 * g_mmid_ms / g_mmid_n, g_mmid_link_ms); } } g_mmid_report;
 static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *prefetch = nullptr,
                         const ggml_tensor *next_source = nullptr,
                         int64_t split_col0 = 0, int64_t split_ncols = 0,
@@ -2766,6 +2768,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         ggml_tensor *node = ggml_graph_node(cgraph, i);
         if (sh_is_meta(node)) continue;
         if (node->op == GGML_OP_MUL_MAT_ID) {
+            struct sh_mmid_timer { double t0; sh_mmid_timer() : t0(sh_now_ms()) {} ~sh_mmid_timer() { g_mmid_ms += sh_now_ms() - t0; g_mmid_n++; if (g_mmid_n % 4000 == 0 && sh_env_int("SHIELDED_PROFILE", 0) == 1) fprintf(stderr, "[shielded] expert nodes: n=%ld total=%.1fms link=%.1fms batched=%ld pairs=%ld fallback=%ld fallback_ms=%.1f\n", g_mmid_n, g_mmid_ms, g_mmid_link_ms, g_mmid_batched, g_mmid_pairs, g_mmid_fb, g_mmid_fb_ms); } } mmid_timer;
             /* One exchange per SELECTED expert. b is encoded once per slot row
              * (nb1 rows, gathered from b[:, i % nb1, t]) and the group's token
              * rows are grouped by expert: expert e's rows are the (i, t) pairs
@@ -2817,15 +2820,25 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                      * selected expert contributes one row, each masked under its own
                      * expert's pad, and the whole node is ONE paired round trip. */
                     bool batched_done = false;
-                    if (T == 1 && sh_env_int("SHIELDED_EXPERT_BATCH", 0) == 1) {
-                        int sel[8]; int nsel = 0; bool can = true;
+                    static const int batch_mode = sh_env_int("SHIELDED_EXPERT_BATCH", 0);
+                    /* 1: one token, at most 8 distinct experts (the first paired form).
+                     * 2: any step of up to SH_BATCH_PAIRS (expert, row) pairs, an expert
+                     *    may repeat -- needs a worker with the per-pair kernel. */
+                    enum { SH_BATCH_PAIRS = 64 };
+                    if ((batch_mode == 1 && T == 1) || batch_mode == 2) {
+                        int sel[SH_BATCH_PAIRS]; int64_t pidx[SH_BATCH_PAIRS]; int nsel = 0; bool can = true;
                         for (int64_t e = 0; e < E && can; e++) {
-                            if (rows[(size_t)e].empty()) continue;
-                            if (rows[(size_t)e].size() != 1 || nsel >= 8) { can = false; break; }
-                            sel[nsel++] = (int)e;
+                            const auto &grp = rows[(size_t)e];
+                            if (grp.empty()) continue;
+                            if (batch_mode == 1 && (grp.size() != 1 || nsel >= 8)) { can = false; break; }
+                            for (size_t q = 0; q < grp.size(); q++) {
+                                if (nsel >= SH_BATCH_PAIRS) { can = false; break; }
+                                sel[nsel] = (int)e; pidx[nsel] = grp[q]; nsel++;
+                            }
                         }
-                        const sh_state::entry *ents[8]; int nodes8[8];
+                        const sh_state::entry *ents[SH_BATCH_PAIRS]; int nodes8[SH_BATCH_PAIRS];
                         for (int j = 0; j < nsel && can; j++) {
+                            if (j > 0 && sel[j] == sel[j - 1]) { ents[j] = ents[j - 1]; nodes8[j] = nodes8[j - 1]; continue; }
                             std::string ename = base; ename += "#e" + std::to_string(sel[j]);
                             auto it = s.weights.find(ename);
                             if (it == s.weights.end() || it->second.K != K || it->second.N != N) { can = false; break; }
@@ -2836,7 +2849,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                             xg.resize((size_t)nsel * K);
                             std::vector<std::vector<int64_t>> xts((size_t)nsel);
                             for (int j = 0; j < nsel; j++) {
-                                const int64_t idx = rows[(size_t)sel[j]][0];
+                                const int64_t idx = pidx[j];
                                 const int64_t it2 = idx / T, t = idx % T;
                                 const float *src = (const float *)((char *)b->data + (size_t)(nb1 > 1 ? it2 % nb1 : 0) * b->nb[1] + (size_t)t * b->nb[2]);
                                 float *xr = xf.data() + (size_t)j * K;
@@ -2864,9 +2877,11 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                                 }
                             }
                             std::vector<int64_t> y((size_t)nsel * N);
-                            int64_t *yp[8];
+                            int64_t *yp[SH_BATCH_PAIRS];
                             for (int j = 0; j < nsel; j++) yp[j] = y.data() + (size_t)j * N;
+                            const double tl0 = sh_now_ms();
                             const int rcb = sh_link_gemm_paired(s.link, nodes8, (size_t)nsel, xg.data(), yp);
+                            g_mmid_link_ms += sh_now_ms() - tl0;
                             if (rcb == SH_ERR_VERIFY) {
                                 s.verify_fail++;
                                 fprintf(stderr, "[shielded] %s: batched expert verify failure\n", base);
@@ -2880,14 +2895,14 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                                     int64_t *yr = y.data() + (size_t)j * N;
                                     const size_t nout = xts[(size_t)j].size();
                                     if (nout) simd->outlier_add(xts[(size_t)j].data(), ents[j]->out_cols.data(), (int)nout, N, yr);
-                                    const int64_t idx = rows[(size_t)sel[j]][0];
+                                    const int64_t idx = pidx[j];
                                     const int64_t i2 = idx / T, t = idx % T;
                                     float *drow = (float *)((char *)node->data + (size_t)i2 * node->nb[1] + (size_t)t * node->nb[2]);
                                     simd->descale(yr, ents[j]->inv.data(), (size_t)N, drow);
                                 }
                                 s.offloaded_nodes += (uint64_t)nsel; s.exchanges++;
                                 s.macs += (uint64_t)nsel * (uint64_t)K * (uint64_t)N;
-                                batched_done = true;
+                                batched_done = true; g_mmid_batched++; g_mmid_pairs += nsel;
                             }
                         }
                     }
@@ -2996,7 +3011,8 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                 }
             }
             if (!local_ok) {
-                if (!sh_cpu_mul_mat_id(node)) {
+                const double tfb = sh_now_ms(); const bool fb_ok = sh_cpu_mul_mat_id(node); g_mmid_fb++; g_mmid_fb_ms += sh_now_ms() - tfb;
+                if (!fb_ok) {
                     /* The CPU fallback exists to keep the model correct; if it
                      * too fails, failing the graph is the only honest answer --
                      * a zeroed row would be a silently wrong token. */
