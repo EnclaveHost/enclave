@@ -39,6 +39,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import rlSync from "node:readline";
 import { stdin, stdout, stderr, argv, env, exit } from "node:process";
+import { fileURLToPath } from "node:url";
 import { createPublicClient, createWalletClient, http as viemHttp, fallback,
          parseEther, formatUnits, encodeFunctionData, getAddress,
          keccak256, toHex } from "viem";
@@ -4627,6 +4628,15 @@ identity
   logout                     discard the account session token
   whoami                     wallet balances and/or account session + credit
 
+run locally
+  run <app> [--name N]       one app in its own confidential guest on THIS machine: builds the
+                             measured guest image, boots it (SEV-SNP), verifies its attestation
+                             and serves it on a pinned http://127.0.0.1 URL. <app> is a wasm
+                             component, a bundle, or a cargo crate. No chain, no account.
+         [--mem MiB] [--vcpus N] [--listen PORT] [-d|--detach] [--keep] [--repo PATH]
+  ps                         local guests
+  local stop|logs|connect <name>   stop one, read its console, or re-attach a verified URL
+
 deployments
   deploy <app> --fund <usd>  create + fund + wait until live; prints the URL
     --prepare-only           with --chain-only, create unfunded with startup disabled;
@@ -5489,6 +5499,80 @@ async function cmdStatusIndependent(rest) {
   if (hostStatus) { say("host-reported status (from the runner's signed management endpoint; not an attestation):"); say(JSON.stringify(hostStatus, null, 2)); }
 }
 
+// `enclave run` and `enclave local …`: one app in its own confidential guest on THIS machine (cli/run-local.mjs).
+// Offline: no chain, relay or account. The guest is the per-app tier a host runs, verified by its launch measurement,
+// its AppID and the chip's signature - `unbound`, because no deployment exists for HOST_DATA to name.
+async function cmdLocal(rest) {
+  const sub = rest[0] && !rest[0].startsWith("-") && ["run", "ps", "ls", "stop", "logs", "connect"].includes(rest[0]) ? rest.shift() : "run";
+  const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen"] });
+  const L = await import("./run-local.mjs");
+  const log = (s) => stderr.write(s + "\n");
+  const usage = "usage: enclave run <app.wasm|app.bundle|crate dir> [--name N] [--mem MiB] [--vcpus N] [--listen [127.x.y.z:]PORT] [-d|--detach] [--keep] [--repo PATH]\n"
+    + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …]";
+  const listen = () => {
+    const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
+    if (!lm || +lm[2] > 65535) throw new Error("--listen takes [127.x.y.z:]PORT");
+    return { host: lm[1] || "127.0.0.1", port: +lm[2] };
+  };
+  const serve = async (name, { stopAfter }) => {
+    const a = await L.attach({ name, listen: listen(), log });
+    const v = a.connect.attestation().verdict;
+    if (opt.json) jout({ name, url: a.connect.url, origin: a.meta.origin, backend: a.meta.backend, measurement: a.meta.measurement, appId: a.meta.appId, format: v.format || null });
+    else kv([["name", name], ["guest", `${a.meta.backend.toUpperCase()}, ${a.meta.vcpus} vCPU, ${a.meta.mem} MiB, unit ${a.meta.unit}`],
+      ["app id", a.meta.appId], ["measurement", a.meta.measurement],
+      ["verdict", `PASS: fresh AMD SEV-SNP report (${a.product}), expected measurement and AppID, key pinned; not bound to a deployment`],
+      ["local", a.connect.url]]);
+    if (!opt.json) say(stopAfter ? "Ctrl-C stops the guest." : "Ctrl-C closes this connection; the guest keeps running.");
+    await new Promise((resolve) => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); });
+    a.connect.stop();
+    if (stopAfter) { L.stop(name); log(`stopped ${name}`); }
+    exit(0);
+  };
+  if (sub === "ps" || sub === "ls") {
+    const rows = L.list();
+    if (opt.json) return jout(rows);
+    if (!rows.length) return say("no local guests (enclave run <app>)");
+    for (const r of rows) say(`${r.name.padEnd(20)} ${(r.running ? "running" : "stopped").padEnd(8)} ${r.backend}  ${r.vcpus} vCPU ${String(r.mem).padStart(5)} MiB  app ${r.appId.slice(0, 12)}…  ${r.running ? r.origin : ""}`);
+    return;
+  }
+  if (sub === "stop") {
+    if (!f._[0]) throw new Error(usage);
+    const r = L.stop(f._[0]);
+    return opt.json ? jout(r) : say(r.stopped ? `stopped ${r.name}` : `${r.name} was not running`);
+  }
+  if (sub === "logs") {
+    if (!f._[0]) throw new Error(usage);
+    const file = L.consolePath(f._[0]);
+    if (f.follow || f.f) { await new Promise((resolve) => L.follow(file).on("exit", resolve)); return; }
+    stdout.write(fs.readFileSync(file, "latin1"));
+    return;
+  }
+  if (sub === "connect") {
+    if (!f._[0]) throw new Error(usage);
+    return serve(f._[0], { stopAfter: false });
+  }
+  // run
+  const input = f._[0];
+  if (!input) throw new Error(usage);
+  const root = (() => {
+    const has = (d) => fs.existsSync(path.join(d, "isolation", "m4", "build-app-guest.sh"));
+    if (f.repo) { if (!has(f.repo)) throw new Error(`${f.repo} is not an enclave checkout`); return path.resolve(f.repo); }
+    for (let d = process.cwd(); ; d = path.dirname(d)) { if (has(d)) return d; if (d === path.dirname(d)) break; }
+    const mine = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    if (has(mine)) return mine;
+    throw new Error("the guest image is built from the enclave repository: run this inside a checkout, or pass --repo <path>");
+  })();
+  const name = f.name || path.basename(path.resolve(input)).replace(/\.(wasm|bundle)$/, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 31) || "app";
+  const num = (v, d, lo, hi, what) => { if (v == null) return d; const n = Number(v); if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`${what} is an integer ${lo}-${hi}`); return n; };
+  const meta = await L.start({ root, input, name, mem: num(f.mem, 512, 128, 262144, "--mem"), vcpus: num(f.vcpus, 1, 1, 64, "--vcpus"), log });
+  if (f.detach || f.d) {
+    if (opt.json) return jout(meta);
+    kv([["name", meta.name], ["guest", `${meta.backend.toUpperCase()}, unit ${meta.unit}`], ["app id", meta.appId], ["measurement", meta.measurement], ["origin", `${meta.origin}  (unverified until connected)`]]);
+    return say(`next: enclave local connect ${meta.name}`);
+  }
+  return serve(name, { stopAfter: !f.keep });
+}
+
 async function cmdHosts(rest) {
   requireIndependent("enclave hosts");
   const f = flags(rest, { bool: ["--all", "--relays", "--caps"], val: ["--region", "--cap"] });
@@ -6019,6 +6103,7 @@ const COMMANDS = {
   upload: cmdUpload, publish: cmdPublish, apps: cmdApps, artifact: cmdArtifact,
   pricing: cmdPricing, availability: cmdAvailability, gpu: cmdGpu, account: cmdAccount,
   encvol: cmdEncvol, host: cmdHost, session: cmdSession, hosts: cmdHosts,
+  run: (rest) => cmdLocal(["run", ...rest]), ps: (rest) => cmdLocal(["ps", ...rest]), local: cmdLocal,
   "app-token": cmdAppToken, "cpu-profile": cmdCpuProfile, signer: cmdSigner, "lease-gas": cmdLeaseGas, history: cmdHistory,
 };
 
@@ -6079,7 +6164,8 @@ if (!COMMANDS[cmd]) die(`unknown command "${cmd}"; run: enclave help`);
 // `key new`/`key import` are purely local and `login`/`logout` touch only the
 // API, so skip the address-book resolve — no reason to make them wait on an RPC.
 // `session …` reads only the sessions relay and the session's own vault (`session delegate` reads the book itself).
-const OFFLINE = cmd === "artifact" || cmd === "key" || cmd === "login" || cmd === "logout" || cmd === "session";
+const OFFLINE = cmd === "artifact" || cmd === "key" || cmd === "login" || cmd === "logout" || cmd === "session"
+  || cmd === "run" || cmd === "ps" || cmd === "local";   // one app in a guest on this machine: no chain, no account
 try {
   configureContractPins();
   await configureIndependent();
