@@ -733,6 +733,16 @@ func (f *front) releaseForInit(initPipe *os.File, hd []byte, hdErr error, provis
 		return fmt.Errorf("HOST_DATA is %d bytes, not 32", len(hd))
 	}
 	if isZero(hd) {
+		// `enclave run` (a front built -tags localrun): the bundle's own measured config, and the volumes it names
+		config, models, ok, err := localRunConfig()
+		if err != nil {
+			initPipe.Close()
+			return err
+		}
+		if ok {
+			fmt.Printf("DOM release: none; local run with the bundle's measured config (%d bytes)\n", len(config))
+			return handToInitBlocks(initPipe, config, false, models)
+		}
 		fmt.Printf("DOM release: none (this guest's HOST_DATA names no deployment)\n")
 		return handToInit(initPipe, "")
 	}

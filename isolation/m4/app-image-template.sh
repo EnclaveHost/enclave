@@ -49,6 +49,11 @@ if [ "${ISOLATION_BOOTSTRAP_PORT_LAB:-}" = 1 ]; then
   tags="-tags=bootstrapdirect,bootstrapportlab"
   echo "app-image-template.sh: isolated hardware test ports; production chain and trust roots retained" >&2
 fi
+if [ "${ISOLATION_LOCAL_RUN:-}" = 1 ]; then
+  [ -z "$tags" ] || { echo "a local-run front cannot be combined with a lab or bootstrap front" >&2; exit 2; }
+  tags="-tags=localrun"
+  echo "app-image-template.sh: building a LOCAL-RUN front (config from the measured bundle, no deployment): not a production image" >&2
+fi
 (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build $tags -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/front" ./front)
 mkdir -p "$t/proc" "$t/sys" "$t/dev" "$t/tmp"
 "$here/runtime-set.sh" compose "$t/rt"

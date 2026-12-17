@@ -14,11 +14,22 @@
 // launch measurement, its AppID and the chip's signature, not by an on-chain id. That is the right check for a
 // developer's own machine and the wrong one for anything a third party relies on.
 //
+// An app that needs a model (eyesoff-ai) gets three more things, each the per-app tier's own mechanism:
+//   config    --config FILE: the app's PUBLIC config rides in the measured bundle (manifest configBase64), so it is
+//             part of the AppID; a front built for local runs (ISOLATION_LOCAL_RUN=1, -tags localrun) hands it to
+//             the app as ENCLAVE_CONFIG. No relay, no owner bootstrap.
+//   volumes   --volume NAME[=DIR]: a dm-verity model volume (metal/volumes.mjs build) attached read-only; its root
+//             is pinned in the image's measured table and the guest verifies every block it reads.
+//   runtime   --nn-runtime DIR: a wasmtime with wasi-nn and the ggml CPU backend, proved by
+//             isolation/m4/probe-nn-ggml.sh before it goes into the image. Inference runs on the guest's CPUs.
+// All three change the launch measurement (and the config changes the AppID); the command prints what to expect.
+//
 // Backends. `snp` is the only one built: a Linux host with SEV-SNP enabled. Windows has the same shape in
 // windows/vbslike (one Hyper-V partition per app) and is not wired to this command yet. A Linux host without SNP
 // has no attestable backend an ordinary machine can run (the Linux Shield host needs its own measured boot), so
 // this refuses there instead of quietly starting a plain KVM guest: PRODUCT.md, "There is no plain tier".
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,7 +84,7 @@ function buildTools(root, log) {
 }
 
 // app -> a contract bundle in W. `input` is a .bundle, a .wasm component, or a cargo crate directory.
-function toBundle({ root, tools, input, W, name, mem, vcpus, log }) {
+function toBundle({ root, tools, input, W, name, mem, vcpus, configFile, log }) {
   const src = path.resolve(input);
   if (!fs.existsSync(src)) throw new Error(`no such app: ${input}`);
   const out = path.join(W, 'app.bundle');
@@ -88,10 +99,12 @@ function toBundle({ root, tools, input, W, name, mem, vcpus, log }) {
     if (found.length !== 1) throw new Error(`expected one .wasm in ${dir}, found ${found.length}`);
     wasm = path.join(dir, found[0]);
   } else if (src.endsWith('.bundle')) {
+    if (configFile) throw new Error('a ready-made bundle already fixes its config: give the .wasm (or crate) with --config/--volume instead');
     fs.copyFileSync(src, out);
     return out;
   }
-  must(root, [tools.bundle, 'build', '-label', name, '-cpu', '100', '-mem', String(mem), '-vcpus', String(vcpus), wasm, out], 'building the app bundle');
+  must(root, [tools.bundle, 'build', '-label', name, '-cpu', String(100 * vcpus), '-mem', String(mem), '-vcpus', String(vcpus),
+    ...(configFile ? ['-config', configFile] : []), wasm, out], 'building the app bundle');
   return out;
 }
 
@@ -132,9 +145,57 @@ async function collateral({ root, origin, measurement, appId, W, log }) {
     minTcb: JSON.parse(fs.readFileSync(path.join(dir, 'min-tcb.json'), 'utf8')) };
 }
 
+// ---- model volumes ---------------------------------------------------------------------------------------------------
+export const volumeStore = () => process.env.METAL_VOLUME_STORE || '/vm/enclave-volumes';
+
+// "NAME" (looked up in the store) or "NAME=DIR" -> { name, dir }
+export function parseVolumes(spec, store = volumeStore()) {
+  return String(spec || '').split(',').map((v) => v.trim()).filter(Boolean).map((v) => {
+    const at = v.indexOf('='), name = at < 0 ? v : v.slice(0, at), dir = path.resolve(at < 0 ? path.join(store, v) : v.slice(at + 1));
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) throw new Error(`"${name}" is not a model volume name`);
+    return { name, dir };
+  });
+}
+
+// One measured table line per volume: the verity root plus the distribution pin, which covers the image bytes. The
+// same manifest sdk/storage/model-volumes.mjs buildDistribution produces, hashed in place (it also writes a copy of
+// every chunk, which a 35 GB model does not need here). Cached by path, size and mtime.
+async function volumeRow(root, vol, log) {
+  const MV = await import(path.join(root, 'sdk', 'storage', 'model-volumes.mjs'));
+  let meta;
+  try { meta = JSON.parse(fs.readFileSync(path.join(vol.dir, 'volume.json'), 'utf8')); }
+  catch { throw new Error(`${vol.dir} is not a model volume (no volume.json): build one with \`node metal/volumes.mjs build ${vol.name} --src <model dir>\``); }
+  if (meta.name !== vol.name) throw new Error(`${vol.dir} holds the volume "${meta.name}", not "${vol.name}"`);
+  const img = path.join(vol.dir, meta.image || 'volume.img'), st = fs.statSync(img);
+  if (st.size !== meta.imageBytes) throw new Error(`${img} is not the size volume.json states`);
+  const cacheDir = path.join(cacheRoot(), 'volumes'); fs.mkdirSync(cacheDir, { recursive: true });
+  const key = createHash('sha256').update(`${fs.realpathSync(img)}\0${st.size}\0${st.mtimeMs}\0${meta.verity.root}`).digest('hex');
+  const cached = path.join(cacheDir, key + '.json');
+  let hashed = null; try { hashed = JSON.parse(fs.readFileSync(cached, 'utf8')); } catch { /* not hashed yet */ }
+  if (!hashed) {
+    log(`hashing the ${vol.name} volume (${(st.size / 2 ** 30).toFixed(1)} GiB; once, cached afterwards)`);
+    const whole = createHash('sha256'), chunks = [], fd = fs.openSync(img, 'r');
+    try {
+      for (let off = 0; off < st.size; off += MV.CHUNK_BYTES) {
+        const n = Math.min(MV.CHUNK_BYTES, st.size - off), buf = Buffer.allocUnsafe(n);
+        let got = 0; while (got < n) { const r = fs.readSync(fd, buf, got, n - got, off + got); if (!r) throw new Error('short read'); got += r; }
+        whole.update(buf); chunks.push({ sha256: createHash('sha256').update(buf).digest('hex'), size: n });
+      }
+    } finally { fs.closeSync(fd); }
+    hashed = { imageSha256: whole.digest('hex'), chunks };
+    fs.writeFileSync(cached, JSON.stringify(hashed));
+  }
+  const { preload, graph } = MV.preloadOf(meta), v = meta.verity;
+  const manifest = { format: MV.DIST_FORMAT, name: meta.name, verity: { alg: v.alg, root: v.root, salt: v.salt, dataBlockSize: v.dataBlockSize,
+    hashBlockSize: v.hashBlockSize, dataBlocks: v.dataBlocks, hashStartBlock: v.hashStartBlock }, imageBytes: st.size,
+    imageSha256: hashed.imageSha256, chunkBytes: MV.CHUNK_BYTES, chunks: hashed.chunks, preload, graph };
+  const { pin } = MV.encodeManifest(manifest);
+  return { row: { pin, manifest }, img, root: v.root, bytes: meta.bytes || st.size, MV };
+}
+
 // Start one app in its own guest. Returns its record once the guest is serving and the forwarder is up; nothing is
 // trusted yet (attach() does that).
-export async function start({ root, input, name, mem = 512, vcpus = 1, log = () => {} }) {
+export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, log = () => {} }) {
   if (!NAME_RE.test(name)) throw new Error('a name is 1-31 characters of a-z, 0-9 and "-", starting with a letter or digit');
   const be = detectBackend();
   if (!be.backend) throw new Error(`cannot run a confidential guest here: ${be.why}`);
@@ -144,26 +205,73 @@ export async function start({ root, input, name, mem = 512, vcpus = 1, log = () 
   const W = path.join(stateRoot(), name);
   fs.rmSync(W, { recursive: true, force: true }); fs.mkdirSync(W, { recursive: true });
   const tools = buildTools(root, log);
-  const bundle = toBundle({ root, tools, input, W, name, mem, vcpus, log });
+  // config + volumes: the config names its volumes (wasm_manager's "volumes" list), so --volume adds to that list
+  let cfg = null;
+  if (config) {
+    try { cfg = JSON.parse(fs.readFileSync(config, 'utf8')); } catch (e) { throw new Error(`--config ${config}: ${e.message}`); }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('--config holds a JSON object');
+  }
+  const buildEnv = {};
+  let volLines = '', modelBytes = 0;
+  if (volumes.length) {
+    if (!nnRuntime) throw new Error('a model volume needs a runtime with the model engine: --nn-runtime DIR (wasmtime, ld-linux-x86-64.so.2, its libraries, backends/libggml-cpu.so)');
+    cfg = cfg || {};
+    cfg.volumes = [...new Set([...(Array.isArray(cfg.volumes) ? cfg.volumes : []), ...volumes.map((v) => v.name)])];
+    const rows = [];
+    for (const v of volumes) {
+      const r = await volumeRow(root, v, log);
+      rows.push(r); modelBytes += r.bytes;
+      volLines += `mv${r.root.slice(0, 18)} ${r.img}\n`;
+    }
+    fs.writeFileSync(path.join(W, 'model-volumes.table'), rows[0].MV.tableText(rows.map((r) => r.row)));
+    buildEnv.MODEL_VOLUME_TABLE = path.join(W, 'model-volumes.table');
+  }
+  if (nnRuntime) {
+    const dir = path.resolve(nnRuntime);
+    log('checking the model runtime (a real ggml preload on the CPU backend)');
+    if (sh(root, ['sh', 'isolation/m4/probe-nn-ggml.sh', dir]).status !== 0)
+      throw new Error(`${dir} did not pass isolation/m4/probe-nn-ggml.sh: it needs wasmtime with wasi-nn, ld-linux-x86-64.so.2, the engine libraries and backends/libggml-cpu.so`);
+    buildEnv.NN_RUNTIME_DIR = dir;
+  }
+  let configFile = null;
+  if (cfg) {
+    configFile = path.join(W, 'config.json');
+    fs.writeFileSync(configFile, JSON.stringify(cfg));
+    buildEnv.ISOLATION_LOCAL_RUN = '1';   // the front that hands a no-deployment guest its bundle's config
+  }
+  // A model is preloaded only when the RAM the guest SEES, less 256 MiB, covers its weights (modelvol.h), and the
+  // guest sees about 5% less than it is given (measured: 2048 -> 1823 MiB, 35584 -> 33833 MiB); the image and the
+  // runtime sit in RAM too. Short of that the volume is mounted but the engine has no graph, and the first request
+  // fails. So: 7% over the volume's bytes plus 1 GiB, rounded up to 256 MiB.
+  const need = modelBytes ? Math.ceil((modelBytes * 1.07 + 1024 * 2 ** 20) / (256 * 2 ** 20)) * 256 : 512;
+  if (mem == null) mem = need;
+  else if (modelBytes && mem < need) throw new Error(`--mem ${mem} is too small for ${(modelBytes / 2 ** 30).toFixed(1)} GiB of model: give at least ${need}`);
+  const bundle = toBundle({ root, tools, input, W, name, mem, vcpus, configFile, log });
   const appId = must(root, [tools.bundle, 'id', bundle], 'reading the AppID').trim();
   log('building the measured guest image');
   const img = path.join(W, 'app.cpio.gz');
-  const built = must(root, ['sh', 'isolation/m4/build-app-guest.sh', bundle, img, String(vcpus)], 'building the guest image');
+  const built = must(root, ['sh', 'isolation/m4/build-app-guest.sh', bundle, img, String(vcpus)], 'building the guest image', { env: buildEnv });
+  if (volLines) fs.writeFileSync(`${img}.volumes`, volLines);
   const measurement = /^predicted measurement: ([0-9a-f]{96})$/m.exec(built)?.[1];
   if (!measurement) throw new Error(`the image build printed no measurement:\n${built}`);
   const tag = `er-${name}`;
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
-  const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), '100'], 'starting the guest');
+  const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
   fs.writeFileSync(path.join(W, `${tag}.host`), host);
   const unit = / unit=(\S+)/.exec(host)?.[1], cid = Number(/ cid=(\d+)/.exec(host)?.[1]);
   if (!unit || !cid) throw new Error(`the launcher printed no unit/cid:\n${host}`);
-  const meta = { name, backend: be.backend, tag, unit, cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString() };
+  const meta = { name, backend: be.backend, tag, unit, cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString(),
+    volumes: volumes.map((v) => v.name), config: !!cfg };
   fs.writeFileSync(path.join(W, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
   const serial = path.join(W, `${tag}.serial`);
-  if (!await waitFor(serial, /DOM serving vsock=443/, 90000, () => unitActive(unit))) {
+  if (!await waitFor(serial, /DOM serving vsock=443/, volumes.length ? 900000 : 90000, () => unitActive(unit))) {
     const tail = (() => { try { return fs.readFileSync(serial, 'latin1').trim().split('\n').slice(-15).join('\n'); } catch { return '(no console output)'; } })();
     stop(name);
     throw new Error(`the guest did not come up:\n${tail}`);
+  }
+  if (volumes.length) {
+    const short = /DOM model volume (\S+): [^\n]*mounted only/.exec(fs.readFileSync(serial, 'latin1'));
+    if (short) { stop(name); throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): ${short[0].replace(/^DOM /, '')}. Give more --mem`); }
   }
   const fwdUnit = `enclave-run-${name}-fwd`, fwdLog = path.join(W, 'fwd.log');
   spawnSync('systemctl', ['--user', 'stop', fwdUnit]);

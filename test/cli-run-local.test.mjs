@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { detectBackend, list, stop, start } from '../cli/run-local.mjs';
+import { detectBackend, list, stop, start, parseVolumes } from '../cli/run-local.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'enclave.mjs');
 const sevFile = (v) => (p) => { if (p === '/sys/module/kvm_amd/parameters/sev_snp') { if (v == null) throw new Error('ENOENT'); return v; } throw new Error('unexpected ' + p); };
@@ -56,4 +56,12 @@ test('run without an app prints usage and exits non-zero, offline', () => {
   const r = spawnSync(process.execPath, [CLI, 'run'], { encoding: 'utf8', env: { ...process.env, ENCLAVE_ADDRESS_BOOK: '' } });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /usage: enclave run/);
+});
+
+test('--volume takes names from the store, NAME=DIR, and refuses a bad name', () => {
+  assert.deepEqual(parseVolumes('a-model,b.gguf=/tmp/x', '/store'), [{ name: 'a-model', dir: '/store/a-model' }, { name: 'b.gguf', dir: '/tmp/x' }]);
+  assert.deepEqual(parseVolumes('', '/store'), []);
+  assert.deepEqual(parseVolumes(undefined, '/store'), []);
+  assert.throws(() => parseVolumes('../etc', '/store'), /not a model volume name/);
+  assert.throws(() => parseVolumes('Bad Name', '/store'), /not a model volume name/);
 });

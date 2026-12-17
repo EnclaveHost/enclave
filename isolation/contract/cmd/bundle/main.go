@@ -1,11 +1,12 @@
 // bundle: build or inspect a contract bundle on any host.
 //
-//	bundle build -label A [-world wasi:http] [-kind wasm-component] [-cpu 100] [-mem 256] [-vcpus 1] <artifact> <out.bundle>
+//	bundle build -label A [-world wasi:http] [-kind wasm-component] [-cpu 100] [-mem 256] [-vcpus 1] [-config app.json] <artifact> <out.bundle>
 //	bundle id <file>          the app ID of a bundle or a bare artifact (sha256 of all its bytes)
 //	bundle show <bundle>      the manifest and artifact hash
 package main
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -33,6 +34,7 @@ func main() {
 		vcpus := fs.Int("vcpus", 1, "vcpus")
 		model := fs.String("inference-model", "", "measured Enclave Shield model")
 		gpuMilli := fs.Int("gpu-milli", 0, "GPU reservation in thousandths")
+		configFile := fs.String("config", "", "public app configuration (a JSON object) to carry in the measured bundle")
 		fs.Parse(os.Args[2:])
 		if fs.NArg() != 2 {
 			fmt.Fprintln(os.Stderr, "build needs <artifact> <out>")
@@ -50,9 +52,22 @@ func main() {
 			inf = &contract.Inference{Model: *model, GPUMilli: *gpuMilli}
 			die(inf.Validate())
 		}
-		b, err := contract.Build(contract.Manifest{ABI: contract.ABI, Label: *label, World: *world, HTTP: *httpPort, Ports: pp,
+		configB64 := ""
+		if *configFile != "" {
+			raw, err := os.ReadFile(*configFile)
+			die(err)
+			configB64 = base64.StdEncoding.EncodeToString(raw)
+		}
+		b, err := contract.Build(contract.Manifest{ABI: contract.ABI, Label: *label, World: *world, HTTP: *httpPort, Ports: pp, ConfigBase64: configB64,
 			Inference: inf, Artifact: contract.Artifact{Kind: *kind}, Policy: contract.Policy{CPUPercent: *cpu, MemMiB: *mem, Vcpus: *vcpus}}, art)
 		die(err)
+		if configB64 != "" {
+			// the same reading a guest gives it: a config the contract would refuse must not make a bundle
+			m, _, err := contract.Parse(b)
+			die(err)
+			_, err = m.AppConfig()
+			die(err)
+		}
 		die(os.WriteFile(fs.Arg(1), b, 0o644))
 		id := contract.AppID(b)
 		fmt.Printf("%s %d bytes app_id=%s\n", fs.Arg(1), len(b), hex.EncodeToString(id[:]))

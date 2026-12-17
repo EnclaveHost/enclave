@@ -4634,6 +4634,10 @@ run locally
                              and serves it on a pinned http://127.0.0.1 URL. <app> is a wasm
                              component, a bundle, or a cargo crate. No chain, no account.
          [--mem MiB] [--vcpus N] [--listen PORT] [-d|--detach] [--keep] [--repo PATH]
+         [--config app.json]            the app's public config, carried in the measured bundle
+         [--volume NAME[=DIR],…]        dm-verity model volumes (default store /vm/enclave-volumes),
+                                        verified block by block in the guest; needs --nn-runtime DIR
+                                        (a wasmtime with wasi-nn and the ggml CPU backend)
   ps                         local guests
   local stop|logs|connect <name>   stop one, read its console, or re-attach a verified URL
 
@@ -5504,10 +5508,11 @@ async function cmdStatusIndependent(rest) {
 // its AppID and the chip's signature - `unbound`, because no deployment exists for HOST_DATA to name.
 async function cmdLocal(rest) {
   const sub = rest[0] && !rest[0].startsWith("-") && ["run", "ps", "ls", "stop", "logs", "connect"].includes(rest[0]) ? rest.shift() : "run";
-  const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen"] });
+  const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen", "--config", "--volume", "--nn-runtime", "--volume-store"] });
   const L = await import("./run-local.mjs");
   const log = (s) => stderr.write(s + "\n");
   const usage = "usage: enclave run <app.wasm|app.bundle|crate dir> [--name N] [--mem MiB] [--vcpus N] [--listen [127.x.y.z:]PORT] [-d|--detach] [--keep] [--repo PATH]\n"
+    + "                   [--config app.json] [--volume NAME[=DIR][,…]] [--nn-runtime DIR] [--volume-store DIR]\n"
     + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …]";
   const listen = () => {
     const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
@@ -5564,7 +5569,11 @@ async function cmdLocal(rest) {
   })();
   const name = f.name || path.basename(path.resolve(input)).replace(/\.(wasm|bundle)$/, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 31) || "app";
   const num = (v, d, lo, hi, what) => { if (v == null) return d; const n = Number(v); if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`${what} is an integer ${lo}-${hi}`); return n; };
-  const meta = await L.start({ root, input, name, mem: num(f.mem, 512, 128, 262144, "--mem"), vcpus: num(f.vcpus, 1, 1, 64, "--vcpus"), log });
+  const nnDefault = path.join(env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "enclave", "run", "nnrt");
+  const volumes = L.parseVolumes(f.volume, f["volume-store"] || undefined);
+  const meta = await L.start({ root, input, name, mem: num(f.mem, null, 128, 262144, "--mem"), vcpus: num(f.vcpus, 1, 1, 64, "--vcpus"),
+    config: f.config ? path.resolve(f.config) : null, volumes,
+    nnRuntime: f["nn-runtime"] || env.ENCLAVE_NN_RUNTIME || (volumes.length && fs.existsSync(nnDefault) ? nnDefault : null), log });
   if (f.detach || f.d) {
     if (opt.json) return jout(meta);
     kv([["name", meta.name], ["guest", `${meta.backend.toUpperCase()}, unit ${meta.unit}`], ["app id", meta.appId], ["measurement", meta.measurement], ["origin", `${meta.origin}  (unverified until connected)`]]);
