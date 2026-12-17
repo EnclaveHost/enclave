@@ -749,3 +749,24 @@ The CPU expert kernel (`ggml_compute_forward_mul_mat_id`) already groups a step'
 expert and passes over each chosen expert's weights once, so there is no traffic to save
 by regrouping; raw read bandwidth here is 108 - 118 GB/s at 12 - 16 threads (86 at 8) and
 the experts of a 4-row step read about 75 GB/s.
+
+### 64 rows a step: about 90 rows/s in aggregate, reproduced (2026-12-17)
+
+`bench-batch`, Qwen4-35B-A3B Q4_K_M, experts in the enclave (repacked), 12 compute threads,
+8 refill threads, pad bank on NVMe filled in a 100 s idle and no minting during the steps
+(`SHIELDED_PAD_SPILL_BUSY_THREADS=0`), `SHIELDED_POOL_DEPTH=128`, shm ring, scratch worker
+with 6 GB on a V100 that also holds the app's unmasked server. Five timed steps of 64 rows:
+
+| run | step (median) | rows/s | missed pads |
+|---|---|---|---|
+| 1 (earlier) | 723.1 ms | 88.5 | 0 |
+| 2 | 713.4 ms | 89.7 | 0 |
+| 3 | 701.8 ms | 91.2 | 0 |
+| 4 | 708.4 ms | 90.3 | 0 |
+
+This is total throughput over the 64 rows of a step (64 concurrent streams, or wide verify
+passes), about 11 ms a row; each stream advances one token every 0.7 s, 1.4 tok/s. It is
+not a single-stream figure: that is 27 - 38 tok/s. At 32 rows a step the same setup gave
+59 - 69 rows/s in four runs and 89.2 once, so 32 rows is not a reliable 80. It lasts as
+long as the bank does (a 35B row takes about 1.7 GMAC of pad; the bank refills at about
+89 GMAC/s on 7 threads when idle).
