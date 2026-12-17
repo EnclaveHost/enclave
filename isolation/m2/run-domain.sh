@@ -163,6 +163,17 @@ start)
         -device "virtio-blk-pci,drive=$serial,serial=$serial"
     done < "$img.volumes"
   fi
+  # `enclave run --shield` (a local-run image): ONE masked-data ring to the worker this guest alone uses, named by a
+  # sidecar the CLI writes. Host-side only, like the worker itself: the guest finds the device by its PCI slot and
+  # the engine falls back to its socket route without it. Never combined with a production Shield image.
+  if [ -f "$img.shield-ring" ]; then
+    [ ! -f "$img.shield" ] || { echo "a Shield release image has its own rings" >&2; exit 2; }
+    ring=$(cat "$img.shield-ring")
+    case "$ring" in /*) ;; *) echo "the Shield ring path must be absolute" >&2; exit 2 ;; esac
+    case "$ring" in *,*) echo "commas are forbidden in QEMU asset paths" >&2; exit 2 ;; esac
+    [ -f "$ring" ] && [ ! -L "$ring" ] && [ "$(stat -c %s "$ring")" = 67108864 ] || { echo "bad Shield ring" >&2; exit 2; }
+    set -- "$@" -object "memory-backend-file,id=sh0,mem-path=$ring,size=64M,share=on" -device "ivshmem-plain,memdev=sh0,addr=5"
+  fi
   unit="m2-$tag-$$"
   t0=$(date +%s%3N)
   # CPU domains have only the console and vsock. Shield additionally maps two

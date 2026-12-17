@@ -57,6 +57,23 @@ fi
 (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build $tags -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/front" ./front)
 mkdir -p "$t/proc" "$t/sys" "$t/dev" "$t/tmp"
 "$here/runtime-set.sh" compose "$t/rt"
+# `enclave run --shield` (local-run images only): the Shield backend, the model's calibration and a one-route broker.
+# SHIELD_LOCAL_BACKEND = libggml-shielded.so, SHIELD_LOCAL_CALIB = <volume>.calib, SHIELD_LOCAL_SPEC = the line init
+# reads from /rt/shield-local ("port reserveBytes vramBytes calibName threads refillThreads"). All of it is measured.
+# The production broker and the Shield release template are untouched; a CPU runtime set still carries no backend.
+if [ -n "${SHIELD_LOCAL_BACKEND:-}" ]; then
+  [ "${ISOLATION_LOCAL_RUN:-}" = 1 ] || { echo "app-image-template.sh: the local Shield backend is for local-run images only" >&2; exit 2; }
+  [ -f "$t/rt/nn-ggml.enabled" ] || { echo "app-image-template.sh: the local Shield backend needs the model runtime (NN_RUNTIME_DIR)" >&2; exit 2; }
+  [ -r "$SHIELD_LOCAL_BACKEND" ] && [ -r "${SHIELD_LOCAL_CALIB:-}" ] || { echo "app-image-template.sh: SHIELD_LOCAL_BACKEND / SHIELD_LOCAL_CALIB unreadable" >&2; exit 2; }
+  printf '%s\n' "${SHIELD_LOCAL_SPEC:-}" | grep -qE '^[0-9]{4,5} [0-9]+ [0-9]+ [a-z0-9][a-z0-9._-]{0,63} [0-9]{1,2} [0-9]{1,2}$' || {
+    echo "app-image-template.sh: SHIELD_LOCAL_SPEC is 'port reserveBytes vramBytes calibName threads refillThreads'" >&2; exit 2; }
+  mkdir -p "$t/rt/backends" "$t/rt/calib"
+  cp "$SHIELD_LOCAL_BACKEND" "$t/rt/backends/libggml-shielded.so"
+  cp "$SHIELD_LOCAL_CALIB" "$t/rt/calib/$(printf '%s' "$SHIELD_LOCAL_SPEC" | cut -d' ' -f4).calib"
+  printf '%s\n' "$SHIELD_LOCAL_SPEC" > "$t/rt/shield-local"
+  (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/shieldbroker" ./shieldbroker-local)
+  echo "app-image-template.sh: local Shield backend and one-route broker added: not a production image" >&2
+fi
 # Capability is part of the pinned release, checked by the predictor before
 # admitting a V3 port bundle to this front. Older releases carry no marker.
 printf '1\n' > "$t/rt/protected-ports.enabled"

@@ -280,6 +280,36 @@ static int shield_memory_group;
 #include "shield-config.h"
 static char shield_model[64], shield_graph[128], shield_models_env[96], shield_preloads_env[96], shield_calib[128];
 static char shield_workers[512], shield_vram_env[80];
+/* `enclave run --shield`: a LOCAL-RUN image (no /app.shield, a model volume, /rt/shield-local) keeps the model on the
+ * guest's CPUs behind the shielded ggml backend and sends its dense products, under one-time pads, to the worker the
+ * measured line names. /rt/shield-local: "port reserveBytes vramBytes calibName threads refillThreads". */
+static int shield_local, shield_local_ring;
+static unsigned shield_local_port;
+static char sl_port[40], sl_calib[160], sl_reserve[64], sl_vram[64], sl_threads[40], sl_tbatch[48], sl_refill[48], sl_omp[40];
+static int shield_local_read(void) {
+    char line[256] = "", calib[80] = "";
+    unsigned long long reserve = 0, vram = 0;
+    unsigned port = 0, threads = 0, refill = 0;
+    int fd = open("/rt/shield-local", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, line, sizeof line - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    if (sscanf(line, "%u %llu %llu %79s %u %u", &port, &reserve, &vram, calib, &threads, &refill) != 6) return 0;
+    if (port < 1024 || port > 65535 || port == 9501 || port == 9502 || !reserve || !vram || threads < 1 || threads > 64 || refill < 1 || refill > 64) return 0;
+    for (const char *c = calib; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '.' || *c == '_' || *c == '-')) return 0;
+    shield_local_port = port;
+    snprintf(sl_port, sizeof sl_port, "SHIELDED_PORT=%u", port);
+    snprintf(sl_calib, sizeof sl_calib, "SHIELDED_CALIB=/rt/calib/%s.calib", calib);
+    snprintf(sl_reserve, sizeof sl_reserve, "SHIELDED_RESERVE_BYTES=%llu", reserve);
+    snprintf(sl_vram, sizeof sl_vram, "ENCLAVE_VRAM_BYTES=%llu", vram);
+    snprintf(sl_threads, sizeof sl_threads, "ENCLAVE_GGML_N_THREADS=%u", threads);
+    snprintf(sl_tbatch, sizeof sl_tbatch, "ENCLAVE_GGML_N_THREADS_BATCH=%u", threads);
+    snprintf(sl_refill, sizeof sl_refill, "SHIELDED_REFILL_THREADS=%u", refill);
+    snprintf(sl_omp, sizeof sl_omp, "OMP_NUM_THREADS=%u", threads);
+    return access(sl_calib + sizeof "SHIELDED_CALIB=" - 1, R_OK) == 0 && access("/rt/backends/libggml-shielded.so", R_OK) == 0 && access("/shieldbroker", X_OK) == 0;
+}
 /* The controller is private to this guest and remains root-owned. The
  * unprivileged application cannot raise its limit or move itself out. */
 static unsigned long long shield_available_ram(void) {
@@ -447,9 +477,9 @@ static int shield_mount_volume(void) {
     return 0;
 }
 
-static int shield_rings(void) {
+static int shield_rings_n(int cards) {
     if (mkdir("/dev/enclave-shielded-shm",0755) != 0) return -1;
-    for (int card=0; card<2; card++) {
+    for (int card=0; card<cards; card++) {
         char path[160], line[160]; unsigned vendor=0, device=0;
         snprintf(path,sizeof path,"/sys/bus/pci/devices/0000:00:0%d.0/vendor",5+card);
         FILE *f=fopen(path,"r"); if(!f) return -1; int n=fscanf(f,"%x",&vendor); fclose(f); if(n!=1 || vendor!=0x1af4) return -1;
@@ -467,6 +497,8 @@ static int shield_rings(void) {
     }
     return 0;
 }
+
+static int shield_rings(void) { return shield_rings_n(2); }
 
 #define SPAWN_QUIET 1
 #define SPAWN_DROP 2
@@ -927,6 +959,30 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             envp[ei++] = shield_large ? "OMP_NUM_THREADS=6" : "OMP_NUM_THREADS=2";
             envp[ei++] = shield_models_env;
             envp[ei++] = shield_preloads_env;
+        } else if (shield_local && drop) {
+            /* the volume's model on the guest CPUs, its dense products masked to the local worker (mv_env adds the
+             * model names, the preloads, the CPU backend directory and N_GPU_LAYERS=0) */
+            envp[ei++] = "GGML_BACKEND_PATH=/rt/backends/libggml-shielded.so";
+            envp[ei++] = "SHIELDED_HOST=unix:/run/enclave-shield/gpu0";
+            envp[ei++] = sl_port;
+            envp[ei++] = "SHIELDED_VSOCK_PORT=0";
+            envp[ei++] = sl_calib;
+            envp[ei++] = sl_reserve;
+            envp[ei++] = sl_vram;
+            envp[ei++] = "ENCLAVE_GGML_EXTRA_BUFTS=0";
+            envp[ei++] = sl_threads;
+            envp[ei++] = sl_tbatch;
+            envp[ei++] = sl_refill;
+            envp[ei++] = sl_omp;
+            envp[ei++] = "SHIELDED_MAX_M=64";
+            envp[ei++] = "SHIELDED_SPLIT_COLS=1";
+            envp[ei++] = "SHIELDED_OVERLAP_VERIFY=1";
+            envp[ei++] = "SHIELDED_WEIGHT_BUDGET_FRAC=0.95";
+            if (shield_local_ring) {
+                envp[ei++] = "SHIELDED_SHM=/dev/enclave-shielded-shm/card-0";
+                envp[ei++] = "SHIELDED_SHM_BYTES=67108864";
+                envp[ei++] = "SHIELDED_SHM_RING=-1";
+            }
         }
         if (drop) ei = enc_env(envp, ei);   /* the app only: the plane's URL, its token, the volume names */
         if (drop) ei = mv_env(envp, ei);    /* the app only: ENCLAVE_MODELS, preloads and the ggml CPU backend */
@@ -1033,6 +1089,7 @@ static int app_argv(char *const *base, char **app, const char *cfg_env) {
             app[k++] = "--env"; app[k++] = "ENCLAVE_ENC_API";
             app[k++] = "--env"; app[k++] = "ENCLAVE_ENC_TOKEN";
         }
+        if (shield_local && strcmp(base[i], "/app.wasm") == 0) { app[k++]="--env"; app[k++]="ENCLAVE_VRAM_BYTES"; }
         if (shield_on && strcmp(base[i], "/app.wasm") == 0) {
             app[k++]="-S"; app[k++]="nn";
             if (shield_load_allowed) { app[k++]="-S"; app[k++]=shield_graph; }
@@ -1284,6 +1341,20 @@ int main(void) {
         struct sysinfo msi;
         mv_preloads(sysinfo(&msi) == 0 ? (unsigned long long)msi.totalram * msi.mem_unit : 0);
     }
+    if (!shield_on && mv_n && shield_local_read()) {
+        char *av[] = {"/shieldbroker", NULL};
+        shield_pid = spawn(av, NULL, -1, 0);
+        for (int i = 0; access("/run/enclave-shield/gpu0", F_OK) != 0; i++) {
+            if (i > 1000 || shield_pid < 0) { printf("DOM ERROR Shield broker not ready\n"); fflush(stdout); reboot(RB_POWER_OFF); _exit(1); }
+            usleep(10000);
+        }
+        shield_local = 1;
+        /* the ring is the host's to give (availability, like the worker): masked data only ever crosses it, and
+         * without one the engine uses the broker's socket route */
+        shield_local_ring = shield_rings_n(1) == 0;
+        printf("DOM Shield (local run): the model's dense products go to the worker on host vsock port %u under one-time pads; replies are verified here\n", shield_local_port);
+        printf("DOM Shield (local run): masked-data ring %s\n", shield_local_ring ? "mapped" : "absent, using the socket route");
+    }
     if (shield_spill_ok) {
         /* the same reading spawn() applies to the app's engine (see shieldPadBusyMint there) */
         const int busy = shield_busy_mint(cfg_env ? cfg_env + sizeof "ENCLAVE_CONFIG=" - 1 : NULL);
@@ -1335,7 +1406,7 @@ int main(void) {
             printf("DOM app restarted without model after bounded load failure\n");
             continue;
         }
-        if (w == app_pid || w == front_pid || (shield_on && w == shield_pid)) {
+        if (w == app_pid || w == front_pid || ((shield_on || shield_local) && w == shield_pid)) {
             if (w == app_pid && !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) crash_tail_print();
             printf("DOM ERROR %s exited status=%d\n", w == app_pid ? "app" : "front",
                    WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));

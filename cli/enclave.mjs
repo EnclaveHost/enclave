@@ -4638,6 +4638,9 @@ run locally
          [--volume NAME[=DIR],…]        dm-verity model volumes (default store /vm/enclave-volumes),
                                         verified block by block in the guest; needs --nn-runtime DIR
                                         (a wasmtime with wasi-nn and the ggml CPU backend)
+         [--shield]                     Enclave Shield for that model: its dense matrix products go to
+                                        a worker on a host GPU under one-time pads, verified in the
+                                        guest ([--shield-gpu UUID] [--shield-vram-gb N] [--shield-port N])
   ps                         local guests
   local stop|logs|connect <name>   stop one, read its console, or re-attach a verified URL
 
@@ -5508,11 +5511,14 @@ async function cmdStatusIndependent(rest) {
 // its AppID and the chip's signature - `unbound`, because no deployment exists for HOST_DATA to name.
 async function cmdLocal(rest) {
   const sub = rest[0] && !rest[0].startsWith("-") && ["run", "ps", "ls", "stop", "logs", "connect"].includes(rest[0]) ? rest.shift() : "run";
-  const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen", "--config", "--volume", "--nn-runtime", "--volume-store"] });
+  const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f", "--shield"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen", "--config", "--volume", "--nn-runtime", "--volume-store",
+      "--shield-backend", "--shield-calib", "--shield-worker", "--shield-gpu", "--shield-vram-gb", "--shield-port", "--shield-threads", "--shield-refill"] });
+  if (rest.includes("--shield")) f.shield = true;
   const L = await import("./run-local.mjs");
   const log = (s) => stderr.write(s + "\n");
   const usage = "usage: enclave run <app.wasm|app.bundle|crate dir> [--name N] [--mem MiB] [--vcpus N] [--listen [127.x.y.z:]PORT] [-d|--detach] [--keep] [--repo PATH]\n"
     + "                   [--config app.json] [--volume NAME[=DIR][,…]] [--nn-runtime DIR] [--volume-store DIR]\n"
+    + "                   [--shield [--shield-gpu UUID] [--shield-vram-gb N] [--shield-port N] [--shield-backend SO] [--shield-calib FILE] [--shield-worker BIN]]\n"
     + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …]";
   const listen = () => {
     const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
@@ -5573,7 +5579,14 @@ async function cmdLocal(rest) {
   const volumes = L.parseVolumes(f.volume, f["volume-store"] || undefined);
   const meta = await L.start({ root, input, name, mem: num(f.mem, null, 128, 262144, "--mem"), vcpus: num(f.vcpus, 1, 1, 64, "--vcpus"),
     config: f.config ? path.resolve(f.config) : null, volumes,
-    nnRuntime: f["nn-runtime"] || env.ENCLAVE_NN_RUNTIME || (volumes.length && fs.existsSync(nnDefault) ? nnDefault : null), log });
+    nnRuntime: f["nn-runtime"] || env.ENCLAVE_NN_RUNTIME || (volumes.length && fs.existsSync(nnDefault) ? nnDefault : null),
+    shield: f.shield ? (() => {
+      const sd = path.join(path.dirname(nnDefault), "shield");   // ~/.cache/enclave/run/shield: backend, worker, calib/<volume>.calib
+      return { backend: f["shield-backend"] || path.join(sd, "libggml-shielded.so"), worker: f["shield-worker"] || path.join(sd, "shielded-worker"),
+        calib: f["shield-calib"] || path.join(sd, "calib", `${volumes[0]?.name}.calib`), gpu: f["shield-gpu"] || null,
+        vramGb: Number(f["shield-vram-gb"] || 6), port: num(f["shield-port"], 9713, 1024, 65535, "--shield-port"),
+        threads: num(f["shield-threads"], 0, 0, 64, "--shield-threads"), refill: num(f["shield-refill"], 0, 0, 64, "--shield-refill") };
+    })() : null, log });
   if (f.detach || f.d) {
     if (opt.json) return jout(meta);
     kv([["name", meta.name], ["guest", `${meta.backend.toUpperCase()}, unit ${meta.unit}`], ["app id", meta.appId], ["measurement", meta.measurement], ["origin", `${meta.origin}  (unverified until connected)`]]);

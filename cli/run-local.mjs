@@ -22,6 +22,11 @@
 //             is pinned in the image's measured table and the guest verifies every block it reads.
 //   runtime   --nn-runtime DIR: a wasmtime with wasi-nn and the ggml CPU backend, proved by
 //             isolation/m4/probe-nn-ggml.sh before it goes into the image. Inference runs on the guest's CPUs.
+//   shield    --shield: Enclave Shield for that model. The model still runs on the guest's CPUs, with the shielded
+//             ggml backend loaded; its dense matrix products go to an untrusted worker on a HOST GPU under one-time
+//             pads, and every reply is verified in the guest. The backend, the model's calibration and a one-route
+//             broker go into the measured image; the worker is started here on its own vsock port and is not part
+//             of the measurement (it only ever sees masked data).
 // All three change the launch measurement (and the config changes the AppID); the command prints what to expect.
 //
 // Backends. `snp` is the only one built: a Linux host with SEV-SNP enabled. Windows has the same shape in
@@ -195,7 +200,7 @@ async function volumeRow(root, vol, log) {
 
 // Start one app in its own guest. Returns its record once the guest is serving and the forwarder is up; nothing is
 // trusted yet (attach() does that).
-export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, log = () => {} }) {
+export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, shield = null, log = () => {} }) {
   if (!NAME_RE.test(name)) throw new Error('a name is 1-31 characters of a-z, 0-9 and "-", starting with a letter or digit');
   const be = detectBackend();
   if (!be.backend) throw new Error(`cannot run a confidential guest here: ${be.why}`);
@@ -233,6 +238,28 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       throw new Error(`${dir} did not pass isolation/m4/probe-nn-ggml.sh: it needs wasmtime with wasi-nn, ld-linux-x86-64.so.2, the engine libraries and backends/libggml-cpu.so`);
     buildEnv.NN_RUNTIME_DIR = dir;
   }
+  // Shield: the backend + calibration + broker into the image, and a worker on the host for this guest alone
+  let shieldUnit = null, shieldArgs = null;
+  if (shield) {
+    if (volumes.length !== 1) throw new Error('--shield masks one model: give exactly one --volume');
+    for (const [k, f] of [['backend', shield.backend], ['calibration', shield.calib], ['worker', shield.worker]])
+      if (!f || !fs.existsSync(f)) throw new Error(`--shield: no ${k} at ${f || '(unset)'}`);
+    const port = shield.port;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 9501 || port === 9502) throw new Error('--shield-port is 1024-65535 and never 9501/9502 (the production workers)');
+    const busy = sh(root, ['ss', '-lH', '--vsock']).stdout || '';
+    if (new RegExp(`:${port}\\b`).test(busy)) throw new Error(`vsock port ${port} is already in use on this host: choose another --shield-port`);
+    const threads = Math.max(1, Math.min(64, shield.threads || Math.ceil(vcpus / 2))), refill = Math.max(1, Math.min(64, shield.refill || Math.max(1, vcpus - threads - 1)));
+    const reserve = Math.floor(shield.vramGb * 0.9 * 2 ** 30), vram = modelBytes + 4 * 2 ** 30;
+    Object.assign(buildEnv, { SHIELD_LOCAL_BACKEND: path.resolve(shield.backend), SHIELD_LOCAL_CALIB: path.resolve(shield.calib),
+      SHIELD_LOCAL_SPEC: `${port} ${reserve} ${vram} ${volumes[0].name} ${threads} ${refill}` });
+    shieldUnit = `enclave-run-${name}-shield`;
+    shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
+      '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []),
+      path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), '--vsock-port', String(port), '--vram-gb', String(shield.vramGb),
+      '--shm', path.join(W, 'shield-ring')];
+    // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
+    fs.writeFileSync(path.join(W, 'shield-ring'), ''); fs.truncateSync(path.join(W, 'shield-ring'), 64 << 20);
+  }
   let configFile = null;
   if (cfg) {
     configFile = path.join(W, 'config.json');
@@ -244,24 +271,34 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   // runtime sit in RAM too. Short of that the volume is mounted but the engine has no graph, and the first request
   // fails. So: 7% over the volume's bytes plus 1 GiB, rounded up to 256 MiB.
   const need = modelBytes ? Math.ceil((modelBytes * 1.07 + 1024 * 2 ** 20) / (256 * 2 ** 20)) * 256 : 512;
-  if (mem == null) mem = need;
-  else if (modelBytes && mem < need) throw new Error(`--mem ${mem} is too small for ${(modelBytes / 2 ** 30).toFixed(1)} GiB of model: give at least ${need}`);
+  const needAll = need + (shield ? 6144 : 0);   // + the engine's encoded copy of the offloaded weights and its pad rings
+  if (mem == null) mem = needAll;
+  else if (modelBytes && mem < needAll) throw new Error(`--mem ${mem} is too small for this model${shield ? ' with Shield' : ''}: give at least ${needAll}`);
+  else if (false) throw new Error(`--mem ${mem} is too small for ${(modelBytes / 2 ** 30).toFixed(1)} GiB of model: give at least ${need}`);
   const bundle = toBundle({ root, tools, input, W, name, mem, vcpus, configFile, log });
   const appId = must(root, [tools.bundle, 'id', bundle], 'reading the AppID').trim();
   log('building the measured guest image');
   const img = path.join(W, 'app.cpio.gz');
   const built = must(root, ['sh', 'isolation/m4/build-app-guest.sh', bundle, img, String(vcpus)], 'building the guest image', { env: buildEnv });
   if (volLines) fs.writeFileSync(`${img}.volumes`, volLines);
+  if (shield) fs.writeFileSync(`${img}.shield-ring`, path.join(W, 'shield-ring') + '\n');
   const measurement = /^predicted measurement: ([0-9a-f]{96})$/m.exec(built)?.[1];
   if (!measurement) throw new Error(`the image build printed no measurement:\n${built}`);
   const tag = `er-${name}`;
+  if (shieldArgs) {
+    spawnSync('systemctl', ['--user', 'stop', shieldUnit]);
+    log(`starting the Shield worker (${shield.gpu || 'default GPU'}, ${shield.vramGb} GB, vsock port ${shield.port})`);
+    must(root, shieldArgs, 'starting the Shield worker');
+    await sleep(1500);
+    if (!unitActive(shieldUnit)) throw new Error(`the Shield worker did not stay up:\n${(() => { try { return fs.readFileSync(path.join(W, 'shield-worker.log'), 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })()}`);
+  }
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
   const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
   fs.writeFileSync(path.join(W, `${tag}.host`), host);
   const unit = / unit=(\S+)/.exec(host)?.[1], cid = Number(/ cid=(\d+)/.exec(host)?.[1]);
   if (!unit || !cid) throw new Error(`the launcher printed no unit/cid:\n${host}`);
   const meta = { name, backend: be.backend, tag, unit, cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString(),
-    volumes: volumes.map((v) => v.name), config: !!cfg };
+    volumes: volumes.map((v) => v.name), config: !!cfg, shieldUnit, shieldPort: shield ? shield.port : null };
   fs.writeFileSync(path.join(W, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
   const serial = path.join(W, `${tag}.serial`);
   if (!await waitFor(serial, /DOM serving vsock=443/, volumes.length ? 900000 : 90000, () => unitActive(unit))) {
@@ -273,6 +310,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     const short = /DOM model volume (\S+): [^\n]*mounted only/.exec(fs.readFileSync(serial, 'latin1'));
     if (short) { stop(name); throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): ${short[0].replace(/^DOM /, '')}. Give more --mem`); }
   }
+  if (shield && !/DOM Shield \(local run\)/.test(fs.readFileSync(serial, 'latin1'))) { stop(name); throw new Error('the guest came up without Shield: see `enclave local logs ' + name + '`'); }
   const fwdUnit = `enclave-run-${name}-fwd`, fwdLog = path.join(W, 'fwd.log');
   spawnSync('systemctl', ['--user', 'stop', fwdUnit]);
   must(root, ['systemd-run', '--user', `--unit=${fwdUnit}`, '--collect', '-q', '-p', `BindsTo=${unit}.service`, '-p', `StandardOutput=file:${fwdLog}`, '-p', `StandardError=file:${fwdLog}`,
@@ -302,6 +340,7 @@ export function stop(name) {
   const meta = readMeta(name);
   if (!meta) throw new Error(`no local guest named "${name}"`);
   if (meta.fwdUnit) spawnSync('systemctl', ['--user', 'stop', meta.fwdUnit]);
+  if (meta.shieldUnit) spawnSync('systemctl', ['--user', 'stop', meta.shieldUnit]);
   const was = unitActive(meta.unit);
   if (was) spawnSync('systemctl', ['--user', 'stop', meta.unit]);
   return { name, stopped: was };
