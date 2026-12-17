@@ -676,3 +676,49 @@ Why it stops near here, from the measurements above:
   under 10% here against 2.5x on an unmasked card.
 - 80 tok/s is 12.5 ms a token. With 2.9 tokens a step that is a 36 ms step: 13 ms of
   exchanges plus about 6 ms a row for everything else. Today a row is about 19 ms.
+
+### Production pad profile, step width, and the pair path (2026-12-17, later)
+
+The scratch runs above left the production guest's Shield profile (`isolation/m2/dominit.c`,
+`shield_large`) at defaults. With it (`SHIELDED_MAX_M=64 POOL_DEPTH=128 REFILL_BATCH=64
+REFILL_VECTOR_CRT=1 MASK_CHACHA16=1 REFILL_UNIT=32 REFILL_COST_PRIORITY=1 SPLIT_COLS=1`, the
+OpenMP affinity preload, compute on 8 pinned cores, refill on the rest), `shielded-run`,
+64 tokens, one V100:
+
+| model | decode |
+|---|---|
+| Qwen3.8-27B Q8_0 | 63.2, 67.3 ms/tok (15.8, 14.9 tok/s); was 73.7 - 124 |
+| Qwen4-35B-A3B Q4_K_M | 37.6 - 39.1 ms/tok (25.6 - 26.6 tok/s); unchanged |
+
+The 27B waits on the card for 37 of its 65 ms a token (26 GMAC a row in three planes on one
+V100); production runs it on two. The 35B's link is about 9 ms a token and the rest is CPU.
+
+`bench-batch` (now with `BENCH_IDLE_MS`, `BENCH_NO_REPACK`, `BENCH_NO_MMAP`, and continuing
+after the recorded tokens when a recurrent model refuses the rewind) gives the cost of an
+m-row step with pads minted first, 12 threads, experts in the enclave and repacked:
+
+| m | step (median) | rows/s |
+|---|---|---|
+| 1 | 31.5 ms | 31.8 |
+| 4 | 69.4 ms | 57.6 |
+| 8 | 117.7 ms | 68.0 |
+| 16 | 267 ms | 59.8 |
+| 32 | 443 ms | 72.3 |
+
+About 19 ms fixed and 12 - 13 ms a row. CPU by operation over such a run: experts 52.6%,
+other `MUL_MAT` 13.7% (the `*_shexp` and `ffn_gate_inp` products most of it),
+`GATED_DELTA_NET` 5.9%, `UNARY` 4.5%, `CPY` 3.9%, the hc pair 6.2%, `RMS_NORM` 2.5%.
+Without the repack (`ENCLAVE_GGML_EXTRA_BUFTS=0`, what the manager sets for a shielded
+tenant) a 4-row step is 88 ms, not 69; in the app with DFlash2 the repack made no visible
+difference (28.9 - 33.5 tok/s, and 29.5 - 35.7 with the production pad profile). Loading
+without mmap (anonymous memory, THP is `always` here) changes nothing: 70.3 ms either way.
+
+Pair path changes: `sh_link_gemm_paired` masks and checks its pairs across the field
+helpers (`SHIELDED_FIELD_THREADS`), the backend encodes and descales them the same way, and
+an exchange carries up to 256 pairs (worker `PAIR_MAX`, link `SH_PAIR_MAX`). Phase counters
+(`[shielded] paired:` under `SHIELDED_PROFILE=1`): at 4 rows an exchange is about 8 us of
+pad take, 12 us mask, 72 - 86 us wire, 18 us check; link 288 -> 167 us a node. The wire
+part is the upload: each pair carries its own 6 KB masked copy of the activation, because
+each expert has its own pad. With the pad bank filled first, 10 expert layers offloaded
+against none, 8 rows: 134.9 ms against 117.0 ms a step. Offloading experts loses at every
+width measured.

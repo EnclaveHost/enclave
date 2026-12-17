@@ -982,6 +982,7 @@ static int sh_required_cache_read(void *ctx, uint64_t, uint8_t *, size_t) {
     return -1;
 }
 
+extern "C" void sh_link_paired_profile(double *ms5, long *n3);
 static double g_mmid_ms = 0, g_mmid_link_ms = 0, g_mmid_fb_ms = 0; static long g_mmid_n = 0, g_mmid_fb = 0, g_mmid_batched = 0, g_mmid_pairs = 0;
 static struct sh_mmid_report { ~sh_mmid_report() { if (g_mmid_n && sh_env_int("SHIELDED_PROFILE", 0) == 1) fprintf(stderr, "[shielded] expert nodes: n=%ld total=%.1fms (%.1f us each) of which link=%.1fms\n", g_mmid_n, g_mmid_ms, 1000.0 * g_mmid_ms / g_mmid_n, g_mmid_link_ms); } } g_mmid_report;
 static bool sh_register(sh_state &s, const ggml_tensor *w, sh_source_prefetch *prefetch = nullptr,
@@ -2769,7 +2770,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         ggml_tensor *node = ggml_graph_node(cgraph, i);
         if (sh_is_meta(node)) continue;
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            struct sh_mmid_timer { double t0; sh_mmid_timer() : t0(sh_now_ms()) {} ~sh_mmid_timer() { g_mmid_ms += sh_now_ms() - t0; g_mmid_n++; if (g_mmid_n % 4000 == 0 && sh_env_int("SHIELDED_PROFILE", 0) == 1) fprintf(stderr, "[shielded] expert nodes: n=%ld total=%.1fms link=%.1fms batched=%ld pairs=%ld fallback=%ld fallback_ms=%.1f\n", g_mmid_n, g_mmid_ms, g_mmid_link_ms, g_mmid_batched, g_mmid_pairs, g_mmid_fb, g_mmid_fb_ms); } } mmid_timer;
+            struct sh_mmid_timer { double t0; sh_mmid_timer() : t0(sh_now_ms()) {} ~sh_mmid_timer() { g_mmid_ms += sh_now_ms() - t0; g_mmid_n++; if (g_mmid_n % 1000 == 0 && sh_env_int("SHIELDED_PROFILE", 0) == 1) fprintf(stderr, "[shielded] expert nodes: n=%ld total=%.1fms link=%.1fms batched=%ld pairs=%ld fallback=%ld fallback_ms=%.1f\n", g_mmid_n, g_mmid_ms, g_mmid_link_ms, g_mmid_batched, g_mmid_pairs, g_mmid_fb, g_mmid_fb_ms); { double pm[5]; long pn[3]; sh_link_paired_profile(pm, pn); fprintf(stderr, "[shielded] paired: exchanges=%ld pairs=%ld missed=%ld | pads=%.1fms mask=%.1fms wire=%.1fms check=%.1fms socket_fallbacks=%.0f\n", pn[0], pn[1], pn[2], pm[0], pm[1], pm[2], pm[3], pm[4]); } } } mmid_timer;
             /* One exchange per SELECTED expert. b is encoded once per slot row
              * (nb1 rows, gathered from b[:, i % nb1, t]) and the group's token
              * rows are grouped by expert: expert e's rows are the (i, t) pairs
@@ -2825,7 +2826,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                     /* 1: one token, at most 8 distinct experts (the first paired form).
                      * 2: any step of up to SH_BATCH_PAIRS (expert, row) pairs, an expert
                      *    may repeat -- needs a worker with the per-pair kernel. */
-                    enum { SH_BATCH_PAIRS = 64 };
+                    enum { SH_BATCH_PAIRS = 256 };
                     if ((batch_mode == 1 && T == 1) || batch_mode == 2) {
                         std::vector<int> &sel = s.bp_sel; std::vector<int64_t> &pidx = s.bp_idx; sel.clear(); pidx.clear(); int nsel = 0; bool can = true;
                         for (int64_t e = 0; e < E && can; e++) {
@@ -2848,33 +2849,34 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                             xf.resize((size_t)nsel * K);
                             xg.resize((size_t)nsel * K);
                             std::vector<std::vector<int64_t>> xts((size_t)nsel);
-                            for (int j = 0; j < nsel; j++) {
-                                const int64_t idx = pidx[j];
-                                const int64_t it2 = idx / T, t = idx % T;
-                                const float *src = (const float *)((char *)b->data + (size_t)(nb1 > 1 ? it2 % nb1 : 0) * b->nb[1] + (size_t)t * b->nb[2]);
-                                float *xr = xf.data() + (size_t)j * K;
-                                int64_t *gr = xg.data() + (size_t)j * K;
-                                memcpy(xr, src, (size_t)K * sizeof(float));
-                                bool wide = false;
-                                if (!simd->encode_checked(xr, (size_t)K, ents[j]->act_scale, (float)SH_FV_X_LIMIT, gr)) {
-                                    if (ents[j]->encode_limit <= (float)SH_FV_X_LIMIT ||
-                                        !simd->encode_checked(xr, (size_t)K, ents[j]->act_scale, ents[j]->encode_limit, gr)) {
-                                        fprintf(stderr, "[shielded] %s: nonfinite or unsupported activation range; aborting the graph\n", base);
-                                        return GGML_STATUS_FAILED;
+                            /* The pairs are independent: encode them across the field helpers. */
+                            struct sh_pair_enc { const sh_simd *simd; const ggml_tensor *b; const int64_t *pidx; const sh_state::entry *const *ents;
+                                                 int64_t *xg; std::vector<int64_t> *xts; int64_t K, T, nb1; std::atomic<int> bad; }
+                                pe = { simd, b, pidx.data(), ents.data(), xg.data(), xts.data(), K, T, nb1, {0} };
+                            sh_par_for((int64_t)nsel, 1, [](void *ctx, int64_t lo, int64_t hi) {
+                                auto *e = (sh_pair_enc *)ctx;
+                                for (int64_t j = lo; j < hi; j++) {
+                                    const int64_t idx = e->pidx[j];
+                                    const int64_t it2 = idx / e->T, t = idx % e->T;
+                                    const float *src = (const float *)((char *)e->b->data + (size_t)(e->nb1 > 1 ? it2 % e->nb1 : 0) * e->b->nb[1] + (size_t)t * e->b->nb[2]);
+                                    int64_t *gr = e->xg + (size_t)j * e->K;
+                                    const sh_state::entry *en = e->ents[j];
+                                    bool wide = false;
+                                    /* src is read-only here and gr is a separate buffer, so no copy is needed */
+                                    if (!e->simd->encode_checked(src, (size_t)e->K, en->act_scale, (float)SH_FV_X_LIMIT, gr)) {
+                                        if (en->encode_limit <= (float)SH_FV_X_LIMIT ||
+                                            !e->simd->encode_checked(src, (size_t)e->K, en->act_scale, en->encode_limit, gr)) { e->bad.store(1); continue; }
+                                        wide = true;
                                     }
-                                    wide = true;
+                                    const size_t nout = en->site ? en->site->outliers.size() : 0;
+                                    e->xts[j].resize(nout);
+                                    for (size_t c = 0; c < nout; c++) { const int64_t k = en->site->outliers[c]; e->xts[j][c] = gr[k]; gr[k] = 0; }
+                                    if (wide && !e->simd->values_within(gr, (size_t)e->K, SH_FV_X_LIMIT)) e->bad.store(1);
                                 }
-                                const size_t nout = ents[j]->site ? ents[j]->site->outliers.size() : 0;
-                                xts[(size_t)j].resize(nout);
-                                for (size_t c = 0; c < nout; c++) {
-                                    const int64_t k = ents[j]->site->outliers[c];
-                                    xts[(size_t)j][c] = gr[k];
-                                    gr[k] = 0;
-                                }
-                                if (wide && !simd->values_within(gr, (size_t)K, SH_FV_X_LIMIT)) {
-                                    fprintf(stderr, "[shielded] %s: unsupported non-outlier activation range; aborting the graph\n", base);
-                                    return GGML_STATUS_FAILED;
-                                }
+                            }, &pe);
+                            if (pe.bad.load()) {
+                                fprintf(stderr, "[shielded] %s: nonfinite or unsupported activation range; aborting the graph\n", base);
+                                return GGML_STATUS_FAILED;
                             }
                             std::vector<int64_t> y((size_t)nsel * N);
                             /* A prefill batch has more pairs than one exchange carries: SH_BATCH_PAIRS at a time. */
@@ -2897,15 +2899,21 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
                                 static bool told_b = false;
                                 if (!told_b) { told_b = true; fprintf(stderr, "[shielded] %s: batched expert exchange failed (%s); using the per-expert path\n", base, sh_link_last_error(s.link)); }
                             } else {
-                                for (int j = 0; j < nsel; j++) {
-                                    int64_t *yr = y.data() + (size_t)j * N;
-                                    const size_t nout = xts[(size_t)j].size();
-                                    if (nout) simd->outlier_add(xts[(size_t)j].data(), ents[j]->out_cols.data(), (int)nout, N, yr);
-                                    const int64_t idx = pidx[j];
-                                    const int64_t i2 = idx / T, t = idx % T;
-                                    float *drow = (float *)((char *)node->data + (size_t)i2 * node->nb[1] + (size_t)t * node->nb[2]);
-                                    simd->descale(yr, ents[j]->inv.data(), (size_t)N, drow);
-                                }
+                                struct sh_pair_post { const sh_simd *simd; ggml_tensor *node; const int64_t *pidx; const sh_state::entry *const *ents;
+                                                      int64_t *y; std::vector<int64_t> *xts; int64_t N, T; }
+                                    pp = { simd, node, pidx.data(), ents.data(), y.data(), xts.data(), N, T };
+                                sh_par_for((int64_t)nsel, 1, [](void *ctx, int64_t lo, int64_t hi) {
+                                    auto *e = (sh_pair_post *)ctx;
+                                    for (int64_t j = lo; j < hi; j++) {
+                                        int64_t *yr = e->y + (size_t)j * e->N;
+                                        const size_t nout = e->xts[j].size();
+                                        if (nout) e->simd->outlier_add(e->xts[j].data(), e->ents[j]->out_cols.data(), (int)nout, e->N, yr);
+                                        const int64_t idx = e->pidx[j];
+                                        const int64_t i2 = idx / e->T, t = idx % e->T;
+                                        float *drow = (float *)((char *)e->node->data + (size_t)i2 * e->node->nb[1] + (size_t)t * e->node->nb[2]);
+                                        e->simd->descale(yr, e->ents[j]->inv.data(), (size_t)e->N, drow);
+                                    }
+                                }, &pp);
                                 s.offloaded_nodes += (uint64_t)nsel; s.exchanges += nex;
                                 s.macs += (uint64_t)nsel * (uint64_t)K * (uint64_t)N;
                                 batched_done = true; g_mmid_batched++; g_mmid_pairs += nsel;

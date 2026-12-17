@@ -2357,7 +2357,7 @@ struct Conn {
      * expert). One upload; one fused kernel per 8 pairs, each node reading its
      * OWN row (GemmTab::xo) and writing its one product row; one copy back. Not
      * captured: the node combination is different on every call. int32 reply. */
-    static const int PAIR_MAX = 64;
+    static const int PAIR_MAX = 256;
     void field_gemm_paired(const uint8_t *p, size_t n, uint32_t nn, uint32_t m, bool packed) {
         if (packed) VIOLATE("paired FIELD_GEMM is int32 only");
         if (nn < 1 || nn > (uint32_t)PAIR_MAX || m != nn) VIOLATE("paired FIELD_GEMM wants 1..%d pairs and m == n, got n=%u m=%u", PAIR_MAX, nn, m);

@@ -27,6 +27,8 @@
 #include <string>
 #include <vector>
 #include <dlfcn.h>
+#include <thread>
+#include <chrono>
 
 static int env_int(const char *k, int d) { const char *v = getenv(k); return v ? atoi(v) : d; }
 
@@ -58,6 +60,8 @@ int main(int argc, char **argv) {
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = env_int("N_GPU_LAYERS", 0);
+    if (env_int("BENCH_NO_REPACK", 0) == 1) mp.use_extra_bufts = false;
+    if (env_int("BENCH_NO_MMAP", 0) == 1) mp.load_mode = LLAMA_LOAD_MODE_NONE;   /* weights in anonymous memory, where huge pages can back them */   /* a repacked expert tensor cannot be offloaded */
     llama_model *model = llama_model_load_from_file(model_path, mp);
     if (!model) { fprintf(stderr, "model load failed\n"); return 2; }
     const llama_vocab *vocab = llama_model_get_vocab(model);
@@ -96,7 +100,9 @@ int main(int argc, char **argv) {
         }
     }
     /* 2. back to the prompt boundary; the m-wide steps start there */
-    llama_memory_seq_rm(llama_get_memory(ctx), 0, n, -1);
+    /* A recurrent (hybrid) model cannot drop a tail this long, so when the removal is refused the
+     * m-wide steps simply continue after the recorded tokens. */
+    const bool rewound = llama_memory_seq_rm(llama_get_memory(ctx), 0, n, -1);
 
     llama_batch batch = llama_batch_init(m, 0, 1);
     auto step = [&](int pos0, int idx) -> int {
@@ -112,9 +118,11 @@ int main(int argc, char **argv) {
     };
 
     /* one uncounted warm step (graph build / shielded first-touch), then n */
-    int pos = n;
+    int pos = rewound ? n : (int)llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
     if (step(pos, 0)) { fprintf(stderr, "warm step failed\n"); return 2; }
     pos += m;
+    /* BENCH_IDLE_MS: let the shielded tier mint pads before the timed steps */
+    { const int idle = env_int("BENCH_IDLE_MS", 0); if (idle > 0 && idle <= 3600000) std::this_thread::sleep_for(std::chrono::milliseconds(idle)); }
     std::vector<double> ms; ms.reserve(n_steps);
     const int64_t t0 = ggml_time_us();
     int done = 0;

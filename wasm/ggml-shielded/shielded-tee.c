@@ -3100,7 +3100,40 @@ int sh_link_gemm_stride(sh_link *l, const int *nodes, size_t n_nodes,
     return SH_OK;
 }
 
-#define SH_PAIR_MAX 64
+#define SH_PAIR_MAX 256
+static double g_pp_ms[5]; static long g_pp_n, g_pp_pairs, g_pp_miss;   /* paired exchange phases: pads, mask, wire, check, n */
+void sh_link_paired_profile(double *ms5, long *n3) { for (int i = 0; i < 5; i++) ms5[i] = g_pp_ms[i]; n3[0] = g_pp_n; n3[1] = g_pp_pairs; n3[2] = g_pp_miss; }
+typedef struct { sh_link *l; const int64_t *x; const int32_t **rp; size_t n; int64_t K; } sh_pair_mask;
+static void sh_pair_mask_fn(void *ctx, int64_t lo, int64_t hi) {
+    sh_pair_mask *p = (sh_pair_mask *)ctx;
+    for (int64_t row = lo; row < hi; row++) {
+        sh_mask_range mr = { p->l->simd, p->x + (size_t)row * (size_t)p->K, p->rp[row],
+                             p->l->planes + (size_t)row * (size_t)p->K,
+                             p->l->planes + (p->n + (size_t)row) * (size_t)p->K,
+                             p->l->planes + (2 * p->n + (size_t)row) * (size_t)p->K };
+        sh_mask_range_fn(&mr, 0, p->K);
+    }
+}
+typedef struct { sh_link *l; const int *nodes; const int64_t *x; const uint8_t *rep; const size_t *offs;
+                 const int32_t **up; int64_t **y_out; int64_t K; atomic_int bad; } sh_pair_check;
+static void sh_pair_check_fn(void *ctx, int64_t lo, int64_t hi) {
+    sh_pair_check *p = (sh_pair_check *)ctx;
+    sh_link *l = p->l;
+    for (int64_t i = lo; i < hi; i++) {
+        const sh_node *nd = &l->nodes[p->nodes[i]];
+        const int32_t *ym = (const int32_t *)(p->rep + p->offs[i]);
+        if (l->verify) {
+            int64_t lhs[SH_FV_REPS], rhs[SH_FV_REPS];
+            bool ok = true;
+            l->simd->unmask_fv(ym, p->up[i] + nd->u_off, nd->s32, SH_FV_REPS, nd->N, p->y_out[i], lhs);
+            l->simd->fv_dots_x(p->x + (size_t)i * (size_t)p->K, nd->st32, SH_FV_REPS, p->K, rhs);
+            for (int q = 0; q < SH_FV_REPS; q++) ok = ok && lhs[q] == rhs[q];
+            if (!ok) { int none = -1; atomic_compare_exchange_strong(&p->bad, &none, (int)i); }
+        } else {
+            l->simd->unmask(ym, p->up[i] + nd->u_off, (size_t)nd->N, p->y_out[i]);
+        }
+    }
+}
 int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
                         const int64_t *x_field, int64_t **y_out) {
     if (!l || !nodes || !x_field || !y_out) return SH_ERR_PROTO;
@@ -3147,26 +3180,24 @@ int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
             rc = generate(l, gs[i], 1, r1, u1, &s);
             if (rc != SH_OK) { snprintf(l->err, sizeof l->err, "pad bank exhausted; stall the request"); goto done; }
             rp[i] = r1; up[i] = u1;
-            l->pads_missed++; gs[i]->pads_missed++;
+            l->pads_missed++; gs[i]->pads_missed++; g_pp_miss++;
         }
         l->pads_used++; gs[i]->pads_used++;
     }
     if (sh_integrity_failed(l)) { rc = SH_ERR_VERIFY; goto done; }
-    for (size_t row = 0; row < n; row++) {
-        sh_mask_range mr = { l->simd, x_field + row * (size_t)K, rp[row],
-                             l->planes + row * (size_t)K,
-                             l->planes + (n + row) * (size_t)K,
-                             l->planes + (2 * n + row) * (size_t)K };
-        sh_par_for(K, SH_PAR_MIN_MASK, sh_mask_range_fn, &mr);
+    const double tp1 = now_ms(); g_pp_ms[0] += tp1 - t0; g_pp_n++; g_pp_pairs += (long)n;
+    {   /* the pairs are independent: mask them across the field helpers, a pair a task */
+        sh_pair_mask pm = { l, x_field, rp, n, K };
+        sh_par_for((int64_t)n, 1, sh_pair_mask_fn, &pm);
     }
     {
         const size_t hn = sh_pack_field_gemm(l->hdr, (uint32_t)n, (uint32_t)n | 0x80000000u, nodes);
         sh_frame f = { SH_CMD_FIELD_GEMM, l->hdr, hn, l->planes, (size_t)3 * n * K };
         sh_reply rep;
-        const double t1 = now_ms(); l->profile.mask_ms += t1 - t0;
+        const double t1 = now_ms(); l->profile.mask_ms += t1 - t0; g_pp_ms[1] += t1 - tp1;
         rc = sh_pipe_ring_live(l->pipe) ? sh_pipe_ring_exchange_work(l->pipe, &f, want, &rep, NULL, NULL) : SH_ERR_IO;
-        if (rc == SH_ERR_IO) rc = sh_pipe_exchange_work(l->pipe, &f, 1, &rep, NULL, NULL);
-        l->profile.wire_ms += now_ms() - t1;
+        if (rc == SH_ERR_IO) { rc = sh_pipe_exchange_work(l->pipe, &f, 1, &rep, NULL, NULL); g_pp_ms[4] += 1; }
+        const double t2 = now_ms(); l->profile.wire_ms += t2 - t1; g_pp_ms[2] += t2 - t1;
         if (rc != SH_OK) {
             snprintf(l->err, sizeof l->err, "paired exchange: %s", sh_pipe_last_error(l->pipe));
             if (rc == SH_ERR_PROTO) rc = SH_ERR_VIOLATION;
@@ -3181,26 +3212,19 @@ int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
             snprintf(l->err, sizeof l->err, "worker returned an int32 value outside the balanced field range");
             rc = SH_ERR_VIOLATION; goto done;
         }
-        size_t off = 0;
-        for (size_t i = 0; i < n; i++) {
-            const sh_node *nd = &l->nodes[nodes[i]];
-            const int32_t *ym = (const int32_t *)(rep.data + off);
-            off += (size_t)nd->N * 4;
-            bool ok = true;
-            if (l->verify) {
-                int64_t lhs[SH_FV_REPS], rhs[SH_FV_REPS];
-                l->simd->unmask_fv(ym, up[i] + nd->u_off, nd->s32, SH_FV_REPS, nd->N, y_out[i], lhs);
-                l->simd->fv_dots_x(x_field + i * (size_t)K, nd->st32, SH_FV_REPS, K, rhs);
-                for (int q = 0; q < SH_FV_REPS; q++) ok = ok && lhs[q] == rhs[q];
-            } else {
-                l->simd->unmask(ym, up[i] + nd->u_off, (size_t)nd->N, y_out[i]);
-            }
-            l->macs += (uint64_t)nd->K * (uint64_t)nd->N;
-            if (!ok) {
+        {   /* unmask and check every pair, a pair a task; the first bad pair is reported */
+            size_t offs[SH_PAIR_MAX]; size_t off = 0;
+            for (size_t i = 0; i < n; i++) { offs[i] = off; off += (size_t)l->nodes[nodes[i]].N * 4; }
+            sh_pair_check pc = { l, nodes, x_field, rep.data, offs, up, y_out, K, -1 };
+            sh_par_for((int64_t)n, 1, sh_pair_check_fn, &pc);
+            g_pp_ms[3] += now_ms() - t2;
+            for (size_t i = 0; i < n; i++) l->macs += (uint64_t)l->nodes[nodes[i]].K * (uint64_t)l->nodes[nodes[i]].N;
+            const int bad = atomic_load(&pc.bad);
+            if (bad >= 0) {
                 l->verify_fail++;
                 snprintf(l->err, sizeof l->err,
                          "%s: paired verification FAILED -- the worker lied or the field wrapped. "
-                         "Link retired; recreate trusted state. Do not sample, stream, or cache this.", nd->name);
+                         "Link retired; recreate trusted state. Do not sample, stream, or cache this.", l->nodes[nodes[bad]].name);
                 rc = SH_ERR_VERIFY; goto done;
             }
         }
