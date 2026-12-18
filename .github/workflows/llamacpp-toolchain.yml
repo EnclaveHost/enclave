@@ -1,5 +1,5 @@
 # Builds the enclave ggml-stack library tarball - llama.cpp (CUDA,
-# sm_86+sm_90) AND stable-diffusion.cpp sharing ONE ggml, plus the
+# sm_70+sm_86+sm_90) AND stable-diffusion.cpp sharing ONE ggml, plus the
 # enclave_llama (wasm/llama-shim/) and enclave_sd (wasm/sd-shim/) shims -
 # uploaded as a release asset that Dockerfile.wasmtime consumes
 # (ELL_URL/ELL_SHA256), the same prebuild pattern as ort-toolchain.yml.
@@ -32,7 +32,7 @@
 #
 # Build shape mirrors ort-toolchain.yml: ubuntu-22.04 (glibc 2.35 links into
 # rust:bookworm AND runs on the ubuntu-24.04 manager runtime), CUDA 12.6
-# (matches the fleet's cudnn-runtime image), SASS for sm_86 (local dev 3070)
+# (matches the fleet's cudnn-runtime image), SASS for sm_70 (V100), sm_86 (local dev 3070)
 # + sm_90 (fleet H200), NO PTX - an unknown future arch must fail loudly, not
 # PTX-JIT for minutes inside TDX (learned live). GGML_NATIVE=OFF: the runner's
 # AVX flags must not leak into kernels that run on different fleet CPUs.
@@ -195,6 +195,15 @@ jobs:
           # LLAMA_QWEN4_DFLASH_TAP=mean restores the stock tensor.
           git apply "$GITHUB_WORKSPACE/wasm/llamacpp-qwen4-dflash-tap.patch"
           grep -q "LLAMA_QWEN4_DFLASH_TAP" src/models/qwen4exp.cpp || { echo "::error::qwen4-dflash-tap patch did not apply"; exit 1; }
+          # Volta fast path for Qwen4-35B-A3B with DFlash2 drafts (fused FFN
+          # control path and hyper-connection mix, vocabulary readout from a
+          # 1-bit scan, MoE slot alignment, small-batch attention, cumulative
+          # draft cut). Every result-changing kernel is behind an env switch
+          # and off by default; the plain engine's runtime sets them
+          # (nnrt engine.env). 134 -> 184 tok/s through an eyesoff-ai guest on
+          # a V100-class card. Needs the sm_70 target below.
+          git apply "$GITHUB_WORKSPACE/wasm/llamacpp-qwen4-v100-fast.patch"
+          test -f ggml/src/ggml-cuda/head-cand.cu || { echo "::error::qwen4-v100-fast patch did not apply"; exit 1; }
           # llamacpp-rs-inplace.patch (the recurrent state updated where it
           # lies) is NOT applied at this pin: upstream redesigned that path
           # (ggml_gated_delta_net_ext with replay of the pending tokens, states
@@ -218,7 +227,7 @@ jobs:
           # revert), the mm5 revert before it, and the enclave-ggml-backend
           # memory.
 
-      - name: Build (Release, CUDA, shared libs, sm_86+sm_90, portable CPU)
+      - name: Build (Release, CUDA, shared libs, sm_70+sm_86+sm_90, portable CPU)
         run: |
           cd /tmp/llama.cpp
           # GGML_BACKEND_DL: the compute backends (ggml-cpu, ggml-cuda) build
@@ -243,7 +252,8 @@ jobs:
             `# WanVAE f32 patch below, this makes qwen fast AND clean.` \
             -DGGML_CUDA_FORCE_CUBLAS=ON \
             -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.4/bin/nvcc \
-            -DCMAKE_CUDA_ARCHITECTURES="86-real;90-real" \
+            `# 70-real: V100 cards (the qwen4-v100-fast kernels), unmeasured with FORCE_CUBLAS` \
+            -DCMAKE_CUDA_ARCHITECTURES="70-real;86-real;90-real" \
             -DGGML_NATIVE=OFF \
             -DCMAKE_C_FLAGS="-DGGML_MAX_NAME=128" \
             -DCMAKE_CXX_FLAGS="-DGGML_MAX_NAME=128" \
@@ -411,7 +421,7 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease \
                  --title "$TAG (ggml-stack lib tarball)" \
-                 --notes "llama.cpp $LLAMA_COMMIT CUDA libs (sm_86+sm_90, CUDA 12.6, GGML_NATIVE=OFF, GGML_MAX_NAME=128, GGML_BACKEND_DL: cpu/cuda are dlopened modules) + libmtmd (vision/mmproj, LLAMA_BUILD_MTMD standalone) + stable-diffusion.cpp $SD_COMMIT built against the SAME ggml (SD_USE_SYSTEM_GGML) + the enclave_llama (wasm/llama-shim/) and enclave_sd (wasm/sd-shim/) shims. Consumed by Dockerfile.wasmtime (ELL_URL/ELL_SHA256) for the ggml and sdcpp wasi-nn backends (wasm/wasmtime-nn-ggml.patch, wasm/wasmtime-nn-sdcpp.patch)."
+                 --notes "llama.cpp $LLAMA_COMMIT CUDA libs (sm_70+sm_86+sm_90, CUDA 12.6, GGML_NATIVE=OFF, GGML_MAX_NAME=128, GGML_BACKEND_DL: cpu/cuda are dlopened modules) + libmtmd (vision/mmproj, LLAMA_BUILD_MTMD standalone) + stable-diffusion.cpp $SD_COMMIT built against the SAME ggml (SD_USE_SYSTEM_GGML) + the enclave_llama (wasm/llama-shim/) and enclave_sd (wasm/sd-shim/) shims. Consumed by Dockerfile.wasmtime (ELL_URL/ELL_SHA256) for the ggml and sdcpp wasi-nn backends (wasm/wasmtime-nn-ggml.patch, wasm/wasmtime-nn-sdcpp.patch)."
           gh release upload "$TAG" "/tmp/pkg/$TAG.tgz" \
             --repo "$GITHUB_REPOSITORY" --clobber
           echo "Pin in wasm/Dockerfile.wasmtime:"

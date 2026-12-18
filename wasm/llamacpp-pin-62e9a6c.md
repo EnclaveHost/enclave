@@ -796,3 +796,18 @@ this pin's patch series; built shared with `GGML_BACKEND_DL=ON GGML_NATIVE=OFF C
 
 The shim's DFlash2 draft now also takes the fork's cumulative confidence cut (LLAMA_SPEC_PMIN_CUM, LLAMA_SPEC_PMIN_LO).
 The guest-to-host hop itself costs little: the app on the host against the same remote engine measured 138.7.
+
+The commit is now `wasm/llamacpp-qwen4-v100-fast.patch` (rebased onto this pin; checked to apply on the tree the
+toolchain workflow produces), applied last by the workflow, which also builds SASS for sm_70. The release build keeps
+`GGML_CUDA_FORCE_CUBLAS=ON`; the numbers above are from a build without it, and the Volta kernels are decode-path
+(matrix-vector) kernels that do not go through MMQ, but prefill on a V100 under the release flags is unmeasured.
+
+Two more things it took to see these numbers in the app:
+
+- The model's per-layer embedding table (11.5 GB, read on the host for every token) was mapped from a volume on a USB
+  disk. Under the plain engine's memory cap its pages were evicted and read again while generating (audible, and slow).
+  `ENCLAVE_GGML_LOAD_MODE=none` (shim) reads the weights into anonymous memory; the launcher sets it with
+  `MemoryLow=16G`. Afterwards 0 MB were read from the disk over a benchmark run.
+- The UI sends no sampling parameters, so it gets the model's default temperature 0.7 / top_p 0.9. Drafts are then
+  accepted less often (64-67% against 76% greedy): the UI's own `/chat` request measured 155-167 tok/s for chat and
+  prose turns and 185-205 for greedy or code answers.
