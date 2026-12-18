@@ -34,7 +34,7 @@ export const CONNECT_PATH = '/.well-known/enclave-connect';
 // against that before anything is forwarded to it. null: nothing new to try yet.
 export async function startConnect({ host, port = 443, servername = host, verify, listen = { host: '127.0.0.1', port: 0 },
   serveHttp = true, ports = null, gamestream = false, portHost = '127.0.0.1', authorization = null, stateFile = null, log = () => {}, connect = tls.connect,
-  relocate = null, describe = null, localFiles = {}, debug = !!process.env.ENCLAVE_CONNECT_DEBUG } = {}) {
+  relocate = null, describe = null, localFiles = {}, intercept = null, debug = !!process.env.ENCLAVE_CONNECT_DEBUG } = {}) {
   if (typeof verify !== 'function') throw new Error('connect needs a verifier');
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('connect needs a guest host and port');
   if (!/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(listen.host)) throw new Error('the local origin binds only to a 127.x loopback address');
@@ -194,6 +194,26 @@ export async function startConnect({ host, port = 443, servername = host, verify
           measurement: at.verdict.measurement || null, spkiSha256: sha(at.pin), attestedAt: at.at, remote: remoteOrigin,
           ...(describe ? describe() : {}) } : { ok: false, error: 'not attested yet' }) + '\n');
       }
+      // intercept(req) -> { before(body), after(body, status) } | null: work this machine does around one request
+      // (Shield on frees a card before the guest needs it); the body is buffered (small requests only) so both see it
+      const hook = intercept ? intercept(req) : null;
+      if (hook) {
+        const chunks = []; let size = 0;
+        req.on('data', (c) => { size += c.length; if (size <= 65536) chunks.push(c); });
+        req.on('end', async () => {
+          if (size > 65536) return refuse(res, 413, 'request too large');
+          const body = Buffer.concat(chunks);
+          try { await hook.before?.(body); } catch (e) { return refuse(res, 503, `could not prepare this machine: ${e.message}`); }
+          const up = https.request({ host, port, method: req.method, path: req.url, headers: { ...upHeaders(req), 'content-length': body.length }, agent }, (reply) => {
+            res.writeHead(reply.statusCode, reply.statusMessage, downHeaders(reply.headers));
+            reply.pipe(res);
+            reply.on('end', () => { Promise.resolve().then(() => hook.after?.(body, reply.statusCode)).catch((e) => log(`after ${req.url}: ${e.message}`)); });
+          });
+          up.once('error', (e) => refuse(res, 502, e.message));
+          up.end(body);
+        });
+        return;
+      }
       const up = https.request({ host, port, method: req.method, path: req.url, headers: upHeaders(req), agent }, (reply) => {
         res.writeHead(reply.statusCode, reply.statusMessage, downHeaders(reply.headers));
         reply.pipe(res);
@@ -302,7 +322,7 @@ export async function startConnect({ host, port = 443, servername = host, verify
     stopPorts?.(); gs?.close(); agent.destroy(); upgradeAgent.destroy();
     if (server) { server.close(); server.closeAllConnections?.(); }
   };
-  return { url: localOrigin || null, remote: remoteOrigin, stop, attestation: () => current, reattest: attest };
+  return { url: localOrigin || null, remote: remoteOrigin, stop, attestation: () => current, reattest: attest, setIntercept: (f) => { intercept = f; } };
 }
 
 // The verifier for Enclave's own guests: the guest-domain format (isolation/m2/judge.mjs) and the whole-VM format

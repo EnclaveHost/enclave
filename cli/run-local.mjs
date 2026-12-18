@@ -549,7 +549,12 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       throw new Error(`the plain engine on ${p.gpu} did not come up:\n${tail}`);
     }
   }
-  if (plains.length) { meta.plainUnit = plains[0].unit; meta.plainUnits = plains.map((p) => p.unit); meta.plainGpu = shield.plain.gpu; }
+  if (plains.length) {
+    meta.plainUnit = plains[0].unit; meta.plainUnits = plains.map((p) => p.unit); meta.plainGpu = shield.plain.gpu;
+    // how to start each copy again: a copy on the Shield worker's card is stopped while Shield is on and started
+    // again when it goes off (enclave local connect follows the switch, attach({ follow: true }))
+    meta.plainLaunch = plains.map((p) => ({ unit: p.unit, gpu: p.gpu, args: p.args, log: p.log }));
+  }
   let routeUnit = null;
   if (routeArgs) {
     routeUnit = `enclave-run-${name}-routes`;
@@ -569,8 +574,88 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   return meta;
 }
 
+// THE V100 FOLLOWS THE SWITCH. A plain-engine copy on the Shield worker's card cannot share it with Shield's masked
+// experts (about 28 GB of the 32): while Shield is on the copy is stopped, so the worker can reserve them; while it is
+// off the copy runs and takes its share of the sessions. The proxy sees every switch made through it: turning Shield on
+// waits for the copy to exit before the guest hears of it, turning it off starts the copy after the guest has. A poll
+// every few seconds catches the rest (a guest that just started, with Shield on; a switch made from elsewhere).
+function followShield(name, c, log) {
+  const SHIELD = '/.well-known/enclave-shield';
+  const cardsOf = (x) => String(x || '').split(/[,;]/).map((u) => u.trim()).filter(Boolean);
+  const shared = () => {
+    const m = readMeta(name); if (!m) return [];
+    const sg = new Set(cardsOf(m.shield?.gpu));
+    return (m.plainLaunch || []).filter((p) => cardsOf(p.gpu).some((g) => sg.has(g)));
+  };
+  let busy = Promise.resolve();
+  const serial = (f) => (busy = busy.then(f, f));
+  const doStop = async () => {
+    for (const p of shared()) {
+      if (!unitActive(p.unit)) continue;
+      log(`Shield on: stopping the plain engine on ${p.gpu} so the Shield worker can use the card`);
+      spawnSync('systemctl', ['--user', 'stop', p.unit]);
+      for (let i = 0; i < 60 && unitActive(p.unit); i++) await sleep(500);
+      await sleep(1500);   // the driver hands the card's memory back after the process is gone
+    }
+  };
+  const stopCopies = () => serial(doStop);
+  // the Shield worker keeps the experts it was given (about 28 GB) until the guest's link to it closes, and with Shield off
+  // the guest keeps that link open: restart the worker to hand the card back. The guest's masked engine reconnects on
+  // its next graph (ggml-shielded: a lost link is retried from 1 s, and reconnects with its whole registry), so turning
+  // Shield on again re-uploads them; until then its products run in the guest.
+  const workerHolds = (gpu) => {
+    const r = spawnSync('nvidia-smi', ['--query-compute-apps=pid,gpu_uuid,used_memory', '--format=csv,noheader,nounits'], { encoding: 'utf8' });
+    const m = readMeta(name), main = m?.shieldUnit ? Number(spawnSync('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', m.shieldUnit], { encoding: 'utf8' }).stdout) : 0;
+    return (r.stdout || '').split('\n').some((l) => { const [pid, u, mb] = l.split(/\s*,\s*/); return main && Number(pid) === main && cardsOf(gpu).includes(u) && Number(mb) > 1024; });
+  };
+  const doStart = async () => {
+    for (const p of shared()) {
+      if (unitActive(p.unit)) continue;
+      const m = readMeta(name);
+      if (m?.shieldUnit && workerHolds(p.gpu)) {
+        log(`Shield off: restarting the Shield worker to free ${p.gpu} (its masked experts are uploaded again when Shield goes back on)`);
+        spawnSync('systemctl', ['--user', 'restart', m.shieldUnit]);
+        for (let i = 0; i < 40 && workerHolds(p.gpu); i++) await sleep(500);
+        await sleep(1500);
+      }
+      log(`Shield off: starting the plain engine on ${p.gpu} again (it serves once loaded; until then the other cards take the sessions)`);
+      try { fs.writeFileSync(p.log, ''); } catch {}
+      const r = spawnSync(p.args[0], p.args.slice(1), { encoding: 'utf8' });
+      if (r.status !== 0) log(`could not start ${p.unit}: ${(r.stderr || '').trim()}`);
+    }
+  };
+  const startCopies = () => serial(doStart);
+  const wanted = (body) => { try { const j = JSON.parse(body.toString('utf8') || '{}'); return typeof j.on === 'boolean' ? j.on : null; } catch { return null; } };
+  // a switch in flight makes every poll answer read before it stale: each switch bumps gen, a poll acts only if gen
+  // did not move while it asked, and a start asks the guest once more right before launching anything
+  let gen = 0, inFlight = 0;
+  const state = async () => {
+    const r = await fetch(c.url.replace(/\/$/, '') + SHIELD, { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j.available ? !!j.on : null;
+  };
+  c.setIntercept((req) => req.method === 'POST' && req.url.split('?')[0] === SHIELD ? {
+    before: async (body) => { gen++; inFlight++; if (wanted(body) === true) await stopCopies(); },
+    after: async (body, status) => {
+      try { if (status === 200 && wanted(body) === false) await startCopies(); } finally { gen++; inFlight--; }
+    },
+  } : null);
+  const poll = async () => {
+    if (inFlight) return;
+    try {
+      const g = gen, on = await state();
+      if (on === null || g !== gen || inFlight) return;
+      if (on) await stopCopies();
+      else await serial(async () => { if (g === gen && !inFlight && (await state()) === false) await doStart(); });
+    } catch {}
+  };
+  poll();
+  setInterval(poll, 5000).unref();
+}
+
 // Verify a running guest and serve it on a pinned loopback URL. Resolves with the connect handle (url, stop()).
-export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, log = () => {} }) {
+export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, log = () => {}, follow = false }) {
   const meta = readMeta(name);
   if (!meta) throw new Error(`no local guest named "${name}": enclave local ps`);
   if (!unitActive(meta.unit)) throw new Error(`"${name}" is not running`);
@@ -633,6 +718,7 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     return { body: JSON.stringify({ role, cards: out, switches: sw.switches, switchReason: sw.reason, topology, bridges }) + '\n' };
   } };
   const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe, localFiles });
+  if (follow) followShield(name, c, log);
   return { meta, connect: c, product: first.col.product, current: () => at };
 }
 

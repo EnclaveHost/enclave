@@ -208,6 +208,22 @@ test('a local handler answers per request with the query it was given, never for
   assert.equal(g.seen.app, 0);
 });
 
+test('an intercepted request runs its before step first, reaches the guest with its body, then runs its after step', async (t) => {
+  const { a } = await setup(t), g = await fakeGuest(t, a), seen = [];
+  const c = await startConnect({ host: '127.0.0.1', port: g.port, servername: 'app.test', verify: trusting(new Set([sha(a.spki)])) });
+  t.after(c.stop);
+  c.setIntercept((req) => req.url === '/switch' ? {
+    before: async (body) => { seen.push(['before', body.toString(), g.seen.app]); },
+    after: async (body, status) => { seen.push(['after', body.toString(), status]); },
+  } : null);
+  const r = await get(c.url + '/switch', { method: 'POST', body: '{"on":true}', headers: { 'content-type': 'application/json' } });
+  assert.equal(r.status, 200); assert.equal(JSON.parse(r.body).body, '{"on":true}');
+  await new Promise((res) => setTimeout(res, 50));
+  assert.deepEqual(seen, [['before', '{"on":true}', 0], ['after', '{"on":true}', 200]]);
+  // anything else passes straight through
+  assert.equal((await get(c.url + '/other')).status, 200); assert.equal(seen.length, 2);
+});
+
 test('WebSocket-style upgrades and TCP ports ride the pinned key', async (t) => {
   const { a } = await setup(t), g = await fakeGuest(t, a);
   const free = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

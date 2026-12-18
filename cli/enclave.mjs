@@ -5530,7 +5530,7 @@ async function cmdLocal(rest) {
     return { host: lm[1] || "127.0.0.1", port: +lm[2] };
   };
   const serve = async (name, { stopAfter }) => {
-    const a = await L.attach({ name, listen: listen(), log });
+    const a = await L.attach({ name, listen: listen(), log, follow: true });
     const v = a.connect.attestation().verdict;
     if (opt.json) jout({ name, url: a.connect.url, origin: a.meta.origin, backend: a.meta.backend, measurement: a.meta.measurement, appId: a.meta.appId, format: v.format || null });
     else kv([["name", name], ["guest", `${a.meta.backend.toUpperCase()}, ${a.meta.vcpus} vCPU, ${a.meta.mem} MiB, unit ${a.meta.unit}`],
