@@ -38,6 +38,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 export const stateRoot = () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'enclave', 'run');
@@ -145,10 +146,34 @@ async function collateral({ root, origin, measurement, appId, W, log }) {
     fs.writeFileSync(path.join(dir, 'product'), product + '\n');
   }
   const product = fs.readFileSync(path.join(dir, 'product'), 'utf8').trim();
-  const chain = path.join(root, 'test', 'fixtures', 'amd', `${product}-cert_chain.pem`);
-  if (!fs.existsSync(chain)) throw new Error(`no AMD certificate chain for ${product} in test/fixtures/amd`);
-  return { product, vcek: fs.readFileSync(path.join(dir, 'vcek.der')), amdChain: { [product]: fs.readFileSync(chain, 'utf8') },
-    minTcb: JSON.parse(fs.readFileSync(path.join(dir, 'min-tcb.json'), 'utf8')) };
+  const { amdChain } = await import('./roots.mjs');   // carried by the CLI, checked against the pinned ARK
+  return { product, vcek: fs.readFileSync(path.join(dir, 'vcek.der')), amdChain: { [product]: amdChain(product) },
+    minTcb: JSON.parse(fs.readFileSync(path.join(dir, 'min-tcb.json'), 'utf8')), crl: await amdCrl(dir, product, log) };
+}
+
+// AMD's revocation list for the product's ASK and VCEKs, from the same key server the VCEK came from; a day old at most.
+// Its signature is checked by whoever uses it (against the pinned ARK). Unreachable: the last copy, or none.
+async function amdCrl(dir, product, log) {
+  const f = path.join(dir, `crl-${product}.der`);
+  const age = fs.existsSync(f) ? Date.now() - fs.statSync(f).mtimeMs : Infinity;
+  if (age > 24 * 3600 * 1000) {
+    try {
+      const r = await fetch(`https://kdsintf.amd.com/vcek/v1/${product}/crl`, { signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const b = Buffer.from(await r.arrayBuffer());
+      if (b.length < 64 || b.length > 256 * 1024 || b[0] !== 0x30) throw new Error('not a DER CRL');
+      fs.writeFileSync(f + '.tmp', b); fs.renameSync(f + '.tmp', f);
+    } catch (e) { log(`AMD CRL for ${product} not refreshed (${e.message})${fs.existsSync(f) ? '; using the last copy' : ''}`); }
+  }
+  return fs.existsSync(f) ? fs.readFileSync(f) : null;
+}
+
+// What the host says about a card, from its own driver: name, driver, memory. A host statement, not a hardware report.
+function gpuInfo(uuid) {
+  if (!uuid) return null;
+  const r = spawnSync('nvidia-smi', ['--query-gpu=uuid,name,driver_version,memory.total,pci.bus_id', '--format=csv,noheader,nounits', '-i', uuid], { encoding: 'utf8', timeout: 10000 });
+  const [u, name, driver, mem, bus] = (r.stdout || '').trim().split(/\s*,\s*/);
+  return u ? { uuid: u, name, driver, memoryMiB: Number(mem) || null, pciBus: bus } : { uuid };
 }
 
 // "NAME:PORT=HOST:PORT[,…]" -> [{ name, port, target }]: the app reaches NAME:PORT, the host connects it to HOST:PORT
@@ -413,6 +438,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   if (!unit || !cid) throw new Error(`the launcher printed no unit/cid:\n${host}`);
   const meta = { name, backend: be.backend, tag, unit, cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString(),
     volumes: volumes.map((v) => v.name), config: !!cfg, shieldUnit, shieldPort: shield ? shield.port : null,
+    // which cards, for the attestation dialog's GPU section (enclave local connect)
+    shield: shield ? { gpu: shield.gpu || null, vramGb: shield.vramGb, plain: shield.plain ? { gpu: shield.plain.gpu } : null } : null,
     padBank: shield?.bankGb > 0 ? path.join(shield.bankDir || W, `${name}.padbank`) : null };
   fs.writeFileSync(path.join(W, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
   const serial = path.join(W, `${tag}.serial`);
@@ -485,11 +512,19 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     } };
   };
   // what the verdict was held to, for the app's attestation dialog (CONNECT_PATH)
+  const gpus = { shield: gpuInfo(meta.shield?.gpu), plain: gpuInfo(meta.shield?.plain?.gpu) };
   const describe = () => ({ expected: { measurement: at.measurement, appId: at.appId, source: 'built on this machine by enclave run' },
     checks: ['AMD SEV-SNP report signed by this chip\'s VCEK, chained to AMD\'s root', 'fresh: bound to this proxy\'s nonce',
       'measurement and AppID are the expected ones', 'the TLS key this proxy pins is the one the report binds'],
-    product: first.col.product, deployment: null });
-  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe });
+    product: first.col.product, deployment: null,
+    // the bytes a page needs to verify the same report itself: AMD's chain as the CLI carries it, this chip's VCEK, AMD's CRL
+    collateral: { product: first.col.product, chainPem: first.col.amdChain[first.col.product], vcek: first.col.vcek.toString('base64'),
+      crl: first.col.crl ? first.col.crl.toString('base64') : null, minTcb: first.col.minTcb, verifier: '/.well-known/enclave-connect/verifier.js' },
+    gpu: { masked: gpus.shield && { ...gpus.shield, role: 'Shield worker: masked offload', vramGb: meta.shield?.vramGb ?? null },
+      plain: gpus.plain && { ...gpus.plain, role: 'plain engine for Shield off: unmasked' } } });
+  const bundle = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'verifier', 'web', 'dist', 'enclave-verifier-web.js');
+  const localFiles = fs.existsSync(bundle) ? { '/.well-known/enclave-connect/verifier.js': { type: 'text/javascript; charset=utf-8', file: bundle } } : {};
+  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe, localFiles });
   return { meta, connect: c, product: first.col.product, current: () => at };
 }
 

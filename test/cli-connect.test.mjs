@@ -185,6 +185,19 @@ test('the proxy answers its own verdict locally and never forwards that path', a
   assert.equal((await get(c.url + '/.well-known/enclave-connect', { headers: { origin: 'http://evil.test' } })).status, 403);
 });
 
+test('files the caller serves locally are answered by the proxy, never forwarded', async (t) => {
+  const { a } = await setup(t), g = await fakeGuest(t, a);
+  const c = await startConnect({ host: '127.0.0.1', port: g.port, servername: 'app.test', verify: trusting(new Set([sha(a.spki)])),
+    localFiles: { '/.well-known/enclave-connect/verifier.js': { type: 'text/javascript', body: 'export const x = 1;' } } });
+  t.after(c.stop);
+  const r = await get(c.url + '/.well-known/enclave-connect/verifier.js');
+  assert.equal(r.status, 200); assert.equal(r.body, 'export const x = 1;'); assert.match(r.headers['content-type'], /javascript/);
+  assert.equal(g.seen.app, 0);
+  // anything else under the path still goes to the guest
+  assert.equal((await get(c.url + '/.well-known/enclave-connect/other')).status, 200);
+  assert.equal(g.seen.app, 1);
+});
+
 test('WebSocket-style upgrades and TCP ports ride the pinned key', async (t) => {
   const { a } = await setup(t), g = await fakeGuest(t, a);
   const free = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
