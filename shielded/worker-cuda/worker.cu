@@ -1326,6 +1326,71 @@ static std::atomic<int> g_ring_owner[RING_MAX_FILE / RING_BYTES];
  * to a 1 ms poll: a decode token is ~5-10 ms of continuous exchanges, so a
  * live link never sees the back-off and an idle one costs no core. */
 static int g_shm_idle_ms = 200;
+/* THE CACHED RING (--guest-ram FILE). A confidential guest can map the ivshmem
+ * BAR only uncached (write-combining): its reads of every reply then miss the
+ * cache line by line, which measured 95-160 us an exchange in an SNP guest
+ * against 39 us for the same exchange on a cached host file. The guest's init
+ * instead allocates the rings from its kernel's system_cc_shared dma-buf heap
+ * -- ordinary write-back pages converted to SHARED (unencrypted) -- and shared
+ * guest pages live in the guest's RAM backing file (QEMU memory-backend-file,
+ * share=on). Before it attaches ring i the engine writes a fresh nonce, the
+ * page index and i at the start of each of the ring's 4 KiB pages and the nonce
+ * in slot i of the BAR's last 8 pages (shielded-wire.c). This side finds those
+ * pages among the file's populated (shared) pages and maps them in order.
+ * Everything here is host-visible memory the guest chose to share; nothing is
+ * mapped unless every page of the ring is found exactly once. A ring announced
+ * this way that cannot be found is REFUSED (the engine then keeps its socket),
+ * never served from the BAR the engine is not reading. */
+static const char *g_guest_ram = nullptr;
+static const uint64_t CRING_MAGIC = 0x32474e5252434e45ull;   /* "ENCRRNG2" little-endian */
+/* 1: mapped (*out), 0: no announcement for this ring, -1: announced and not found */
+static int cring_map_ring(uint32_t index, uint8_t **out) {
+    if (!g_guest_ram || !g_shm || g_shm_len < 8 * 4096 || index >= 8) return 0;
+    const uint8_t *d = g_shm + g_shm_len - (size_t)(8 - index) * 4096;
+    uint64_t magic; uint32_t ri, pages; uint8_t nonce[32];
+    memcpy(&magic, d, 8); memcpy(&ri, d + 8, 4); memcpy(&pages, d + 12, 4); memcpy(nonce, d + 16, 32);
+    if (magic != CRING_MAGIC) return 0;
+    if (ri != index || pages != RING_BYTES / 4096) { logf("cached ring %u: descriptor refused", index); return -1; }
+    int fd = open(g_guest_ram, O_RDWR | O_CLOEXEC);
+    if (fd < 0) { logf("cached ring %u: %s: %s", index, g_guest_ram, strerror(errno)); return -1; }
+    std::vector<off_t> at(pages, (off_t)-1);
+    uint32_t found = 0; bool dup = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> chunk((size_t)1 << 20);
+    for (off_t off = lseek(fd, 0, SEEK_DATA); off >= 0 && !dup; ) {
+        const off_t end = lseek(fd, off, SEEK_HOLE);
+        if (end <= off) break;
+        for (off_t c = off & ~(off_t)4095; c < end && !dup; c += (off_t)chunk.size()) {
+            const size_t want = (size_t)std::min<off_t>((off_t)chunk.size(), end - c);
+            const ssize_t got = pread(fd, chunk.data(), want, c);
+            if (got <= 0) break;
+            for (size_t q = 0; q + 40 <= (size_t)got; q += 4096) {
+                if (memcmp(chunk.data() + q, nonce, 32) != 0) continue;
+                uint32_t pi, rj; memcpy(&pi, chunk.data() + q + 32, 4); memcpy(&rj, chunk.data() + q + 36, 4);
+                if (rj != index || pi >= pages) continue;
+                if (at[pi] >= 0) { dup = true; break; }
+                at[pi] = c + (off_t)q; found++;
+            }
+        }
+        off = lseek(fd, end, SEEK_DATA);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (dup || found != pages) { close(fd); logf("cached ring %u: found %u of %u tagged pages%s in %.0f ms; refused", index, found, pages, dup ? " (duplicates)" : "", ms); return -1; }
+    void *base = mmap(nullptr, RING_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (base == MAP_FAILED) { close(fd); return -1; }
+    uint32_t runs = 0; bool ok = true;
+    for (uint32_t i = 0; ok && i < pages; ) {
+        uint32_t k = i + 1;
+        while (k < pages && at[k] == at[k - 1] + 4096) k++;
+        if (mmap((uint8_t *)base + (size_t)i * 4096, (size_t)(k - i) * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, at[i]) == MAP_FAILED) ok = false;
+        runs++; i = k;
+    }
+    close(fd);
+    if (!ok) { munmap(base, RING_BYTES); logf("cached ring %u: mapping failed; refused", index); return -1; }
+    logf("cached ring %u: %u pages in %u run(s) of guest RAM found in %.0f ms; served cached", index, pages, runs, ms);
+    *out = (uint8_t *)base;
+    return 1;
+}
 static inline uint64_t ring_ld(const uint8_t *at) { return __atomic_load_n((const uint64_t *)at, __ATOMIC_ACQUIRE); }
 static inline void ring_st(uint8_t *at, uint64_t v) { _mm_sfence(); __atomic_store_n((uint64_t *)at, v, __ATOMIC_RELEASE); }
 
@@ -1873,7 +1938,7 @@ struct Conn {
     double gemm_ms = 0;
     int64_t kmax = 0;                        /* widest K installed: bounds a FIELD_GEMM frame */
     /* The ring this connection owns after SHM_ATTACH, or none. */
-    uint8_t *ring = nullptr; int ring_index = -1; uint64_t ring_seen = 0;
+    uint8_t *ring = nullptr; int ring_index = -1; uint64_t ring_seen = 0; bool ring_cached = false;
     /* The GEMM epilogue already writes its products straight into MAPPED host
      * memory, so when the ring is serving this exchange it can write into the
      * ring's reply payload itself and the copy out of staging disappears. On
@@ -1895,6 +1960,7 @@ struct Conn {
         /* After the sync: the mapped reply must not be unregistered while a
          * capture or launch could still be writing into it. */
         if (ring_out_h) { cudaHostUnregister(ring_out_h); cudaGetLastError(); ring_out_h = ring_out_d = nullptr; }
+        if (ring_cached && ring) munmap(ring, RING_BYTES);   /* this connection's view of the guest's cached ring */
         for (auto &kv : buffers) if (kv.second.dev) dfree(kv.second.dev);
         for (auto &n : nodes) if (n.w) dfree(n.w);
         if (d_x) dfree(d_x);
@@ -2621,8 +2687,10 @@ struct Conn {
             int expect = 0;
             granted = g_ring_owner[index].compare_exchange_strong(expect, 1);
         }
+        uint8_t *cached = nullptr;
+        if (granted && cring_map_ring(index, &cached) < 0) { g_ring_owner[index].store(0); granted = false; }
         if (granted) {
-            ring = g_shm + (size_t)index * RING_BYTES; ring_index = (int)index;
+            ring = cached ? cached : g_shm + (size_t)index * RING_BYTES; ring_index = (int)index; ring_cached = cached != nullptr;
             ring_seen = ring_ld(ring + RING_OFF_REQ);      /* whatever is there is stale */
             /* Map the reply payload for the device. Best effort: a failure
              * here costs the copy, never correctness. */
@@ -2944,6 +3012,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--vsock-port") && i + 1 < argc) vsock_port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vram-gb") && i + 1 < argc) vram_gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--shm") && i + 1 < argc) shm_path = argv[++i];
+        else if (!strcmp(argv[i], "--guest-ram") && i + 1 < argc) g_guest_ram = argv[++i];
         else if (!strcmp(argv[i], "--quiet")) g_quiet = true;
         else if (!strcmp(argv[i], "--public-weight-cache-mib") && i + 1 < argc) {
             const char *arg = argv[++i]; char *end = nullptr; errno = 0;

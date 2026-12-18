@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <poll.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -676,7 +677,13 @@ int sh_pipe_shm_attach(sh_pipe *p, const char *path, int index, size_t bytes) {
     if (index < 0 || (size_t)index >= SH_RING_MAX_FILE / SH_RING_BYTES) {
         snprintf(p->err, sizeof p->err, "shm ring index %d out of range", index); return SH_ERR_IO;
     }
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    /* "fd:N": a descriptor the guest's init handed over -- the cached ring, write-back pages its kernel shared from
+     * the system_cc_shared dma-buf heap (see the worker's --guest-ram). Same layout and bounds as a file. */
+    int fd;
+    if (strncmp(path, "fd:", 3) == 0) {
+        char *end = NULL; const long n = strtol(path + 3, &end, 10);
+        fd = (n >= 3 && n <= 65535 && end && !*end) ? fcntl((int)n, F_DUPFD_CLOEXEC, 3) : -1;
+    } else fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) { snprintf(p->err, sizeof p->err, "shm open %s: %s", path, strerror(errno)); return SH_ERR_IO; }
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); snprintf(p->err, sizeof p->err, "shm fstat: %s", strerror(errno)); return SH_ERR_IO; }
@@ -694,6 +701,31 @@ int sh_pipe_shm_attach(sh_pipe *p, const char *path, int index, size_t bytes) {
     close(fd);
     if (m == MAP_FAILED) { snprintf(p->err, sizeof p->err, "shm mmap %s: %s", path, strerror(errno)); return SH_ERR_IO; }
 
+    if (strncmp(path, "fd:", 3) == 0) {
+        /* The cached ring: tell the worker which pages are ours. Every 4 KiB page of this ring gets a fresh nonce and
+         * its index at its start, and the nonce goes in this ring's descriptor slot at the end of the BAR (the
+         * worker finds the tagged pages among the guest's shared pages, the only ones its RAM file holds). The tags
+         * are masked-data space like the rest; the ring's first publish overwrites them. */
+        uint8_t nonce[32];
+        const int got = getrandom(nonce, sizeof nonce, 0) == (ssize_t)sizeof nonce;
+        const char *bp = getenv("SHIELDED_SHM_BAR"); if (!bp || !*bp) bp = "/dev/enclave-shielded-shm/card-0";
+        int bfd = got ? open(bp, O_RDWR | O_CLOEXEC) : -1;
+        uint8_t *bar = bfd >= 0 ? mmap(NULL, SH_RING_MAX_FILE, PROT_READ | PROT_WRITE, MAP_SHARED, bfd, 0) : MAP_FAILED;
+        if (bfd >= 0) close(bfd);
+        if (bar == MAP_FAILED) { munmap(m, len); snprintf(p->err, sizeof p->err, "cached ring: no BAR at %s to name it in", bp); return SH_ERR_IO; }
+        uint8_t *rg = (uint8_t *)m + (size_t)index * SH_RING_BYTES;
+        const uint32_t pages = (uint32_t)(SH_RING_BYTES / 4096);
+        for (uint32_t i = 0; i < pages; i++) {
+            memcpy(rg + (size_t)i * 4096, nonce, 32); put_u32(rg + (size_t)i * 4096 + 32, i); put_u32(rg + (size_t)i * 4096 + 36, (uint32_t)index);
+        }
+        __sync_synchronize();
+        uint8_t d[64]; memset(d, 0, sizeof d);
+        put_u64(d, 0x32474e5252434e45ULL); put_u32(d + 8, (uint32_t)index); put_u32(d + 12, pages); memcpy(d + 16, nonce, 32);
+        volatile uint8_t *slot = bar + SH_RING_MAX_FILE - (size_t)(8 - index) * 4096;
+        for (size_t i = 0; i < sizeof d; i += 8) { uint64_t v; memcpy(&v, d + i, 8); *(volatile uint64_t *)(slot + i) = v; }
+        __sync_synchronize();
+        munmap(bar, SH_RING_MAX_FILE);
+    }
     uint8_t pay[4]; put_u32(pay, (uint32_t)index);
     sh_reply rep;
     int rc = sh_pipe_call(p, SH_CMD_SHM_ATTACH, pay, 4, &rep);
