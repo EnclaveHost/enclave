@@ -5605,7 +5605,7 @@ async function cmdLocal(rest) {
         plain: f["shield-plain-gpu"] ? { gpu: f["shield-plain-gpu"], runtime: f["shield-plain-runtime"] || ["nnrt-gpu-volta", "nnrt-gpu"].map((d) => path.join(path.dirname(nnDefault), d)).find((d) => fs.existsSync(path.join(d, "wasmtime"))),
           dir: f["shield-plain-dir"] || null, draft: f["shield-plain-draft"] || null, port: num(f["shield-plain-port"], 9714, 1024, 65535, "--shield-plain-port"),
           memGb: num(f["shield-plain-mem-gb"], 32, 2, 1024, "--shield-plain-mem-gb") } : null,
-        bankGb: num(f["shield-bank-gb"], f["shield-experts"] ? 96 : 0, 0, 2048, "--shield-bank-gb"), bankDir: f["shield-bank-dir"] ? path.resolve(f["shield-bank-dir"]) : null };
+        bankGb: num(f["shield-bank-gb"], f["shield-experts"] ? 96 : 48, 0, 2048, "--shield-bank-gb"), bankDir: f["shield-bank-dir"] ? path.resolve(f["shield-bank-dir"]) : null };
     })() : null, log });
   if (f.detach || f.d) {
     if (opt.json) return jout(meta);

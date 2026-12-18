@@ -373,7 +373,11 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 9501 || port === 9502) throw new Error('--shield-port is 1024-65535 and never 9501/9502 (the production workers)');
     const busy = sh(root, ['ss', '-lH', '--vsock']).stdout || '';
     if (new RegExp(`:${port}\\b`).test(busy)) throw new Error(`vsock port ${port} is already in use on this host: choose another --shield-port`);
-    const threads = Math.max(1, Math.min(64, shield.threads || Math.ceil(vcpus / 2))), refill = Math.max(1, Math.min(64, shield.refill || Math.max(1, vcpus - threads - 1)));
+    // compute and refill threads (dominit's SHIELDED_LOCAL_SPEC). The decode is CPU work between exchanges with the pad
+    // bank full (no minting during requests), so compute takes most cores: 11 of 16 vCPUs measured 13 tok/s where 8 gave
+    // 10 and 12 oversubscribed; refill threads mint the bank while idle (6: 14.5 TMAC in 70-80 s) and sleep otherwise
+    const threads = Math.max(1, Math.min(64, shield.threads || (vcpus >= 8 ? vcpus - 5 : Math.ceil(vcpus / 2))));
+    const refill = Math.max(1, Math.min(64, shield.refill || Math.max(1, Math.min(6, vcpus - threads))));
     const reserve = Math.floor(shield.vramGb * 0.9 * 2 ** 30), vram = modelBytes + 4 * 2 ** 30;
     Object.assign(buildEnv, { SHIELD_LOCAL_BACKEND: path.resolve(shield.backend), SHIELD_LOCAL_CALIB: path.resolve(shield.calib),
       SHIELD_LOCAL_SPEC: `${port} ${reserve} ${vram} ${volumes[0].name} ${threads} ${refill}` });
@@ -382,7 +386,14 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     // The layers that do not fit are named as local, or the engine would claim them and fall back slowly.
     // Shield off (enclave local shield <name> off) computes on the guest CPUs: the mint threads are idle then, so
     // that path may use nearly all of them
-    const envLines = [`SHIELDED_LOCAL_THREADS=${Math.max(2, vcpus - 2)}`];
+    const envLines = [`SHIELDED_LOCAL_THREADS=${Math.max(2, vcpus - 2)}`,
+      // the CPU backend's thread team between the masked exchanges: a decode step is cut into ~250 CPU pieces, and a team
+      // that sleeps between them is woken by an IPI each time, a VM exit in an SNP guest (7 -> 10.4 tok/s spinning)
+      'OMP_WAIT_POLICY=active', 'GOMP_SPINCOUNT=infinite',
+      // the production pad profile (dominit.c shield_large): batched VNNI refills, the vector CRT and ChaCha16 masks, and
+      // a deeper ring per group so an answer's first hundred tokens never wait on the bank
+      'SHIELDED_REFILL_BATCH=64', 'SHIELDED_REFILL_VECTOR_CRT=1', 'SHIELDED_MASK_CHACHA16=1', 'SHIELDED_REFILL_UNIT=32',
+      'SHIELDED_REFILL_COST_PRIORITY=1', ...(shield.experts ? [] : ['SHIELDED_POOL_DEPTH=128'])];
     // --shield-plain-gpu: what Shield OFF means. A plain engine on one of the host's cards serves the same model
     // unmasked (the host sees the tokens), and the guest's runtime opens its sessions there while the switch is off
     // (wasmtime-nn-remote.patch). It is reached over the first measured route; without it, off computes on the
@@ -453,7 +464,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       if (!m || +m[1] < 1 || +m[1] > +m[2] || +m[2] > 512) throw new Error('--shield-experts takes N/L: the first N of the model\'s L layers');
       const local = [];
       for (let l = +m[1]; l < +m[2]; l++) for (const w of ['ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps']) local.push(`blk.${l}.${w}.weight`);
-      const lines = ['SHIELDED_EXPERT_OFFLOAD=1', 'SHIELDED_EXPERT_BATCH=2', 'SHIELDED_MIN_MACS=1000000', 'SHIELDED_FIELD_THREADS=8', 'SHIELDED_POOL_DEPTH=8',
+      const lines = ['SHIELDED_EXPERT_OFFLOAD=1', 'SHIELDED_EXPERT_BATCH=2', 'SHIELDED_MIN_MACS=1000000', 'SHIELDED_FIELD_THREADS=2', 'SHIELDED_POOL_DEPTH=8',
         'SHIELDED_MAX_M=8',   // per-expert scratch on the card scales with this; 64 would triple each expert's footprint
         ...(local.length ? [`SHIELDED_LOCAL_SITES=${local.join(',')}`] : [])];
       envLines.push(...lines);
