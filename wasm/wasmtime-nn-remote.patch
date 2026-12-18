@@ -39,7 +39,7 @@ diff --git a/crates/wasi-nn/src/remote.rs b/crates/wasi-nn/src/remote.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/wasi-nn/src/remote.rs
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,452 @@
 +//! Enclave: a preloaded graph whose execution contexts can run in ANOTHER wasmtime process.
 +//!
 +//! `enclave run --shield` keeps the model inside the guest and sends its matrix products to the host's card under
@@ -52,7 +52,10 @@ new file mode 100644
 +//!
 +//!   the host:  `ENCLAVE_NN_SERVE=127.0.0.1:PORT`  serve every preloaded graph of this process to loopback clients
 +//!              (one thread a connection, one execution context a connection);
-+//!   the guest: `ENCLAVE_NN_PLAIN_ADDR=IP:PORT`    where that service is reached from here,
++//!   the guest: `ENCLAVE_NN_PLAIN_ADDR=IP:PORT[,IP:PORT…]`  where that service is reached from here: one address a
++//!              copy of the model (a replica, on its own card or cards). A new session goes to the replica with the
++//!              fewest open sessions here, skipping any at `ENCLAVE_NN_PLAIN_SLOTS` (its session cap) while another has
++//!              room, so streams spread over the cards first and share a card only once every card is busy,
 +//!              `ENCLAVE_NN_PLAIN_MODELS=a,b`      the preloaded graphs it serves (others always run here),
 +//!              `ENCLAVE_NN_PLAIN_FILE=/path`      a context opens remotely while this path EXISTS.
 +//!
@@ -227,6 +230,16 @@ new file mode 100644
 +    r: BufReader<TcpStream>,
 +    w: BufWriter<TcpStream>,
 +    dead: bool,
++    /// the open-session count of the replica this context holds a place in, released when the context ends
++    open: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
++}
++
++impl Drop for RemoteContext {
++    fn drop(&mut self) {
++        if let Some(n) = self.open.take() {
++            n.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
++        }
++    }
 +}
 +
 +impl RemoteContext {
@@ -236,7 +249,7 @@ new file mode 100644
 +        let _ = s.set_nodelay(true);
 +        // a load or a long prefill on the far side is minutes, not seconds; a dead peer still ends the call
 +        let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
-+        let mut c = RemoteContext { r: BufReader::new(s.try_clone().map_err(gone)?), w: BufWriter::new(s), dead: false };
++        let mut c = RemoteContext { r: BufReader::new(s.try_clone().map_err(gone)?), w: BufWriter::new(s), dead: false, open: None };
 +        (|| -> io::Result<()> {
 +            c.w.write_all(MAGIC)?;
 +            w_str(&mut c.w, name)?;
@@ -296,18 +309,54 @@ new file mode 100644
 +    }
 +}
 +
++/// One copy of the model on the host: where it is reached, and how many of this guest's sessions it holds now.
++struct Replica {
++    addr: SocketAddr,
++    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
++}
++
 +/// A preloaded graph with the switch in front of it.
 +struct SwitchGraph {
 +    local: Graph,
 +    name: String,
-+    addr: SocketAddr,
++    replicas: std::sync::Arc<Vec<Replica>>,
++    slots: usize,
 +    file: PathBuf,
++}
++
++impl SwitchGraph {
++    /// Spread first, then pack: the replica with the fewest open sessions, preferring one below its session cap; an
++    /// unreachable replica is passed over for the next (and is an error only when none answers).
++    fn open_remote(&self) -> Result<RemoteContext, BackendError> {
++        use std::sync::atomic::Ordering::SeqCst;
++        let mut order: Vec<usize> = (0..self.replicas.len()).collect();
++        order.sort_by_key(|&i| {
++            let n = self.replicas[i].open.load(SeqCst);
++            (n >= self.slots, n, i)
++        });
++        let mut last = None;
++        for i in order {
++            let rp = &self.replicas[i];
++            rp.open.fetch_add(1, SeqCst);
++            match RemoteContext::open(rp.addr, &self.name) {
++                Ok(mut c) => {
++                    c.open = Some(rp.open.clone());
++                    return Ok(c);
++                }
++                Err(e) => {
++                    rp.open.fetch_sub(1, SeqCst);
++                    last = Some(e);
++                }
++            }
++        }
++        Err(last.unwrap_or_else(|| err("[plain_gpu] no host plain engine is configured")))
++    }
 +}
 +
 +impl BackendGraph for SwitchGraph {
 +    fn init_execution_context(&self) -> Result<ExecutionContext, BackendError> {
 +        if self.file.exists() {
-+            let ctx: Box<dyn BackendExecutionContext> = Box::new(RemoteContext::open(self.addr, &self.name)?);
++            let ctx: Box<dyn BackendExecutionContext> = Box::new(self.open_remote()?);
 +            return Ok(ctx.into());
 +        }
 +        self.local.init_execution_context()
@@ -322,16 +371,26 @@ new file mode 100644
 +    else {
 +        return;
 +    };
-+    let Ok(addr) = addr.parse::<SocketAddr>() else {
-+        eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_ADDR={addr} is not IP:PORT; the plain engine is not wired");
++    let mut addrs = Vec::new();
++    for a in addr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
++        let Ok(a) = a.parse::<SocketAddr>() else {
++            eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_ADDR={addr}: {a} is not IP:PORT; the plain engine is not wired");
++            return;
++        };
++        addrs.push(a);
++    }
++    if addrs.is_empty() {
 +        return;
-+    };
++    }
++    let slots = std::env::var("ENCLAVE_NN_PLAIN_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(usize::MAX);
++    let replicas = std::sync::Arc::new(addrs.iter().map(|&addr| Replica { addr, open: Default::default() }).collect::<Vec<_>>());
 +    for name in models.split(',').map(str::trim).filter(|s| !s.is_empty()) {
 +        match graphs.remove(name) {
 +            Some(local) => {
-+                let g: Box<dyn BackendGraph> = Box::new(SwitchGraph { local, name: name.to_string(), addr, file: PathBuf::from(&file) });
++                let g: Box<dyn BackendGraph> = Box::new(SwitchGraph { local, name: name.to_string(), replicas: replicas.clone(), slots, file: PathBuf::from(&file) });
 +                graphs.insert(name.to_string(), g.into());
-+                eprintln!("wasi-nn: {name}: sessions open on the host's plain engine at {addr} while {file} exists");
++                let list = addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
++                eprintln!("wasi-nn: {name}: sessions open on the host's plain engine{} at {list} while {file} exists", if addrs.len() > 1 { "s" } else { "" });
 +            }
 +            None => eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_MODELS names {name}, which is not preloaded here"),
 +        }

@@ -360,6 +360,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   // Shield: the backend + calibration + broker into the image, and a worker on the host for this guest alone
   let shieldUnit = null, shieldArgs = null;
   let plainUnit = null, plainArgs = null, plainLog = null;
+  const plains = [];   // one { unit, args, log, gpu, port } per replica of the plain engine
   if (shield) {
     if (volumes.length < 1) throw new Error('--shield masks a model: give its --volume first (further volumes run unmasked on the guest CPUs)');
     for (const [k, f] of [['backend', shield.backend], ['calibration', shield.calib], ['worker', shield.worker]])
@@ -400,26 +401,43 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       const mdir = path.join(W, 'plain-models'), link = path.join(mdir, volumes[0].name);
       fs.rmSync(mdir, { recursive: true, force: true }); fs.mkdirSync(mdir); fs.symlinkSync(src, link);
       fs.writeFileSync(path.join(W, 'plain-idle.wat'), PLAIN_IDLE_WAT);
-      forwards = [{ name: 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port}` }, ...forwards];
-      envLines.push('ENCLAVE_NN_PLAIN_ADDR=127.64.0.10:7411', `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
-      plainUnit = `enclave-run-${name}-plain`;
-      const plog = path.join(W, 'plain-engine.log');
+      // REPLICAS: --shield-plain-gpu A;B is two copies of the model, one per card (a comma inside one, A,B, splits a
+      // copy across cards). The guest spreads sessions over them, fewest open first, and packs a card only once every
+      // card holds its share (wasmtime-nn-remote.patch, ENCLAVE_NN_PLAIN_ADDR list).
+      const groups = String(pl.gpu).split(';').map((g) => g.trim()).filter(Boolean);
+      const sessions = shield.sessions || 16, ctx = Math.max(16384, sessions * 4096);
+      for (const [i] of groups.entries()) {
+        const port = pl.port + i;
+        if (i && new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host: choose another --shield-plain-port`);
+      }
+      forwards = [...groups.map((g, i) => ({ name: i ? `enclave-plain-gpu${i + 1}` : 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port + i}` })), ...forwards];
+      envLines.push(`ENCLAVE_NN_PLAIN_ADDR=${groups.map((g, i) => `127.64.0.${10 + i}:7411`).join(',')}`, `ENCLAVE_NN_PLAIN_SLOTS=${sessions}`,
+        `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
+      for (const [i, gpu] of groups.entries()) {
+      const unitName = i ? `enclave-run-${name}-plain${i + 1}` : `enclave-run-${name}-plain`, port = pl.port + i;
+      const plog = path.join(W, i ? `plain-engine-${i + 1}.log` : 'plain-engine.log');
       // Few CPU threads and a high CPU weight: every layer is on the card, but the engine's CPU pool still meets at
       // a barrier on each graph, and 32 threads beside a guest minting pads on its vCPUs got preempted there
       // (113-153 tok/s alone, 49-64 right after Shield-on turns, 2026-12-17).
       // LOAD_MODE=none + MemoryLow: the weights go into anonymous memory the cap does not reclaim. Mapped from a USB
       // volume, the 11.5 GB per-layer embedding table (read on the host every token) was evicted under the cap and
       // read from the disk again while generating.
-      plainArgs = ['systemd-run', '--user', `--unit=${plainUnit}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0', '-p', 'MemoryLow=16G',
+      const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0', '-p', 'MemoryLow=16G',
         '-p', 'CPUWeight=1000', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
-        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${pl.gpu}`,
+        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${gpu}`,
         '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
-        '-E', 'ENCLAVE_GGML_N_CTX=16384', '-E', 'ENCLAVE_GGML_MAX_SESSIONS=4', '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
+        // SESSIONS: concurrent sequences per copy (--shield-sessions, 16 by default) out of one KV pool of 4096 tokens a
+        // session; the hybrid model keeps attention for few layers, so 64k tokens cost about 1.3 GB on the card
+        '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
         // a draft model for speculative decode (the app's "draft":"mtp" drives it): 78 -> 106-136 tok/s on the 35B
         ...(pl.draft ? ['-E', `ENCLAVE_GGML_DFLASH2=${path.resolve(pl.draft)}`, '-E', 'ENCLAVE_GGML_DFLASH2_NGL=99', '-E', 'ENCLAVE_GGML_N_RS_SEQ=3'] : []),
-        '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${pl.port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
+        '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
         path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, path.join(W, 'plain-idle.wat')];
-      plainLog = plog;
+      plains.push({ unit: unitName, args, log: plog, gpu, port });
+      }
+      plainUnit = plains[0].unit; plainArgs = plains[0].args; plainLog = plains[0].log;
+      // the guest's own masked engine takes the same session count (dominit.c reads these from the env file)
+      envLines.push(`ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, `ENCLAVE_GGML_N_CTX=${ctx}`);
     }
     if (shield.experts) {
       const m = /^(\d+)\/(\d+)$/.exec(shield.experts);
@@ -496,10 +514,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     await sleep(1500);
     if (!unitActive(shieldUnit)) throw new Error(`the Shield worker did not stay up:\n${(() => { try { return fs.readFileSync(path.join(W, 'shield-worker.log'), 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })()}`);
   }
-  if (plainArgs) {
-    spawnSync('systemctl', ['--user', 'stop', plainUnit]);
-    log(`starting the plain engine for Shield off (${shield.plain.gpu}, unmasked, loopback port ${shield.plain.port})`);
-    must(root, plainArgs, 'starting the plain engine');
+  for (const p of plains) {
+    spawnSync('systemctl', ['--user', 'stop', p.unit]);
+    log(`starting the plain engine for Shield off (${p.gpu}, unmasked, loopback port ${p.port})`);
+    must(root, p.args, 'starting the plain engine');
   }
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
   const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
@@ -523,15 +541,15 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (short) { stop(name); throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): ${short[0].replace(/^DOM /, '')}. Give more --mem`); }
   }
   if (shield && !/DOM Shield \(local run\)/.test(fs.readFileSync(serial, 'latin1'))) { stop(name); throw new Error('the guest came up without Shield: see `enclave local logs ' + name + '`'); }
-  if (plainUnit) {
-    // it loaded beside the guest; the switch is only offered once it serves
-    if (!await waitFor(plainLog, /wasi-nn: serving /, 600000, () => unitActive(plainUnit))) {
-      const tail = (() => { try { return fs.readFileSync(plainLog, 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })();
+  for (const p of plains) {
+    // each copy loaded beside the guest; the switch is only offered once they serve
+    if (!await waitFor(p.log, /wasi-nn: serving /, 600000, () => unitActive(p.unit))) {
+      const tail = (() => { try { return fs.readFileSync(p.log, 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })();
       stop(name);
-      throw new Error(`the plain engine did not come up:\n${tail}`);
+      throw new Error(`the plain engine on ${p.gpu} did not come up:\n${tail}`);
     }
-    meta.plainUnit = plainUnit; meta.plainGpu = shield.plain.gpu;
   }
+  if (plains.length) { meta.plainUnit = plains[0].unit; meta.plainUnits = plains.map((p) => p.unit); meta.plainGpu = shield.plain.gpu; }
   let routeUnit = null;
   if (routeArgs) {
     routeUnit = `enclave-run-${name}-routes`;
@@ -583,7 +601,7 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
   };
   // what the verdict was held to, for the app's attestation dialog (CONNECT_PATH)
   // every card each mode runs on: --shield-gpu and --shield-plain-gpu are CUDA_VISIBLE_DEVICES lists (A,B splits the model)
-  const cardsOf = (list) => String(list || '').split(',').map((u) => u.trim()).filter(Boolean);
+  const cardsOf = (list) => String(list || '').split(/[,;]/).map((u) => u.trim()).filter(Boolean);
   const gpus = { shield: cardsOf(meta.shield?.gpu).map(gpuInfo), plain: cardsOf(meta.shield?.plain?.gpu).map(gpuInfo) };
   const describe = () => ({ expected: { measurement: at.measurement, appId: at.appId, source: 'built on this machine by enclave run' },
     checks: ['AMD SEV-SNP report signed by this chip\'s VCEK, chained to AMD\'s root', 'fresh: bound to this proxy\'s nonce',
@@ -636,7 +654,7 @@ export function stop(name) {
   if (!meta) throw new Error(`no local guest named "${name}"`);
   if (meta.fwdUnit) spawnSync('systemctl', ['--user', 'stop', meta.fwdUnit]);
   if (meta.shieldUnit) spawnSync('systemctl', ['--user', 'stop', meta.shieldUnit]);
-  spawnSync('systemctl', ['--user', 'stop', `enclave-run-${name}-plain`]);
+  for (const u of meta.plainUnits || [`enclave-run-${name}-plain`]) spawnSync('systemctl', ['--user', 'stop', u]);
   if (meta.routeUnit) spawnSync('systemctl', ['--user', 'stop', meta.routeUnit]);
   if (meta.padBank) fs.rmSync(meta.padBank, { force: true });   // sealed under keys that died with the guest
   const was = unitActive(meta.unit);

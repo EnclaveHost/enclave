@@ -327,6 +327,8 @@ static void shield_local_env_read(void) {
         if (nl) *nl = 0;
         /* the plain engine Shield OFF opens its sessions on (wasmtime's ENCLAVE_NN_PLAIN_*): measured like the rest */
         if (strncmp(line, "ENCLAVE_NN_PLAIN_", 17) == 0 && strchr(line, '=')) sl_env[sl_env_n++] = line;
+        /* how many sessions the masked engine holds at once, and its KV pool: sizing, measured like the rest */
+        else if ((strncmp(line, "ENCLAVE_GGML_MAX_SESSIONS=", 26) == 0 || strncmp(line, "ENCLAVE_GGML_N_CTX=", 19) == 0)) sl_env[sl_env_n++] = line;
         else if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
             && !strstr(line, "SHIELDED_WORKERS=") && !strstr(line, "SHIELDED_SHM") && !strstr(line, "SHIELDED_CALIB=") && !strstr(line, "SHIELDED_PAD_SPILL="))
             sl_env[sl_env_n++] = line;
@@ -1019,9 +1021,10 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             envp[ei++] = "GGML_BACKEND_PATH=/rt/backends/libggml-shielded.so";
             /* the image's own settings first: getenv takes the first match, so they win over the defaults below */
             for (int q = 0; q < sl_env_n && ei < 50; q++) envp[ei++] = sl_env[q];
-            /* a tool-using turn holds more than one session (the turn, its router pass, a sub-agent) */
-            envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=4";
-            envp[ei++] = "ENCLAVE_GGML_N_CTX=16384";
+            /* many chats at once, and a tool-using turn holds more than one session (the turn, its router pass, a
+             * sub-agent): 16 by default, 4096 tokens of KV pool each (enclave run --shield-sessions sets both) */
+            envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=16";
+            envp[ei++] = "ENCLAVE_GGML_N_CTX=65536";
             envp[ei++] = "ENCLAVE_GGML_POOLED=1";
             /* no draft head in the masked engine: its rejected drafts are not rolled back cleanly (garbled text at
              * 7 tok/s with "draft":"mtp", 2026-12-17) and drafting never paid under masking. A config that drafts still
