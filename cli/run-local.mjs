@@ -373,10 +373,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 9501 || port === 9502) throw new Error('--shield-port is 1024-65535 and never 9501/9502 (the production workers)');
     const busy = sh(root, ['ss', '-lH', '--vsock']).stdout || '';
     if (new RegExp(`:${port}\\b`).test(busy)) throw new Error(`vsock port ${port} is already in use on this host: choose another --shield-port`);
-    // compute and refill threads (dominit's SHIELDED_LOCAL_SPEC). Half the vCPUs compute: with the vCPUs pinned and the
-    // team spinning, 8 of 16 measured 19.6-21.5 tok/s, 11 17-19.5, and 14 stalled one answer for a minute (spinning
-    // threads past the vCPUs). Refill threads mint the bank while idle (6: 14.5 TMAC in 70-80 s) and sleep otherwise
-    const threads = Math.max(1, Math.min(64, shield.threads || Math.ceil(vcpus / 2)));
+    // compute and refill threads (dominit's SHIELDED_LOCAL_SPEC). With the vCPUs pinned, the team spinning and the ring kept
+    // (SHIELDED_SHM_SPIN_US), 10 of 16 measured 19.6-20.1 tok/s, 11 19.3-19.5, 8 17.6-17.9, and 14 stalled one answer for a
+    // minute (spinning threads past the vCPUs). Refill threads mint the bank while idle (6: 14.5 TMAC in 70-80 s) and sleep otherwise
+    const threads = Math.max(1, Math.min(64, shield.threads || (vcpus >= 12 ? vcpus - 6 : Math.ceil(vcpus / 2))));
     const refill = Math.max(1, Math.min(64, shield.refill || Math.max(1, Math.min(6, vcpus - threads))));
     const reserve = Math.floor(shield.vramGb * 0.9 * 2 ** 30), vram = modelBytes + 4 * 2 ** 30;
     Object.assign(buildEnv, { SHIELD_LOCAL_BACKEND: path.resolve(shield.backend), SHIELD_LOCAL_CALIB: path.resolve(shield.calib),
@@ -393,7 +393,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // the production pad profile (dominit.c shield_large): batched VNNI refills, the vector CRT and ChaCha16 masks, and
       // a deeper ring per group so an answer's first hundred tokens never wait on the bank
       'SHIELDED_REFILL_BATCH=64', 'SHIELDED_REFILL_VECTOR_CRT=1', 'SHIELDED_MASK_CHACHA16=1', 'SHIELDED_REFILL_UNIT=32',
-      'SHIELDED_REFILL_COST_PRIORITY=1', ...(shield.experts ? [] : ['SHIELDED_POOL_DEPTH=128']),
+      'SHIELDED_REFILL_COST_PRIORITY=1',
+      // 128 pads deep per dense group, 8 when experts are offloaded: with ~15k expert groups the bank row is ~92 MB and deep
+      // dense rings kept the refill threads importing through the decode (8.2 tok/s at 128 against 16 at 8, 2026-12-18)
+      `SHIELDED_POOL_DEPTH=${shield.experts ? 8 : 128}`,
       // how long the engine waits on the ring before it sends the frame on the socket instead; three misses in a row and
       // it stays on the socket for good (~120 us an exchange against 31). 3 ms was missed while a fresh worker captured
       // its graphs, after every worker restart; a hung worker still falls back, 200 ms later
@@ -468,7 +471,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       if (!m || +m[1] < 1 || +m[1] > +m[2] || +m[2] > 512) throw new Error('--shield-experts takes N/L: the first N of the model\'s L layers');
       const local = [];
       for (let l = +m[1]; l < +m[2]; l++) for (const w of ['ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps']) local.push(`blk.${l}.${w}.weight`);
-      const lines = ['SHIELDED_EXPERT_OFFLOAD=1', 'SHIELDED_EXPERT_BATCH=2', 'SHIELDED_MIN_MACS=1000000', 'SHIELDED_FIELD_THREADS=2', 'SHIELDED_POOL_DEPTH=8',
+      const lines = ['SHIELDED_EXPERT_OFFLOAD=1', 'SHIELDED_EXPERT_BATCH=2', 'SHIELDED_MIN_MACS_EXPERT=1000000', 'SHIELDED_FIELD_THREADS=2', 'SHIELDED_POOL_DEPTH_EXPERT=8',
         'SHIELDED_MAX_M=8',   // per-expert scratch on the card scales with this; 64 would triple each expert's footprint
         ...(local.length ? [`SHIELDED_LOCAL_SITES=${local.join(',')}`] : [])];
       envLines.push(...lines);
