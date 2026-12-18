@@ -53,7 +53,15 @@ start)
   case "$mode" in
     snp)   MACH="-machine q35,accel=kvm,confidential-guest-support=sev0,memory-backend=ram1
                   -object sev-snp-guest,id=sev0,cbitpos=51,reduced-phys-bits=1,kernel-hashes=$KERNEL_HASHES${HD_OPT:-}
-                  -object memory-backend-memfd,id=ram1,size=${mem}M,share=true" ;;
+                  -object memory-backend-memfd,id=ram1,size=${mem}M,share=true"
+           # a local Shield guest's cached ring: guest RAM on a named file the worker can map, so the pages the guest
+           # SHARES for its rings (and only those are ever host-readable) are reachable from the worker cached
+           if [ -f "$img.shield-guest-ram" ]; then
+             gram=$(cat "$img.shield-guest-ram")
+             case "$gram" in /dev/shm/*) ;; *) echo "the guest RAM file must be under /dev/shm" >&2; exit 2 ;; esac
+             case "$gram" in *,*) echo "commas are forbidden in QEMU asset paths" >&2; exit 2 ;; esac
+             MACH="${MACH%-object memory-backend-memfd*}-object memory-backend-file,id=ram1,size=${mem}M,share=on,mem-path=$gram"
+           fi ;;
     plain) [ -z "${DOMAIN_RELEASE_DIR:-}" ] || { echo "pinned SNP release cannot launch as plain KVM" >&2; exit 2; }
            MACH="-machine q35,accel=kvm"
            # The verifying firmware refuses to boot a guest with no kernel hash table, and a plain guest has no

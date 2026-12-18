@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
@@ -330,6 +331,9 @@ static void shield_local_env_read(void) {
         /* how many sessions the masked engine holds at once, and its KV pool: sizing, measured like the rest */
         else if ((strncmp(line, "ENCLAVE_GGML_MAX_SESSIONS=", 26) == 0 || strncmp(line, "ENCLAVE_GGML_N_CTX=", 19) == 0
                   || strncmp(line, "ENCLAVE_GGML_PARK_SLOTS=", 24) == 0)) sl_env[sl_env_n++] = line;
+        /* how the CPU backend's OpenMP team waits between graph pieces: a wake from sleep is an IPI, which costs a
+         * VM exit in an SNP guest, and a masked step is cut into hundreds of pieces. Scheduling only, measured. */
+        else if (strncmp(line, "GOMP_SPINCOUNT=", 15) == 0 || strncmp(line, "OMP_WAIT_POLICY=", 16) == 0) sl_env[sl_env_n++] = line;
         else if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
             && !strstr(line, "SHIELDED_WORKERS=") && !strstr(line, "SHIELDED_SHM") && !strstr(line, "SHIELDED_CALIB=") && !strstr(line, "SHIELDED_PAD_SPILL="))
             sl_env[sl_env_n++] = line;
@@ -551,6 +555,31 @@ static int shield_rings_n(int cards) {
 }
 
 static int shield_rings(void) { return shield_rings_n(2); }
+
+/* THE CACHED RING (local Shield runs). The ivshmem BAR above maps only uncached (write-combining) in a confidential
+ * guest, so the engine's reads of every reply miss the cache line by line: 95-160 us an exchange measured here
+ * against 39 us for the same exchange against a cached host file. Instead the 64 MiB of rings come from the kernel's
+ * system_cc_shared dma-buf heap: ordinary write-back pages the kernel converts to SHARED (unencrypted, host-visible,
+ * as virtio's bounce buffers are). The engine tags each page of a ring with a fresh nonce and its index before it
+ * attaches and names the nonce in a descriptor in the BAR (shielded-wire.c); the worker finds the tagged pages in the
+ * guest's RAM backing file, where shared pages live, and maps them in order. Nothing private is involved: these
+ * pages carry exactly what the BAR carried, masked data, and the host could already read them. Any failure on the
+ * worker's side keeps the BAR rings, and the engine falls back to its socket when the ring goes unanswered. */
+#define SHIELD_CRING_FD 196
+static int shield_cring_fd = -1;
+struct sl_dma_heap_alloc { uint64_t len; uint32_t fd; uint32_t fd_flags; uint64_t heap_flags; };
+#define SL_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct sl_dma_heap_alloc)
+static int shield_cring_setup(void) {
+    const size_t total = 67108864;
+    int heap = open("/dev/dma_heap/system_cc_shared", O_RDWR | O_CLOEXEC);
+    if (heap < 0) return -1;
+    struct sl_dma_heap_alloc a = { total, 0, O_RDWR | O_CLOEXEC, 0 };
+    const int rc = ioctl(heap, SL_DMA_HEAP_IOCTL_ALLOC, &a);
+    close(heap);
+    if (rc != 0) return -2;
+    shield_cring_fd = (int)a.fd;   /* kept (close-on-exec) by init; spawn() hands it to the app as SHIELD_CRING_FD */
+    return 1;
+}
 
 #define SPAWN_QUIET 1
 #define SPAWN_DROP 2
@@ -1054,7 +1083,11 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
                 envp[ei++] = "SHIELDED_PAD_SPILL_PARTS=1";
                 envp[ei++] = "SHIELDED_PAD_SPILL_BUSY_THREADS=0";   /* mint only while idle: a request takes its pads from the bank */
             }
-            if (shield_local_ring) {
+            if (shield_local_ring && shield_cring_fd >= 0 && dup2(shield_cring_fd, SHIELD_CRING_FD) == SHIELD_CRING_FD) {
+                envp[ei++] = "SHIELDED_SHM=fd:196";   /* dup2 clears CLOEXEC: the cached ring, for the app alone */
+                envp[ei++] = "SHIELDED_SHM_BYTES=67108864";
+                envp[ei++] = "SHIELDED_SHM_RING=-1";
+            } else if (shield_local_ring) {
                 envp[ei++] = "SHIELDED_SHM=/dev/enclave-shielded-shm/card-0";
                 envp[ei++] = "SHIELDED_SHM_BYTES=67108864";
                 envp[ei++] = "SHIELDED_SHM_RING=-1";
@@ -1450,11 +1483,28 @@ int main(void) {
             usleep(10000);
         }
         shield_local = 1;
+        {   /* the guest's clock: the engine reads it several times an exchange, and a clocksource the vDSO cannot read
+             * (anything but tsc / kvm-clock) costs a VM exit per read in an SNP guest */
+            char cs[64] = "", av[256] = "";
+            FILE *f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
+            if (f) { if (!fgets(cs, sizeof cs, f)) cs[0] = 0; fclose(f); }
+            f = fopen("/sys/devices/system/clocksource/clocksource0/available_clocksource", "r");
+            if (f) { if (!fgets(av, sizeof av, f)) av[0] = 0; fclose(f); }
+            cs[strcspn(cs, "\n")] = 0; av[strcspn(av, "\n")] = 0;
+            printf("DOM clocksource: %s (available: %s)\n", cs, av);
+        }
         shield_local_env_read();
         if (sl_env_n) printf("DOM Shield (local run): %d measured engine settings\n", sl_env_n);
         /* the ring is the host's to give (availability, like the worker): masked data only ever crosses it, and
          * without one the engine uses the broker's socket route */
         shield_local_ring = shield_rings_n(1) == 0;
+        int want_cring = 0;
+        for (int q = 0; q < sl_env_n; q++) if (strcmp(sl_env[q], "SHIELDED_CACHED_RING=1") == 0) want_cring = 1;
+        if (shield_local_ring && want_cring) {
+            const int cr = shield_cring_setup();
+            if (cr > 0) printf("DOM Shield (local run): cached ring: 64 MiB of shared write-back pages for the engine; it names them to the worker at attach\n");
+            else printf("DOM Shield (local run): cached ring unavailable (step %d); the BAR rings serve\n", -cr);
+        }
         printf("DOM Shield (local run): the model's dense products go to the worker on host vsock port %u under one-time pads; replies are verified here\n", shield_local_port);
         printf("DOM Shield (local run): masked-data ring %s\n", shield_local_ring ? "mapped" : "absent, using the socket route");
         printf("DOM Shield (local run): pad bank %s\n", shield_local_bank_find() ? "attached; pads are minted while idle and read back under load" : "absent; pads are minted as they are used");

@@ -359,6 +359,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   }
   // Shield: the backend + calibration + broker into the image, and a worker on the host for this guest alone
   let shieldUnit = null, shieldArgs = null;
+  // the cached ring (dominit.c shield_cring_setup): the guest's rings in shared write-back pages instead of the
+  // uncached BAR. In an SNP guest an exchange fell from 132-149 us to 31 us (host client on the same worker: 33 us)
+  // and Qwen4-35B decode from 13.3 to 20.5 tok/s, 2026-12-18. ENCLAVE_SHIELD_CACHED_RING=0 keeps the BAR rings.
+  const cachedRing = process.env.ENCLAVE_SHIELD_CACHED_RING !== '0';
   let plainUnit = null, plainArgs = null, plainLog = null;
   const plains = [];   // one { unit, args, log, gpu, port } per replica of the plain engine
   if (shield) {
@@ -454,15 +458,22 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         ...(local.length ? [`SHIELDED_LOCAL_SITES=${local.join(',')}`] : [])];
       envLines.push(...lines);
     }
+    // ENCLAVE_SHIELD_EXTRA_ENV: extra SHIELDED_* engine settings for a local experiment ("A=1;B=2"); measured like the rest
+    for (const kv of String(process.env.ENCLAVE_SHIELD_EXTRA_ENV || '').split(';').map((s) => s.trim()).filter(Boolean)) {
+      if (!/^(SHIELDED_[A-Z0-9_]+|GOMP_SPINCOUNT|OMP_WAIT_POLICY)=[^\n]*$/.test(kv)) throw new Error(`ENCLAVE_SHIELD_EXTRA_ENV: ${kv} is not a SHIELDED_NAME=value`);
+      const k = kv.split('=')[0], at = envLines.findIndex((l) => l.startsWith(k + '='));
+      if (at >= 0) envLines[at] = kv; else envLines.push(kv);
+    }
+    if (cachedRing) envLines.push('SHIELDED_CACHED_RING=1');
     fs.writeFileSync(path.join(W, 'shield-local-env'), envLines.join('\n') + '\n');
     buildEnv.SHIELD_LOCAL_ENV_FILE = path.join(W, 'shield-local-env');
     shieldUnit = `enclave-run-${name}-shield`;
     shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `MemoryMax=${Math.ceil(shield.vramGb + 8)}G`, '-p', 'MemorySwapMax=0', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
       '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []),
       path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), '--vsock-port', String(port), '--vram-gb', String(shield.vramGb),
-      '--shm', path.join(W, 'shield-ring')];
+      '--shm', shieldRing(name), ...(cachedRing ? ['--guest-ram', guestRam(name)] : [])];
     // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
-    fs.writeFileSync(path.join(W, 'shield-ring'), ''); fs.truncateSync(path.join(W, 'shield-ring'), 64 << 20);
+    fs.rmSync(shieldRing(name), { force: true }); fs.writeFileSync(shieldRing(name), '', { mode: 0o600 }); fs.truncateSync(shieldRing(name), 64 << 20);
   }
   // --forward NAME:PORT=HOST:PORT: a measured list of TCP destinations (m2/localbridge in the guest, local-forward here)
   let routeArgs = null;
@@ -502,7 +513,14 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const img = path.join(W, 'app.cpio.gz');
   const built = must(root, ['sh', 'isolation/m4/build-app-guest.sh', bundle, img, String(vcpus)], 'building the guest image', { env: buildEnv });
   if (volLines) fs.writeFileSync(`${img}.volumes`, volLines);
-  if (shield) fs.writeFileSync(`${img}.shield-ring`, path.join(W, 'shield-ring') + '\n');
+  if (shield) fs.writeFileSync(`${img}.shield-ring`, shieldRing(name) + '\n');
+  // the cached ring (dominit.c shield_cring_setup): guest RAM on a private /dev/shm file the worker maps the shared
+  // ring pages from. Created empty and 0600 here; QEMU sizes it. Removed again when the guest stops.
+  if (shield && cachedRing) {
+    const gram = guestRam(name);
+    fs.rmSync(gram, { force: true }); fs.writeFileSync(gram, '', { mode: 0o600 });
+    fs.writeFileSync(`${img}.shield-guest-ram`, gram + '\n');
+  }
   if (shield?.bankGb > 0) {
     // the pad bank: a sparse scratch file next to the guest's state (put the state directory on fast storage)
     const bank = path.join(shield.bankDir || W, `${name}.padbank`);
@@ -740,6 +758,12 @@ export async function shieldSwitch({ name, on = null, log = () => {} }) {
   } finally { a.connect.stop(); }
 }
 
+// the guest's RAM backing file for a local Shield guest (the cached ring); per user, per app name
+// the masked-data ring's backing file: on tmpfs, never on a disk filesystem, where writeback would write-protect
+// (and fault) the pages the guest and the worker write on every exchange
+function shieldRing(name) { return `/dev/shm/enclave-${process.getuid?.() ?? 0}-${name}.ring`; }
+function guestRam(name) { return `/dev/shm/enclave-${process.getuid?.() ?? 0}-${name}.ram`; }
+
 export function stop(name) {
   const meta = readMeta(name);
   if (!meta) throw new Error(`no local guest named "${name}"`);
@@ -750,6 +774,8 @@ export function stop(name) {
   if (meta.padBank) fs.rmSync(meta.padBank, { force: true });   // sealed under keys that died with the guest
   const was = unitActive(meta.unit);
   if (was) spawnSync('systemctl', ['--user', 'stop', meta.unit]);
+  fs.rmSync(guestRam(name), { force: true });
+  fs.rmSync(shieldRing(name), { force: true });
   return { name, stopped: was };
 }
 
