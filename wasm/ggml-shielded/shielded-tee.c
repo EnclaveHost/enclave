@@ -3100,6 +3100,35 @@ int sh_link_gemm_stride(sh_link *l, const int *nodes, size_t n_nodes,
     return SH_OK;
 }
 
+/* A FAILED CHECK THAT IS THE FIELD'S, NOT THE WORKER'S. Freivalds compares exact integer sums, so an honest product whose
+ * true value lies outside the field (an activation scale too aggressive for this input: the calibration saw four texts,
+ * and a prompt they did not cover wraps) fails exactly like a lie. Here the product is recomputed in the TEE, in exact
+ * integers, from its own copy of the weights: if the worker's reduced values equal the reduction of the truth
+ * EVERYWHERE, the worker was honest and the exact product replaces the reply; if one value differs, the caller fails
+ * closed as before. Nothing the worker sent is used either way. Rare (an input-driven wrap), and O(m*K*N) when it
+ * happens. Returns 1 when y now holds the exact product. */
+static uint64_t g_wrap_rescues;
+static int sh_wrap_rescue(const int8_t *w, int64_t K, int64_t N, const int64_t *x, int m, int64_t *y, int64_t ystr) {
+    if (!w || !x || !y || K <= 0 || N <= 0 || m <= 0) return 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (int r = 0; r < m; r++)
+            for (int64_t j = 0; j < N; j++) {
+                const int8_t *wr = w + (size_t)j * (size_t)K; const int64_t *xr = x + (size_t)r * (size_t)K;
+                int64_t sacc = 0;
+                for (int64_t k = 0; k < K; k++) sacc += (int64_t)wr[k] * xr[k];
+                int64_t *yv = &y[(size_t)r * (size_t)ystr + (size_t)j];
+                if (pass == 0) { if (*yv != sh_balanced(sacc)) return 0; }
+                else *yv = sacc;
+            }
+    g_wrap_rescues++;
+    return 1;
+}
+static void sh_wrap_said(const char *name, int m) {
+    if (g_wrap_rescues <= 20 || g_wrap_rescues % 1000 == 0)
+        fprintf(stderr, "[shielded] %s m=%d: the product left the field and the worker's reply was its exact reduction; computed in the TEE instead (%llu so far)\n",
+                name, m, (unsigned long long)g_wrap_rescues);
+}
+
 #define SH_PAIR_MAX 256
 static double g_pp_ms[5]; static long g_pp_n, g_pp_pairs, g_pp_miss;   /* paired exchange phases: pads, mask, wire, check, n */
 void sh_link_paired_profile(double *ms5, long *n3) { for (int i = 0; i < 5; i++) ms5[i] = g_pp_ms[i]; n3[0] = g_pp_n; n3[1] = g_pp_pairs; n3[2] = g_pp_miss; }
@@ -3219,7 +3248,21 @@ int sh_link_gemm_paired(sh_link *l, const int *nodes, size_t n,
             sh_par_for((int64_t)n, 1, sh_pair_check_fn, &pc);
             g_pp_ms[3] += now_ms() - t2;
             for (size_t i = 0; i < n; i++) l->macs += (uint64_t)l->nodes[nodes[i]].K * (uint64_t)l->nodes[nodes[i]].N;
-            const int bad = atomic_load(&pc.bad);
+            int bad = atomic_load(&pc.bad);
+            if (bad >= 0) {   /* every pair again, serially: honest wraps are recomputed in the TEE, any lie still fails */
+                bad = -1;
+                for (size_t i = 0; i < n && bad < 0; i++) {
+                    const sh_node *nd = &l->nodes[nodes[i]];
+                    const int32_t *ym = (const int32_t *)(rep.data + offs[i]);
+                    int64_t lhs[SH_FV_REPS], rhs[SH_FV_REPS]; bool ok = true;
+                    l->simd->unmask_fv(ym, up[i] + nd->u_off, nd->s32, SH_FV_REPS, nd->N, y_out[i], lhs);
+                    l->simd->fv_dots_x(x_field + i * (size_t)K, nd->st32, SH_FV_REPS, K, rhs);
+                    for (int q = 0; q < SH_FV_REPS; q++) ok = ok && lhs[q] == rhs[q];
+                    if (ok) continue;
+                    if (sh_wrap_rescue(nd->w, K, nd->N, x_field + i * (size_t)K, 1, y_out[i], nd->N)) sh_wrap_said(nd->name, 1);
+                    else bad = (int)i;
+                }
+            }
             if (bad >= 0) {
                 l->verify_fail++;
                 snprintf(l->err, sizeof l->err,
@@ -3516,6 +3559,7 @@ static int sh_link_gemm_stride_one(sh_link *l, const int *nodes, size_t n_nodes,
                 l->profile.unmask_lhs_ms += now_ms() - t3;
             }
             l->macs += (uint64_t)m * (uint64_t)nd->K * (uint64_t)nd->N;
+            if (!ok && sh_wrap_rescue(nd->w, K, nd->N, x_field, m, y, ystr)) { ok = true; sh_wrap_said(nd->name, (int)m); }
             if (!ok) {
                 l->verify_fail++;
                 snprintf(l->err, sizeof l->err,
