@@ -471,7 +471,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     }
     // ENCLAVE_SHIELD_EXTRA_ENV: extra SHIELDED_* engine settings for a local experiment ("A=1;B=2"); measured like the rest
     for (const kv of String(process.env.ENCLAVE_SHIELD_EXTRA_ENV || '').split(';').map((s) => s.trim()).filter(Boolean)) {
-      if (!/^(SHIELDED_[A-Z0-9_]+|GOMP_SPINCOUNT|OMP_WAIT_POLICY|ENCLAVE_GGML_N_RS_SEQ|ENCLAVE_GGML_LOAD_MTP|ENCLAVE_GGML_EXTRA_BUFTS|GGML_CPU_LIGHT_MACS)=[^\n]*$/.test(kv)) throw new Error(`ENCLAVE_SHIELD_EXTRA_ENV: ${kv} is not a SHIELDED_NAME=value`);
+      if (!/^(SHIELDED_[A-Z0-9_]+|GOMP_SPINCOUNT|OMP_WAIT_POLICY|ENCLAVE_GGML_N_RS_SEQ|ENCLAVE_GGML_LOAD_MTP|ENCLAVE_GGML_EXTRA_BUFTS|GGML_CPU_LIGHT_MACS|ENCLAVE_GGML_LOAD_MODE|ENCLAVE_GGML_LAZY_MODE)=[^\n]*$/.test(kv)) throw new Error(`ENCLAVE_SHIELD_EXTRA_ENV: ${kv} is not a SHIELDED_NAME=value`);
       const k = kv.split('=')[0], at = envLines.findIndex((l) => l.startsWith(k + '='));
       if (at >= 0) envLines[at] = kv; else envLines.push(kv);
     }
