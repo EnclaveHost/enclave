@@ -284,6 +284,27 @@ COPY wasmtime-nn-arbiter.patch /tmp/
 RUN git apply --check /tmp/wasmtime-nn-arbiter.patch \
  && git apply /tmp/wasmtime-nn-arbiter.patch
 
+# enclave wasi-nn ggml, after the arbiter (each is diffed against the tree the previous ones leave; none touches a file
+# the later patches below do, so their order against those is free):
+# mm37 end parks: a finished chat parked whole, so its next turn branches off its end instead of re-reading the answer.
+COPY wasmtime-nn-ggml-mm37-end-parks.patch /tmp/
+RUN git apply --check /tmp/wasmtime-nn-ggml-mm37-end-parks.patch \
+ && git apply /tmp/wasmtime-nn-ggml-mm37-end-parks.patch
+# mm38 boundary parks survive the idle heal: a quiet night no longer wipes a deployment's parked prompt prefix.
+COPY wasmtime-nn-ggml-mm38-boundary-parks-idle.patch /tmp/
+RUN git apply --check /tmp/wasmtime-nn-ggml-mm38-boundary-parks-idle.patch \
+ && git apply /tmp/wasmtime-nn-ggml-mm38-boundary-parks-idle.patch
+# remote contexts (Shield off): a preloaded graph's sessions open on the host's plain engine while a switch file exists,
+# spread over its replicas fewest-open first; the same binary serves them (ENCLAVE_NN_SERVE). Inert without those env vars.
+COPY wasmtime-nn-remote.patch /tmp/
+RUN git apply --check /tmp/wasmtime-nn-remote.patch \
+ && git apply /tmp/wasmtime-nn-remote.patch
+# batched decoding keeps the draft head fed ({"mtp_keep"}, {"mtp_catchup"}): a chat that shared an engine resumes
+# drafting once it is alone. Needs the matching shim (ell_mtp_harvest_row / ell_mtp_rows); inert for guests that never ask.
+COPY wasmtime-nn-ggml-batched-keep.patch /tmp/
+RUN git apply --check /tmp/wasmtime-nn-ggml-batched-keep.patch \
+ && git apply /tmp/wasmtime-nn-ggml-batched-keep.patch
+
 # enclave SHARED-EVERYTHING THREADS (SET): real OS threads for wasip2 guests,
 # via the component model's `thread.spawn-indirect` builtin. Guest side is
 # `enclave-wasipsetc-build` (clang -pthread + wasm/wasi-libc-set-threads.patch);

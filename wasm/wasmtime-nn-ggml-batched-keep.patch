@@ -1,5 +1,6 @@
 Batched decoding that keeps the draft head fed (crates/wasi-nn/src/backend/ggml.rs), on top of the ggml patch series
-(wasmtime-nn-ggml.patch, -arbiter, -mm37-end-parks, -mm38-boundary-parks-idle).
+(wasmtime-nn-ggml.patch, -arbiter, -mm37-end-parks, -mm38-boundary-parks-idle: diffed against the tree those produce,
+which is what Dockerfile.wasmtime builds; mm37's shadow bookkeeping wraps the keep step like any other submit).
 
 A speculative round takes the decode turn alone, so a chat beside other chats drops to plain steps that merge into one
 batch ([mtp_shared], mm31). Before this its draft head stopped being fed, so the chat stayed plain for the rest of its
@@ -13,7 +14,7 @@ Measured on the 35B (two V100-class cards, 128 tokens a chat): a chat alone 165 
 decode; a long chat that shared a card resumed drafting when it was alone again, with clean text.
 --- a/crates/wasi-nn/src/backend/ggml.rs
 +++ b/crates/wasi-nn/src/backend/ggml.rs
-@@ -239,6 +239,8 @@
+@@ -248,6 +248,8 @@
      ) -> *mut c_void;
      fn ell_mtp_free(m: *mut c_void);
      fn ell_mtp_harvest(m: *mut c_void, target_ctx: *mut c_void, seq: i32, n_rows: i32);
@@ -22,7 +23,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
      fn ell_mtp_observe(m: *mut c_void, seq: i32, pos0: i32, tokens: *const i32, n: i32) -> i32;
      fn ell_mtp_draft(
          m: *mut c_void,
-@@ -914,6 +916,8 @@
+@@ -933,6 +935,8 @@
      seq_id: i32,
      pos0: i32,
      tokens: Vec<i32>,
@@ -31,7 +32,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
  }
  
  /// A decoded output row in whichever form the engine produced it: the
-@@ -957,6 +961,8 @@
+@@ -976,6 +980,8 @@
      next_ticket: u64,
      pending: VecDeque<PendingItem>,
      results: HashMap<u64, Result<RowOut, String>>,
@@ -40,7 +41,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
      /// a leader is inside ell_decode_batch — exactly one at a time, and
      /// seq removal (Drop) must also wait on this
      decoding: bool,
-@@ -1265,6 +1271,7 @@
+@@ -1295,6 +1301,7 @@
              q: Mutex::new(DecodeQueue {
                  next_ticket: 0,
                  pending: VecDeque::new(),
@@ -48,19 +49,31 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
                  results: HashMap::new(),
                  decoding: false,
                  stepping: HashMap::new(),
-@@ -1299,6 +1306,11 @@
-     /// step against ~16 ms for the replayed single-sequence one, i.e. two
-     /// users were slower together than one user alone.
+@@ -1376,8 +1383,13 @@
+     }
+ 
      fn submit(&self, seq_id: i32, pos0: i32, tokens: Vec<i32>) -> Result<RowOut, String> {
 +        self.submit_keep(seq_id, pos0, tokens, 0).map(|(r, _)| r)
 +    }
 +
 +    /// `submit`, and (keep > 0) the step's row kept for this sequence's draft head: (row, rows kept so far).
 +    fn submit_keep(&self, seq_id: i32, pos0: i32, tokens: Vec<i32>, keep: i32) -> Result<(RowOut, i32), String> {
+         let toks = tokens.clone();
+-        let r = self.submit_unshadowed(seq_id, pos0, tokens);
++        let r = self.submit_unshadowed(seq_id, pos0, tokens, keep);
+         match r {
+             Ok(_) => self.sh_write(seq_id, pos0, &toks),
+             Err(_) => self.sh_poison(seq_id),
+@@ -1385,7 +1397,7 @@
+         r
+     }
+ 
+-    fn submit_unshadowed(&self, seq_id: i32, pos0: i32, tokens: Vec<i32>) -> Result<RowOut, String> {
++    fn submit_unshadowed(&self, seq_id: i32, pos0: i32, tokens: Vec<i32>, keep: i32) -> Result<(RowOut, i32), String> {
          if tokens.is_empty() {
              return Err("empty token batch".into());
          }
-@@ -1314,7 +1326,7 @@
+@@ -1401,7 +1413,7 @@
              let mut q = self.q.lock().unwrap();
              let t = q.next_ticket;
              q.next_ticket += 1;
@@ -69,7 +82,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
              if single {
                  // a plain one-token step: this sequence is generating, so it
                  // belongs to the cohort the leader holds the batch for
-@@ -1328,7 +1340,8 @@
+@@ -1415,7 +1427,8 @@
          let mut q = self.q.lock().unwrap();
          loop {
              if let Some(r) = q.results.remove(&ticket) {
@@ -79,7 +92,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
              }
              if !q.decoding && !q.pending.is_empty() {
                  // mm30: hold the batch for the rest of the cohort. This
-@@ -1338,7 +1351,8 @@
+@@ -1425,7 +1438,8 @@
                      continue;
                  }
                  if let Some(r) = q.results.remove(&ticket) {
@@ -89,7 +102,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
                  }
                  // become the leader: take from the front while it fits the
                  // batch, one item per sequence (positions within one call
-@@ -1371,9 +1385,26 @@
+@@ -1458,9 +1472,26 @@
                  // one merged decode = one turn on the card (see arbiter.rs);
                  // took the decode turn FIRST so a queued grant never blocks
                  // this graph's other callers from merging behind us
@@ -117,7 +130,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
                  };
                  {
                      let mut gperf = [0i64; 8];
-@@ -1384,6 +1415,9 @@
+@@ -1471,6 +1502,9 @@
                      }
                  }
                  q = self.q.lock().unwrap();
@@ -127,7 +140,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
                  for (it, res) in items.into_iter().zip(results) {
                      q.results.insert(it.ticket, res);
                  }
-@@ -3468,6 +3502,42 @@
+@@ -3800,6 +3834,42 @@
                  // of a ~28 ms round. [mtp_obs_failed] = the folded observe
                  // failed BEFORE any decode: recover exactly like the
                  // standalone path (explicit mtp_accept, then retry unfolded).
@@ -170,7 +183,7 @@ decode; a long chat that shared a card resumed drafting when it was alone again,
                  if let Some(mr) = inputs.iter().find(|nt| nt.name == "mtp_round") {
                      // mm32: first generation verb - resolve any deferred
                      // prompt and park it before the round decodes
-@@ -3757,6 +3827,29 @@
+@@ -4099,6 +4169,29 @@
                      }
                      return self.render_row(row, topk).map(Some);
                  }
