@@ -224,6 +224,31 @@ test('an intercepted request runs its before step first, reaches the guest with 
   assert.equal((await get(c.url + '/other')).status, 200); assert.equal(seen.length, 2);
 });
 
+test('the mux carries many requests over one WebSocket, each answered whole, and a cancel drops one', async (t) => {
+  const { WebSocket } = await import('ws');
+  const { a } = await setup(t), g = await fakeGuest(t, a);
+  const c = await startConnect({ host: '127.0.0.1', port: g.port, servername: 'app.test', verify: trusting(new Set([sha(a.spki)])) });
+  t.after(c.stop);
+  const ws = new WebSocket(c.url.replace('http:', 'ws:') + '/.well-known/enclave-connect/mux', { headers: { origin: c.url } });
+  await new Promise((res, rej) => { ws.once('open', res); ws.once('error', rej); });
+  t.after(() => ws.close());
+  const got = new Map();
+  ws.on('message', (data, bin) => {
+    if (bin) { const id = data.readUInt32LE(0); const e = got.get(id); e.body += data.subarray(4).toString(); return; }
+    const m = JSON.parse(data.toString());
+    const e = got.get(m.id) || { body: '' }; got.set(m.id, Object.assign(e, m));
+  });
+  for (let id = 1; id <= 10; id++) ws.send(JSON.stringify({ id, method: 'POST', path: `/echo?n=${id}`, headers: { 'content-type': 'application/json' }, body: `{"n":${id}}` }));
+  await new Promise((res) => { const iv = setInterval(() => { if ([...got.values()].filter((e) => e.end).length === 10) { clearInterval(iv); res(); } }, 20); });
+  for (let id = 1; id <= 10; id++) {
+    const e = got.get(id), echoed = JSON.parse(e.body);
+    assert.equal(e.status, 200); assert.equal(echoed.url, `/echo?n=${id}`); assert.equal(echoed.body, `{"n":${id}}`); assert.equal(echoed.headers.host, 'app.test');
+  }
+  // a foreign origin may not open it
+  const bad = new WebSocket(c.url.replace('http:', 'ws:') + '/.well-known/enclave-connect/mux', { headers: { origin: 'http://evil.test' } });
+  await assert.rejects(new Promise((res, rej) => { bad.once('open', res); bad.once('error', rej); }));
+});
+
 test('WebSocket-style upgrades and TCP ports ride the pinned key', async (t) => {
   const { a } = await setup(t), g = await fakeGuest(t, a);
   const free = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

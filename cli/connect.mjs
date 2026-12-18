@@ -18,6 +18,7 @@ import path from 'node:path';
 import { isIP } from 'node:net';
 import { randomBytes, createHash } from 'node:crypto';
 import { startConnector, parseBindings } from '../isolation/m2/port-connector.mjs';
+import { WebSocketServer } from 'ws';
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const MAX_DOC = 2 * 1024 * 1024;
@@ -26,6 +27,13 @@ const DROP_UP = ['proxy-authorization', 'proxy-connection', 'forwarded', 'x-forw
 const DROP_DOWN = ['strict-transport-security', 'alt-svc'];
 export class PinMismatch extends Error {}
 export const CONNECT_PATH = '/.well-known/enclave-connect';
+// MANY STREAMS, ONE SOCKET. A browser opens at most six HTTP/1.1 connections to an origin, and this loopback origin is
+// plain HTTP, so HTTP/1.1: a seventh chat streaming at once waited inside the browser - unsent - until an older one
+// finished. WebSockets have their own, far larger allowance, so a page may carry its requests over one, here: text
+// {id, method, path, headers, body} -> text {id, status, headers}, then binary frames [u32 id LE][bytes], then text
+// {id, end: true} (or {id, error}); {id, cancel: true} drops one. Answered by this proxy, never forwarded; each request
+// goes to the guest like any other, through the pinned agent.
+export const MUX_PATH = '/.well-known/enclave-connect/mux';
 
 // verify(doc, spki, nonce) -> { ok, reason?, measurement?, format? }. Throws only on a usage error.
 // relocate() -> { host?, port, verify, moved? } | null: where the guest is now, when the one this proxy attested stopped
@@ -144,7 +152,8 @@ export async function startConnect({ host, port = 443, servername = host, verify
   class PinnedAgent extends https.Agent {
     createConnection(options, cb) { pinned().then((s) => cb(null, s), cb); return undefined; }
   }
-  const agent = new PinnedAgent({ keepAlive: true, maxSockets: 16 }), upgradeAgent = new PinnedAgent({ keepAlive: false });
+  // 64: every chat streaming at once holds one (MUX_PATH carries them past the browser's six per origin)
+  const agent = new PinnedAgent({ keepAlive: true, maxSockets: 64 }), upgradeAgent = new PinnedAgent({ keepAlive: false });
 
   // Fail fast: no local port opens before the first passing verdict.
   await attest();
@@ -231,9 +240,11 @@ export async function startConnect({ host, port = 443, servername = host, verify
       res.once('close', () => { if (!res.writableFinished) up.destroy(); });
       req.pipe(up);
     });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 32 << 20 });
     server.on('upgrade', (req, socket, head) => {
       socket.on('error', () => {});
       if (!allowed(req)) { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return; }
+      if (req.url.split('?')[0] === MUX_PATH) { wss.handleUpgrade(req, socket, head, (ws) => muxSession(ws, req)); return; }
       const up = https.request({ host, port, method: req.method, path: req.url, headers: upHeaders(req), agent: upgradeAgent });
       up.once('upgrade', (res, remote, rest) => {
         const lines = [];
@@ -250,6 +261,37 @@ export async function startConnect({ host, port = 443, servername = host, verify
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(listen.port, listen.host, resolve); });
     localHost = `${listen.host}:${server.address().port}`; localOrigin = `http://${localHost}`;
+  }
+
+  function muxSession(ws, upReq) {
+    const live = new Map();
+    const sendJson = (o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      let m; try { m = JSON.parse(data.toString('utf8')); } catch { return; }
+      const id = m && Number.isInteger(m.id) && m.id >= 0 && m.id < 2 ** 32 ? m.id : null;
+      if (id === null) return;
+      if (m.cancel) { live.get(id)?.destroy(); live.delete(id); return; }
+      const path = typeof m.path === 'string' && m.path.startsWith('/') ? m.path : null;
+      const method = typeof m.method === 'string' && /^[A-Z]{3,7}$/.test(m.method) ? m.method : 'GET';
+      if (!path || path.startsWith(MUX_PATH)) return sendJson({ id, error: 'bad request' });
+      // the page's own request headers, as the browser sent them on the upgrade (cookies, language), with the call's
+      const fake = { headers: { ...upReq.headers, ...(m.headers && typeof m.headers === 'object' ? Object.fromEntries(Object.entries(m.headers).map(([k, v]) => [k.toLowerCase(), String(v)])) : {}) } };
+      for (const k of ['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']) delete fake.headers[k];
+      const body = typeof m.body === 'string' ? Buffer.from(m.body, 'utf8') : null;
+      if (body) fake.headers['content-length'] = String(body.length); else delete fake.headers['content-length'];
+      const up = https.request({ host, port, method, path, headers: upHeaders(fake), agent }, (reply) => {
+        sendJson({ id, status: reply.statusCode, headers: downHeaders(reply.headers) });
+        reply.on('data', (c) => { if (ws.readyState !== 1) return; const f = Buffer.allocUnsafe(4 + c.length); f.writeUInt32LE(id, 0); c.copy(f, 4); ws.send(f, { binary: true }); });
+        reply.on('end', () => { live.delete(id); sendJson({ id, end: true }); });
+        reply.on('error', (e) => { live.delete(id); sendJson({ id, error: e.message }); });
+      });
+      live.set(id, up);
+      up.once('error', (e) => { live.delete(id); sendJson({ id, error: e.message }); });
+      up.end(body || undefined);
+    });
+    ws.on('close', () => { for (const r of live.values()) r.destroy(); live.clear(); });
+    ws.on('error', () => {});
   }
 
   // A raw port: one pinned connection per local TCP connection or UDP peer, upgraded to the front's tunnel.
