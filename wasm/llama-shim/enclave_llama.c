@@ -240,6 +240,14 @@ void *ell_load_model(const char *path, int32_t n_gpu_layers) {
         else if (!strcmp(lz, "on"))   { p.lazy_mode = LLAMA_LAZY_MODE_ON; }
         else if (!strcmp(lz, "auto")) { p.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
     }
+    /* ENCLAVE_GGML_LOAD_MODE=none|mmap|mlock|mmap+mlock|dio|auto: how the file
+     * is read. With the default mapping, "off" above still leaves the table as
+     * page cache of the file: a slow volume (USB disk) is read again for every
+     * token whose rows were evicted, and a cgroup memory cap evicts them first.
+     * "none" reads the weights into anonymous memory instead. Unset = llama's
+     * default. */
+    const char *ld = getenv("ENCLAVE_GGML_LOAD_MODE");
+    if (ld && *ld) { p.load_mode = llama_load_mode_from_str(ld); }
 #ifdef ELL_SHIELD_SOURCE_LOADER
     return ell_shield_load_model(path, p);
 #else
