@@ -510,6 +510,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
             '-p', `StandardOutput=file:${olog}`, '-p', `StandardError=file:${olog}`, '-E', `CUDA_VISIBLE_DEVICES=${dev.uuid}`,
             '-E', `LD_LIBRARY_PATH=${p.dir}:${path.join(p.dir, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(p.dir, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
             '-E', 'ENCLAVE_GGML_N_CPU_MOE=all', '-E', `ENCLAVE_GGML_MOE_CACHE_MIB=${cacheMib}`, '-E', 'ENCLAVE_GGML_EXTRA_BUFTS=0',
+            // no MTP head: each session's MTP context wants ~520 MB of compute buffers on the card, and beside the
+            // expert cache the second one failed on an 8 GB card ("mtp_unavailable", 2026-12-18); without the head a
+            // drafting turn decodes plainly (ell_mtp_available() = 0), and the card's memory goes to the experts
+            '-E', 'ENCLAVE_GGML_LOAD_MTP=0',
             '-E', 'ENCLAVE_GGML_LOAD_MODE=mmap', '-E', 'ENCLAVE_GGML_LAZY_MODE=auto',
             '-E', `ENCLAVE_GGML_N_THREADS=${ov.threads}`, '-E', `ENCLAVE_GGML_N_THREADS_BATCH=${ov.threads}`,
             '-E', `ENCLAVE_GGML_N_CTX=${Math.max(8192, ov.sessions * 4096)}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${ov.sessions}`, '-E', 'ENCLAVE_GGML_PARK_SLOTS=0', '-E', 'ENCLAVE_GGML_POOLED=1',

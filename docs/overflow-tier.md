@@ -45,6 +45,14 @@ copy is `/vm/nn2code/models/qwen4-35b-a3b-gguf`: the two text shards plus their 
 projector, which also leaves the card more room for the expert cache. Both shards were checked against
 `expected-sha256.txt` after copying.
 
+## Behind the guest (2026-12-18)
+
+With 20 concurrent chats, each V100 copy filled to its 8 sessions, 2 chats went to the 3070 Ti at 17–19 tok/s, and
+the rest packed back onto the V100s. One run returned an error on the overflow copy. Each session's MTP draft context
+needs about 520 MB of compute buffers on the card, and the second one did not fit beside the 3.4 GB expert cache
+(`mtp_unavailable`). Overflow copies therefore load without the MTP head (`ENCLAVE_GGML_LOAD_MTP=0`): a drafting turn
+decodes plainly there, and the card's memory goes to the experts.
+
 ## Not done yet
 
 - The guest's wasmtime has to be rebuilt with the new `wasmtime-nn-remote.patch` before a guest sends sessions to
