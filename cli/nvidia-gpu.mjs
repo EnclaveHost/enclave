@@ -289,3 +289,43 @@ export function verifyTopology({ gpus, switches }) {
   reasons.push(`every NVSwitch reports the same ${gpus.length} GPUs on its ports`);
   return { status: 'verified', reasons };
 }
+
+// ---- NVLink bridges: GPUs linked to each other directly, with no NVSwitch between them.
+// A bridge is passive (it has no identity or key to attest), and NVIDIA's evidence does not bind a GPU to its bridge peer:
+// the opaque field that might (OPAQUE_FIELD_ID_GPU_LINK_CONN, 32) has no published format, no NVIDIA verifier interprets it,
+// and none of NVIDIA's published samples carries it. So what is checked is everything short of that: each card's active
+// NVLinks as its host driver states them (NVML), held to the rule that both ends of every bridge are cards that attested
+// over this nonce, that they agree about the link from both sides, and that no link leads anywhere else. Such a link is
+// 'limited', never 'verified': its existence is the host's statement, not hardware evidence.
+// cards: [{ uuid, pci, links: [{ link, peer, type }], attested: bool, opaque32?: hex }], type 0 = GPU, 2 = NVSwitch.
+export function verifyBridges(cards) {
+  const reasons = [];
+  const fail = (why) => ({ status: 'rejected', reasons: [...reasons, why], pairs: [] });
+  const norm = (b) => String(b || '').toLowerCase().replace(/^0000(?=[0-9a-f]{4}:)/, '');
+  const byPci = new Map(cards.filter((c) => c.pci).map((c) => [norm(c.pci), c]));
+  const count = new Map();   // "a|b" -> links a states toward b
+  for (const c of cards) for (const l of c.links || []) {
+    if (l.type === 2) continue;   // an NVSwitch port: the switch fabric check covers it
+    if (l.type !== 0) return fail(`${c.uuid} has NVLink ${l.link} to a device of unknown type (${l.peer})`);
+    const peer = byPci.get(norm(l.peer));
+    if (!peer) return fail(`${c.uuid} has NVLink ${l.link} to ${l.peer}, which is not one of the cards serving this mode`);
+    if (peer === c) return fail(`${c.uuid} states an NVLink to itself`);
+    const k = `${c.uuid}|${peer.uuid}`; count.set(k, (count.get(k) || 0) + 1);
+  }
+  if (!count.size) return { status: 'none', reasons: ['no NVLink bridges: no card states a direct link to another'], pairs: [] };
+  const pairs = [];
+  for (const [k, n] of count) {
+    const [a, b] = k.split('|');
+    const back = count.get(`${b}|${a}`) || 0;
+    if (back !== n) return fail(`${a} states ${n} NVLinks to ${b}, which states ${back} back`);
+    if (a < b) pairs.push({ a, b, links: n });
+  }
+  reasons.push(`${pairs.length} bridged pair${pairs.length === 1 ? '' : 's'}: ${pairs.map((p) => `${p.links} link${p.links === 1 ? '' : 's'}`).join(', ')}, the same count stated from both ends, none leading outside these cards`);
+  const unattested = [...new Set(pairs.flatMap((p) => [p.a, p.b]))].filter((u) => !cards.find((c) => c.uuid === u)?.attested);
+  if (unattested.length) return fail(`a bridge ends on a card that did not attest: ${unattested.join(', ')}`);
+  reasons.push('both ends of every bridge attested over this nonce');
+  const raw = cards.filter((c) => c.opaque32).map((c) => `${c.uuid}: ${c.opaque32}`);
+  if (raw.length) reasons.push(`GPU_LINK_CONN as the cards report it (not interpreted: NVIDIA publishes no format): ${raw.join('; ')}`);
+  reasons.push("the bridge itself is not attested: it has no identity, and NVIDIA's evidence does not bind a GPU to its bridge peer, so the link map is the host driver's statement");
+  return { status: 'limited', reasons, pairs };
+}

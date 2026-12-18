@@ -1,6 +1,7 @@
 // gpu-evidence: a card's confidential-computing evidence over a caller's nonce, through NVML, as one line of JSON.
 //   gpu-evidence <GPU-uuid> <nonce: 64 hex>
-// {"uuid":…,"cc":{"feature":n,"environment":n,"devtools":n},"report":"<hex>","certChain":"<base64 PEM>"} on a card in CC mode;
+// {"uuid":…,"pci":"<bus id>","links":[{"link":n,"peer":"<bus id>","type":n}…],"cc":{…},"report":"<hex>","certChain":"<base64 PEM>"}
+// on a card in CC mode (links: its active NVLinks as its driver states them; type 0 = a GPU, 2 = an NVSwitch, 255 = unknown);
 // {"uuid":…,"cc":…,"error":"…"} otherwise. Nothing here judges anything: cli/nvidia-gpu.mjs verifies what this prints.
 // libnvidia-ml is loaded at run time (no NVML headers or link-time dependency); the structs below are NVML's
 // (nvml.h: nvmlConfComputeSystemState_t, nvmlConfComputeGpuAttestationReport_t, nvmlConfComputeGpuCertificate_t).
@@ -18,6 +19,9 @@ typedef struct {
   unsigned char attestationReport[0x2000];
   unsigned char cecAttestationReport[0x1000];
 } cc_report_t;
+typedef struct {   // nvmlPciInfo_t
+  char busIdLegacy[16]; unsigned int domain, bus, device, pciDeviceId, pciSubSystemId; char busId[32];
+} pci_info_t;
 typedef struct {
   unsigned int certChainSize, attestationCertChainSize;
   unsigned char certChain[0x1000];
@@ -57,6 +61,23 @@ int main(int argc, char **argv) {
   if ((rc = init())) FAIL("nvmlInit", rc);
   nvmlDevice_t dev;
   if ((rc = by_uuid(argv[1], &dev))) FAIL("no such GPU", rc);
+  // the card's place on the bus and its NVLinks: the host driver's statement, judged by the CLI against the other cards'
+  nvmlReturn_t (*pci_of)(nvmlDevice_t, pci_info_t *) = (nvmlReturn_t (*)(nvmlDevice_t, pci_info_t *))dlsym(h, "nvmlDeviceGetPciInfo_v3");
+  nvmlReturn_t (*link_state)(nvmlDevice_t, unsigned, int *) = (nvmlReturn_t (*)(nvmlDevice_t, unsigned, int *))dlsym(h, "nvmlDeviceGetNvLinkState");
+  nvmlReturn_t (*link_peer)(nvmlDevice_t, unsigned, pci_info_t *) = (nvmlReturn_t (*)(nvmlDevice_t, unsigned, pci_info_t *))dlsym(h, "nvmlDeviceGetNvLinkRemotePciInfo_v2");
+  nvmlReturn_t (*link_type)(nvmlDevice_t, unsigned, int *) = (nvmlReturn_t (*)(nvmlDevice_t, unsigned, int *))dlsym(h, "nvmlDeviceGetNvLinkRemoteDeviceType");
+  pci_info_t me; memset(&me, 0, sizeof me);
+  if (pci_of && !pci_of(dev, &me)) { printf(",\"pci\":"); me.busId[31] = 0; json_str(me.busId); }
+  printf(",\"links\":[");
+  for (unsigned l = 0, first = 1; link_state && l < 36; l++) {
+    int on = 0; pci_info_t peer; memset(&peer, 0, sizeof peer); int type = 255;
+    if (link_state(dev, l, &on) || !on) continue;
+    if (link_peer && link_peer(dev, l, &peer)) continue;
+    if (link_type) link_type(dev, l, &type);
+    peer.busId[31] = 0;
+    printf("%s{\"link\":%u,\"peer\":", first ? "" : ",", l); json_str(peer.busId); printf(",\"type\":%d}", type); first = 0;
+  }
+  printf("]");
   cc_state_t st = {0};
   if (!sys_state) { printf(",\"error\":\"this NVML predates confidential computing\"}\n"); return 0; }
   if ((rc = sys_state(&st))) FAIL("confidential-computing state", rc);

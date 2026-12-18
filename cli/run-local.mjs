@@ -176,7 +176,8 @@ async function gpuAttest(uuid, nonce, log = () => {}) {
   let tool; try { tool = evidenceTool('gpu-evidence'); } catch (e) { return { cc: false, reason: e.message }; }
   const r = spawnSync(tool, [uuid, nonce], { encoding: 'utf8', timeout: 30000 });
   let ev; try { ev = JSON.parse(r.stdout); } catch { return { cc: false, reason: `the NVML helper failed: ${(r.stderr || '').trim()}` }; }
-  if (!ev.report) return { cc: false, uuid, state: ev.cc || null, reason: ev.error || 'no attestation report' };
+  const bus = { pci: ev.pci || null, links: ev.links || [] };
+  if (!ev.report) return { cc: false, uuid, state: ev.cc || null, reason: ev.error || 'no attestation report', ...bus };
   const G = await import('./nvidia-gpu.mjs');
   const certChain = Buffer.from(ev.certChain, 'base64').toString('utf8');
   let p; try { p = G.parseReport(Buffer.from(ev.report, 'hex')); } catch (e) { return { cc: true, uuid, state: ev.cc, verdict: { status: 'rejected', reasons: [e.message], omissions: [] } }; }
@@ -188,7 +189,7 @@ async function gpuAttest(uuid, nonce, log = () => {}) {
   if (verdict.status === 'verified' && (ev.cc?.devtools !== 0 || ev.cc?.environment !== 2)) {
     verdict.status = 'rejected'; verdict.reasons.push(`CC is in ${ev.cc?.devtools ? 'devtools mode' : 'a non-production environment'}, which lets the host inspect the GPU`);
   }
-  return { cc: true, uuid, state: ev.cc, verdict, evidence: { report: ev.report, certChain } };
+  return { cc: true, uuid, state: ev.cc, verdict, evidence: { report: ev.report, certChain }, ...bus, opaque32: p.opaque[32] ? p.opaque[32].toString('hex') : null };
 }
 
 // the small C helpers that read NVIDIA evidence (cli/tools/*.c), built once into the cache with the host's cc
@@ -608,8 +609,10 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     const parsed = out.filter((c) => c.evidence).map((c) => G.parseReport(Buffer.from(c.evidence.report, 'hex')));
     const swParsed = sw.switches.filter((x) => x.report).map((x) => G.parseReport(Buffer.from(x.report, 'hex')));
     const topology = parsed.length ? G.verifyTopology({ gpus: parsed, switches: swParsed }) : null;
+    // NVLinks straight between cards (a bridge, no switch): judged on the host driver's link map, both ends attested
+    const bridges = G.verifyBridges(out.map((c) => ({ uuid: c.uuid, pci: c.pci, links: c.links, attested: c.verdict?.status === 'verified', opaque32: c.opaque32 })));
     for (const x of sw.switches) delete x.report;
-    return { body: JSON.stringify({ role, cards: out, switches: sw.switches, switchReason: sw.reason, topology }) + '\n' };
+    return { body: JSON.stringify({ role, cards: out, switches: sw.switches, switchReason: sw.reason, topology, bridges }) + '\n' };
   } };
   const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe, localFiles });
   return { meta, connect: c, product: first.col.product, current: () => at };
