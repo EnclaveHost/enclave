@@ -393,7 +393,11 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // the production pad profile (dominit.c shield_large): batched VNNI refills, the vector CRT and ChaCha16 masks, and
       // a deeper ring per group so an answer's first hundred tokens never wait on the bank
       'SHIELDED_REFILL_BATCH=64', 'SHIELDED_REFILL_VECTOR_CRT=1', 'SHIELDED_MASK_CHACHA16=1', 'SHIELDED_REFILL_UNIT=32',
-      'SHIELDED_REFILL_COST_PRIORITY=1', ...(shield.experts ? [] : ['SHIELDED_POOL_DEPTH=128'])];
+      'SHIELDED_REFILL_COST_PRIORITY=1', ...(shield.experts ? [] : ['SHIELDED_POOL_DEPTH=128']),
+      // how long the engine waits on the ring before it sends the frame on the socket instead; three misses in a row and
+      // it stays on the socket for good (~120 us an exchange against 31). 3 ms was missed while a fresh worker captured
+      // its graphs, after every worker restart; a hung worker still falls back, 200 ms later
+      'SHIELDED_SHM_SPIN_US=200000'];
     // --shield-plain-gpu: what Shield OFF means. A plain engine on one of the host's cards serves the same model
     // unmasked (the host sees the tokens), and the guest's runtime opens its sessions there while the switch is off
     // (wasmtime-nn-remote.patch). It is reached over the first measured route; without it, off computes on the
@@ -618,7 +622,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
 // every few seconds catches the rest (a guest that just started, with Shield on; a switch made from elsewhere).
 // PLACEMENT. A confidential guest's vCPUs that the host scheduler stacks on two SMT siblings of one core slow every
 // barrier of its CPU work: the same boot ran 4 tok/s floating and 12 pinned (2026-12-18). vCPU i goes on the first
-// thread of physical core i, the VM's other threads and the Shield worker on the second threads. Applied only where it
+// thread of physical core i, the VM's other threads and the Shield worker on the last second thread (spread over all
+// of them it slowed the vCPUs it shared cores with: 16 tok/s against 20-22). Applied only where it
 // differs (cheap to repeat), and only when the host has a core for every vCPU.
 function pinGuest(name, log = () => {}) {
   try {

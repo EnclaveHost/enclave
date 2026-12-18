@@ -342,6 +342,8 @@ static void shield_local_env_read(void) {
         else if (strncmp(line, "ENCLAVE_GGML_EXTRA_BUFTS=", 25) == 0) sl_env[sl_env_n++] = line;
         /* the CPU backend runs a piece of a split graph that holds only small work on one thread (ggml-cpu.c) */
         else if (strncmp(line, "GGML_CPU_LIGHT_MACS=", 20) == 0) sl_env[sl_env_n++] = line;
+        /* how long the engine spins on the ring before it falls back to the socket (the ring's path stays init's) */
+        else if (strncmp(line, "SHIELDED_SHM_SPIN_US=", 21) == 0) sl_env[sl_env_n++] = line;
         /* how the weights are read: anonymous memory (none) lets the guest kernel back them with huge pages */
         else if (strncmp(line, "ENCLAVE_GGML_LOAD_MODE=", 23) == 0 || strncmp(line, "ENCLAVE_GGML_LAZY_MODE=", 23) == 0) sl_env[sl_env_n++] = line;
         else if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
