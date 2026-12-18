@@ -373,10 +373,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 9501 || port === 9502) throw new Error('--shield-port is 1024-65535 and never 9501/9502 (the production workers)');
     const busy = sh(root, ['ss', '-lH', '--vsock']).stdout || '';
     if (new RegExp(`:${port}\\b`).test(busy)) throw new Error(`vsock port ${port} is already in use on this host: choose another --shield-port`);
-    // compute and refill threads (dominit's SHIELDED_LOCAL_SPEC). The decode is CPU work between exchanges with the pad
-    // bank full (no minting during requests), so compute takes most cores: 11 of 16 vCPUs measured 13 tok/s where 8 gave
-    // 10 and 12 oversubscribed; refill threads mint the bank while idle (6: 14.5 TMAC in 70-80 s) and sleep otherwise
-    const threads = Math.max(1, Math.min(64, shield.threads || (vcpus >= 8 ? vcpus - 5 : Math.ceil(vcpus / 2))));
+    // compute and refill threads (dominit's SHIELDED_LOCAL_SPEC). Half the vCPUs compute: with the vCPUs pinned and the
+    // team spinning, 8 of 16 measured 19.6-21.5 tok/s, 11 17-19.5, and 14 stalled one answer for a minute (spinning
+    // threads past the vCPUs). Refill threads mint the bank while idle (6: 14.5 TMAC in 70-80 s) and sleep otherwise
+    const threads = Math.max(1, Math.min(64, shield.threads || Math.ceil(vcpus / 2)));
     const refill = Math.max(1, Math.min(64, shield.refill || Math.max(1, Math.min(6, vcpus - threads))));
     const reserve = Math.floor(shield.vramGb * 0.9 * 2 ** 30), vram = modelBytes + 4 * 2 ** 30;
     Object.assign(buildEnv, { SHIELD_LOCAL_BACKEND: path.resolve(shield.backend), SHIELD_LOCAL_CALIB: path.resolve(shield.calib),
