@@ -173,39 +173,66 @@ async function amdCrl(dir, product, log) {
 // verdict of cli/nvidia-gpu.mjs. A card without CC mode answers { cc: false } and its reason.
 async function gpuAttest(uuid, nonce, log = () => {}) {
   if (!uuid) return { cc: false, reason: 'no card' };
-  const tool = path.join(cacheRoot(), 'bin', 'gpu-evidence'), src = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'gpu-evidence.c');
-  if (!fs.existsSync(tool) || fs.statSync(tool).mtimeMs < fs.statSync(src).mtimeMs) {
-    fs.mkdirSync(path.dirname(tool), { recursive: true });
-    const b = spawnSync('cc', ['-O2', '-o', tool + '.tmp', src, '-ldl'], { encoding: 'utf8' });
-    if (b.status !== 0) return { cc: false, reason: `could not build the NVML helper: ${(b.stderr || '').trim().split('\n').pop()}` };
-    fs.renameSync(tool + '.tmp', tool);
-  }
+  let tool; try { tool = evidenceTool('gpu-evidence'); } catch (e) { return { cc: false, reason: e.message }; }
   const r = spawnSync(tool, [uuid, nonce], { encoding: 'utf8', timeout: 30000 });
   let ev; try { ev = JSON.parse(r.stdout); } catch { return { cc: false, reason: `the NVML helper failed: ${(r.stderr || '').trim()}` }; }
   if (!ev.report) return { cc: false, uuid, state: ev.cc || null, reason: ev.error || 'no attestation report' };
   const G = await import('./nvidia-gpu.mjs');
   const certChain = Buffer.from(ev.certChain, 'base64').toString('utf8');
   let p; try { p = G.parseReport(Buffer.from(ev.report, 'hex')); } catch (e) { return { cc: true, uuid, state: ev.cc, verdict: { status: 'rejected', reasons: [e.message], omissions: [] } }; }
-  const dir = path.join(cacheRoot(), 'nvidia-rim'); fs.mkdirSync(dir, { recursive: true });
   const rims = {};
-  for (const [k, id] of Object.entries(G.rimIds(p))) {
-    if (!/^NV_GPU_[A-Z0-9_.]+$/i.test(id)) continue;
-    const f = path.join(dir, id + '.xml');
-    if (!fs.existsSync(f)) {
-      try {
-        const res = await fetch(G.RIM_SERVICE + id, { signal: AbortSignal.timeout(15000) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        fs.writeFileSync(f, Buffer.from((await res.json()).rim, 'base64'));
-      } catch (e) { log(`NVIDIA RIM ${id} not fetched (${e.message})`); continue; }
-    }
-    rims[k] = fs.readFileSync(f, 'utf8');
-  }
+  for (const [k, id] of Object.entries(G.rimIds(p))) { const x = await nvidiaRim(id, log); if (x) rims[k] = x; }
   const verdict = G.verifyGpu({ report: ev.report, certChain, nonce: Buffer.from(nonce, 'hex'), rims });
   // devtools mode or a non-production environment is CC in name only: never a pass
   if (verdict.status === 'verified' && (ev.cc?.devtools !== 0 || ev.cc?.environment !== 2)) {
     verdict.status = 'rejected'; verdict.reasons.push(`CC is in ${ev.cc?.devtools ? 'devtools mode' : 'a non-production environment'}, which lets the host inspect the GPU`);
   }
   return { cc: true, uuid, state: ev.cc, verdict, evidence: { report: ev.report, certChain } };
+}
+
+// the small C helpers that read NVIDIA evidence (cli/tools/*.c), built once into the cache with the host's cc
+function evidenceTool(name) {
+  const tool = path.join(cacheRoot(), 'bin', name), src = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', name + '.c');
+  if (!fs.existsSync(tool) || fs.statSync(tool).mtimeMs < fs.statSync(src).mtimeMs) {
+    fs.mkdirSync(path.dirname(tool), { recursive: true });
+    const b = spawnSync('cc', ['-O2', '-o', tool + '.tmp', src, '-ldl'], { encoding: 'utf8' });
+    if (b.status !== 0) throw new Error(`could not build ${name}: ${(b.stderr || '').trim().split('\n').pop()}`);
+    fs.renameSync(tool + '.tmp', tool);
+  }
+  return tool;
+}
+// a reference integrity manifest from NVIDIA's RIM service, cached by id (its signature is checked where it is used)
+async function nvidiaRim(id, log) {
+  if (!id || !/^NV_(GPU|SWITCH)_[A-Z0-9_.]+$/i.test(id)) return null;
+  const G = await import('./nvidia-gpu.mjs');
+  const dir = path.join(cacheRoot(), 'nvidia-rim'); fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, id + '.xml');
+  if (!fs.existsSync(f)) {
+    try {
+      const res = await fetch(G.RIM_SERVICE + id, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      fs.writeFileSync(f, Buffer.from((await res.json()).rim, 'base64'));
+    } catch (e) { log(`NVIDIA RIM ${id} not fetched (${e.message})`); return null; }
+  }
+  return fs.readFileSync(f, 'utf8');
+}
+// Every NVSwitch on this host, over `nonce` (NSCQ, cli/tools/switch-evidence.c): each verified on its own, and required to
+// be in trusted-NVLink mode and locked, as NVIDIA's PPCIe verifier requires.
+async function switchAttest(nonce, log = () => {}) {
+  let tool; try { tool = evidenceTool('switch-evidence'); } catch (e) { return { switches: [], reason: e.message }; }
+  const r = spawnSync(tool, [nonce], { encoding: 'utf8', timeout: 60000 });
+  let ev; try { ev = JSON.parse(r.stdout); } catch { return { switches: [], reason: `the NSCQ helper failed: ${(r.stderr || '').trim()}` }; }
+  const G = await import('./nvidia-gpu.mjs');
+  const out = [];
+  for (const sw of ev.switches || []) {
+    if (!sw.report || !sw.certChain) { out.push({ uuid: sw.uuid, verdict: { status: 'rejected', reasons: ['the switch gave no attestation report'], omissions: [] } }); continue; }
+    let p; try { p = G.parseReport(Buffer.from(sw.report, 'hex')); } catch (e) { out.push({ uuid: sw.uuid, verdict: { status: 'rejected', reasons: [e.message], omissions: [] } }); continue; }
+    const bios = await nvidiaRim(G.switchRimId(p), log);
+    const verdict = G.verifySwitch({ report: sw.report, certChain: Buffer.from(sw.certChain, 'base64').toString('utf8'), nonce: Buffer.from(nonce, 'hex'), rims: bios ? { bios } : {} });
+    if (verdict.status === 'verified' && !((sw.tnvl & 1) && (sw.tnvl & 2))) { verdict.status = 'rejected'; verdict.reasons.push(`the switch is not in locked trusted-NVLink mode (pcie_mode ${sw.tnvl})`); }
+    out.push({ uuid: sw.uuid, tnvl: sw.tnvl, verdict, report: sw.report });
+  }
+  return { switches: out, reason: ev.error || null };
 }
 
 // What the host says about a card, from its own driver: name, driver, memory. A host statement, not a hardware report.
@@ -573,7 +600,14 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     // each card attests on its own (its own device key and report, all over this one nonce)
     const cards = cardsOf(role === 'plain' ? at.shield?.plain?.gpu : at.shield?.gpu);
     const out = []; for (const u of cards) out.push(await gpuAttest(u, nonce, log));
-    return { body: JSON.stringify({ role, cards: out }) + '\n' };
+    // the fabric: the host's NVSwitches, and whether the cards' NVLinks end exactly on them (only CC cards report links)
+    const sw = await switchAttest(nonce, log);
+    const G = await import('./nvidia-gpu.mjs');
+    const parsed = out.filter((c) => c.evidence).map((c) => G.parseReport(Buffer.from(c.evidence.report, 'hex')));
+    const swParsed = sw.switches.filter((x) => x.report).map((x) => G.parseReport(Buffer.from(x.report, 'hex')));
+    const topology = parsed.length ? G.verifyTopology({ gpus: parsed, switches: swParsed }) : null;
+    for (const x of sw.switches) delete x.report;
+    return { body: JSON.stringify({ role, cards: out, switches: sw.switches, switchReason: sw.reason, topology }) + '\n' };
   } };
   const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe, localFiles });
   return { meta, connect: c, product: first.col.product, current: () => at };

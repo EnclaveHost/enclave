@@ -7,6 +7,9 @@
 //      ECDSA P-384) are signed under NVIDIA's CoRIM signing root, pinned by sha256, and name the driver and VBIOS versions
 //      the report states;
 //   5. every active RIM measurement matches the report's measurement at that index (one of its alternatives).
+// NVSwitch (verifySwitch): the same SPDM report and chain rules, against the switch BIOS RIM. A multi-GPU system's links
+// (verifyTopology): every GPU's NVLinks end on exactly the switches that attested, and every switch reports exactly the GPUs
+// there are (nvtrust ppcie-verifier validate_topology.py, generalized from its fixed 8 GPUs / 4 switches).
 // Not checked: certificate revocation (NVIDIA's OCSP service). The verdict lists it under omissions rather than hiding it.
 import { X509Certificate, createHash, verify as cryptoVerify } from 'node:crypto';
 import { nvidiaRoots } from './roots.mjs';
@@ -203,4 +206,77 @@ export function verifyGpu({ report, certChain, nonce, rims = {}, now = new Date(
     reasons.push(`all ${Object.keys(golden).length} reference measurements match the GPU's runtime measurements`);
     return out('verified');
   } catch (e) { return out('rejected', e.message); }
+}
+
+// ---- NVSwitch and the links between devices
+const pdiList = (b, max = Infinity) => { const out = []; for (let i = 0; b && i + 8 <= b.length && out.length < max; i += 8) out.push(b.subarray(i, i + 8).toString('hex')); return out; };
+const ZERO_PDI = '0000000000000000';
+// the switches a GPU's NVLinks end on (OPAQUE_FIELD_ID_SWITCH_PDI, one entry per link; zero = a disabled link)
+export const gpuSwitchPdis = (p) => [...new Set(pdiList(p.opaque[22]).filter((x) => x !== ZERO_PDI))];
+// a switch's own PDI (OPAQUE_FIELD_ID_DEVICE_PDI, which it states byte-reversed relative to the GPUs' lists) and the GPUs
+// on its ports (OPAQUE_FIELD_ID_SWITCH_GPU_PDIS: eight PDIs, then the port map)
+export function switchIdentity(p) {
+  const own = p.opaque[22] ? Buffer.from(p.opaque[22]).reverse().toString('hex') : null;
+  return { pdi: own, gpuPdis: [...new Set(pdiList(p.opaque[26], 8).filter((x) => x !== ZERO_PDI))],
+    bios: p.opaque[OPAQUE.VBIOS_VERSION] ? p.opaque[OPAQUE.VBIOS_VERSION].toString('latin1').replace(/\0+$/, '').trim() : null };
+}
+// nv-attestation-sdk src/switch/evidence.cpp: LS10 (the Hopper-generation NVSwitch) states no project fields; its RIM is named from fixed ones
+export const SWITCH_ARCH = { LS10: { project: '5612', projectSku: '0002', chipSku: '890' } };
+export const switchRimId = (p, arch = 'LS10') => { const a = SWITCH_ARCH[arch]; const v = switchIdentity(p).bios;
+  return a && v ? `NV_SWITCH_BIOS_${a.project}_${a.projectSku}_${a.chipSku}_${v.replace(/\./g, '').toUpperCase()}` : null; };
+
+export function verifySwitch({ report, certChain, nonce, rims = {}, now = new Date() }) {
+  const reasons = [], omissions = ['certificate revocation (NVIDIA OCSP) is not checked'];
+  let claims = null;
+  const out = (status, why) => ({ status, reasons: why ? [...reasons, why] : reasons, omissions: status === 'rejected' ? [] : omissions, claims });
+  try {
+    const roots = nvidiaRoots();
+    const p = parseReport(Buffer.isBuffer(report) ? report : Buffer.from(String(report), 'hex'));
+    const id = switchIdentity(p);
+    claims = { bios: id.bios, pdi: id.pdi, gpuPdis: id.gpuPdis, measurements: p.measurements.filter(Boolean).length };
+    const leaf = checkChain(pemCerts(certChain), roots.device, 'NVSwitch attestation chain', now);
+    claims.device = leaf.subject.split('\n').pop();
+    reasons.push(`attestation chain verified to NVIDIA Device Identity CA: ${claims.device}`);
+    if (!nonce || !p.requestNonce.equals(Buffer.from(nonce))) return out('rejected', 'the report does not answer this nonce');
+    reasons.push('the SPDM request carries this nonce');
+    if (!cryptoVerify('sha384', Buffer.concat([p.request, p.response.subarray(0, p.response.length - SIGNATURE_LENGTH)]), { key: leaf.publicKey, dsaEncoding: 'ieee-p1363' }, p.signature))
+      return out('rejected', "the report's signature does not verify against the chain's leaf");
+    reasons.push(`the SPDM measurements response is signed by that key: ${claims.measurements} measurements, BIOS ${id.bios}, PDI ${id.pdi}, ${id.gpuPdis.length} GPUs on its ports`);
+    if (!rims.bios) return out('rejected', 'no reference measurements (switch BIOS RIM) to compare against');
+    const b = verifyRim(rims.bios, { now, root: roots.corim });
+    reasons.push(`switch BIOS RIM ${b.version} is signed under NVIDIA's CoRIM root`);
+    if (b.version !== String(id.bios).toLowerCase()) return out('rejected', `the BIOS RIM is for ${b.version}, the switch runs ${id.bios}`);
+    const golden = Object.entries(b.golden).filter(([, g]) => g.active);
+    const bad = golden.filter(([k, g]) => !g.values.some((x) => x === p.measurements[k] && g.size === (p.measurements[k] || '').length / 2));
+    if (bad.length) return out('rejected', `measurements differ from NVIDIA's reference at ${bad.map(([k]) => k).join(', ')}`);
+    reasons.push(`all ${golden.length} reference measurements match the switch's runtime measurements`);
+    return out('verified');
+  } catch (e) { return out('rejected', e.message); }
+}
+
+// The fabric between them. gpus: parsed GPU reports; switches: parsed switch reports (each already verified on its own).
+export function verifyTopology({ gpus, switches }) {
+  const reasons = [];
+  const fail = (why) => ({ status: 'rejected', reasons: [...reasons, why] });
+  if (!gpus.length) return fail('no GPUs');
+  const sw = switches.map((p) => switchIdentity(p));
+  const swPdis = new Set(sw.map((x) => x.pdi));
+  if (swPdis.size !== sw.length || sw.some((x) => !x.pdi)) return fail('the switches do not each state a distinct PDI');
+  const linked = gpus.map(gpuSwitchPdis);
+  if (!switches.length) {
+    if (linked.some((l) => l.length)) return fail(`the GPUs report NVLinks to ${new Set(linked.flat()).size} NVSwitches, but no switch attested`);
+    reasons.push('no NVSwitch: the GPUs report no switch links');
+    return { status: 'verified', reasons };
+  }
+  for (const [i, l] of linked.entries()) {
+    const unknown = l.filter((x) => !swPdis.has(x));
+    if (unknown.length) return fail(`GPU ${i + 1} has NVLinks to switches that did not attest: ${unknown.join(', ')}`);
+    if (l.length !== swPdis.size) return fail(`GPU ${i + 1} reaches ${l.length} of the ${swPdis.size} attested switches`);
+  }
+  reasons.push(`every GPU's NVLinks end on the ${swPdis.size} attested NVSwitches, and on no other`);
+  const gpuSet = new Set(sw.flatMap((x) => x.gpuPdis));
+  for (const [i, x] of sw.entries()) if (x.gpuPdis.length !== gpus.length) return fail(`switch ${i + 1} (${x.pdi}) reports ${x.gpuPdis.length} GPUs, ${gpus.length} attested`);
+  if (gpuSet.size !== gpus.length) return fail(`the switches report ${gpuSet.size} distinct GPUs between them, ${gpus.length} attested`);
+  reasons.push(`every NVSwitch reports the same ${gpus.length} GPUs on its ports`);
+  return { status: 'verified', reasons };
 }
