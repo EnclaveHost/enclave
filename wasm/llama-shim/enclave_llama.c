@@ -1297,6 +1297,40 @@ void ell_mtp_free(void *mp) {
     free(m);
 }
 
+/* Batched decoding keeps a DFlash2 head fed without drafting: a merged plain step of several sequences (one token
+ * each, batch row = the sequence's place in the batch) appends that row's layer inputs to the sequence's kept rows;
+ * once the sequence decodes alone again, one observe (ell_mtp_observe with n = ell_mtp_rows) brings the draft model
+ * up to date and drafting resumes. reset != 0 starts the kept rows afresh. Returns the rows now kept, -1 when the
+ * head is not a DFlash2 draft or the target captured no layer inputs, -2 on allocation failure. */
+int32_t ell_mtp_harvest_row(void *mp, void *target_ctx, int32_t seq, int32_t row, int32_t reset) {
+    struct ell_mtp *m = (struct ell_mtp *)mp;
+    if (!m || !m->df) { return -1; }
+    struct ell_dflash *d = m->df;
+    if (seq < 0 || seq >= d->n_seq || row < 0) { return -1; }
+    if (reset) { d->feat_rows[seq] = 0; }
+    const size_t enc = (size_t)d->n_embd_enc, w = (size_t)d->n_embd_tgt;
+    const int32_t at = d->feat_rows[seq];
+    if (d->feat_cap[seq] < at + 1) {
+        const int32_t cap = d->feat_cap[seq] < 64 ? 64 : d->feat_cap[seq] * 2;
+        float *nf = realloc(d->feat[seq], (size_t)cap * enc * sizeof(float));
+        if (!nf) { return -2; }
+        d->feat[seq] = nf;
+        d->feat_cap[seq] = cap;
+    }
+    for (uint32_t k = 0; k < d->n_layers; k++) {
+        const float *layer = llama_get_embeddings_layer_inp((struct llama_context *)target_ctx, (uint32_t)d->layer_ids[k]);
+        if (!layer) { return -1; }
+        memcpy(d->feat[seq] + (size_t)at * enc + (size_t)k * w, layer + (size_t)row * w, w * sizeof(float));
+    }
+    d->feat_rows[seq] = at + 1;
+    return at + 1;
+}
+int32_t ell_mtp_rows(void *mp, int32_t seq) {
+    struct ell_mtp *m = (struct ell_mtp *)mp;
+    if (!m || !m->df || seq < 0 || seq >= m->df->n_seq) { return -1; }
+    return m->df->feat_rows[seq];
+}
+
 void ell_mtp_harvest(void *mp, void *target_ctx, int32_t seq, int32_t n_rows) {
     struct ell_mtp *m = (struct ell_mtp *)mp;
     if (m && m->df) { ell_dflash_harvest(m->df, (struct llama_context *)target_ctx, seq, n_rows); return; }
