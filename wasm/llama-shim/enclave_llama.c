@@ -1124,7 +1124,13 @@ static int32_t ell_dflash_draft(struct ell_dflash *d, int32_t seq, int32_t id_la
 }
 
 int32_t ell_mtp_available(void *model) {
-    if (llama_model_n_layer_nextn((const struct llama_model *)model) > 0) { return 1; }
+    /* ENCLAVE_GGML_LOAD_MTP=0 left the head's tensors out of the load (ell_load_model), so the model's own
+     * n_layer_nextn no longer means a usable head: answering 1 here sent the caller into ell_mtp_new, which
+     * GGML_ASSERTs ("MTP block missing") and takes the process with it (2026-12-17, the masked engine of
+     * `enclave run --shield`). A DFlash2 draft model is a separate file and still counts. */
+    const char *lm = getenv("ENCLAVE_GGML_LOAD_MTP");
+    const int head_loaded = !(lm && lm[0] == '0' && lm[1] == '\0');
+    if (head_loaded && llama_model_n_layer_nextn((const struct llama_model *)model) > 0) { return 1; }
     return ell_dflash_path() != NULL ? 1 : 0;
 }
 
