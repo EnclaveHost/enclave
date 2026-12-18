@@ -191,9 +191,46 @@ extern struct llama_model *ell_shield_load_model(const char *, struct llama_mode
 extern void ell_shield_free_model(struct llama_model *);
 #endif
 
+/* ENCLAVE_GGML_N_CPU_MOE=N keeps the expert weights (ffn_*_exps) of the first N layers in host memory, computed by
+ * the CPU backend, while everything else follows n_gpu_layers; "all" (or -1) keeps every layer's experts there.
+ * This is how a mixture-of-experts model larger than its card runs: attention, the shared layers and the KV cache
+ * on a small card, the experts (most of the bytes, a few per token) on the CPU. The buffer type is the CPU backend's
+ * own, not a repacked one, so with mmap (the default) an expert's weights stay pages of the model file: under a
+ * memory cap the kernel drops cold experts and reads them again from the disk instead of pushing other processes
+ * into swap (enclave run --shield-plain-overflow). Unset or 0: no override, the load is exactly as before. */
+static const struct llama_model_tensor_buft_override *ell_cpu_moe_overrides(void) {
+    const char *v = getenv("ENCLAVE_GGML_N_CPU_MOE");
+    if (!v || !v[0] || (v[0] == '0' && v[1] == '\0')) return NULL;
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu) { fprintf(stderr, "ell: ENCLAVE_GGML_N_CPU_MOE=%s: no CPU backend is loaded; experts follow n_gpu_layers\n", v); return NULL; }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(cpu);
+    static const char *all = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+    const int every = strcmp(v, "all") == 0 || strcmp(v, "-1") == 0;
+    const long n = every ? 1 : strtol(v, NULL, 10);
+    const size_t cap = llama_max_tensor_buft_overrides();
+    if (n <= 0 || (size_t) n >= cap) {
+        fprintf(stderr, "ell: ENCLAVE_GGML_N_CPU_MOE=%s: expected all, -1 or 1..%zu; no override\n", v, cap ? cap - 1 : 0);
+        return NULL;
+    }
+    /* loaded once a process: the patterns and the NULL-terminated list live as long as it does */
+    struct llama_model_tensor_buft_override *o = calloc((size_t) n + 1, sizeof *o);
+    if (!o) return NULL;
+    for (long i = 0; i < n; i++) {
+        char *pat = NULL;
+        if (every) pat = strdup(all);
+        else if (asprintf(&pat, "blk\\.%ld%s", i, all) < 0) pat = NULL;
+        if (!pat) { free(o); return NULL; }
+        o[i].pattern = pat;
+        o[i].buft = buft;
+    }
+    fprintf(stderr, "ell: experts of %s on the CPU backend (%s)\n", every ? "every layer" : v, ggml_backend_buft_name(buft));
+    return o;
+}
+
 void *ell_load_model(const char *path, int32_t n_gpu_layers) {
     struct llama_model_params p = llama_model_default_params();
     p.n_gpu_layers = n_gpu_layers;
+    p.tensor_buft_overrides = ell_cpu_moe_overrides();
     /* upstream ddd4ec14 (#26296) made MTP-head loading OPT-IN and default
      * OFF; without this the nextn tensors load as "unused ... ignoring",
      * ell_mtp_available() reports 0, and speculation silently degrades to
@@ -307,11 +344,33 @@ static enum ggml_type ell_ggml_kv_type(int32_t t) {
     }
 }
 
+/* ENCLAVE_GGML_MOE_CACHE_MIB=N: llama's MoE cache [EXPERIMENTAL upstream] for experts kept in host memory
+ * (ENCLAVE_GGML_N_CPU_MOE): a device buffer of N MiB holds the recently and repeatedly used experts, and a miss is
+ * uploaded from the host - read from the model file with O_DIRECT into pinned slots when the mapped experts do not
+ * fit in RAM (llama-moe-cache.cpp) - or computed on the CPU for ENCLAVE_GGML_MOE_CACHE_CPU_SHARE (0..1, default
+ * llama's) of the misses once the cache is full. This is the overflow tier's expert streaming: a card too small for
+ * the model keeps its hot experts, and the rest stream from NVMe in large reads instead of page faults.
+ * Unset or 0: no cache, as before. Text-model contexts only (the MTP and draft contexts are unchanged). */
+static void ell_moe_cache(struct llama_context_params *p) {
+    const char *v = getenv("ENCLAVE_GGML_MOE_CACHE_MIB");
+    long mib = v && *v ? strtol(v, NULL, 10) : 0;
+    if (mib <= 0) return;
+    p->moe_cache_size = (size_t) mib * 1024 * 1024;
+    const char *s = getenv("ENCLAVE_GGML_MOE_CACHE_CPU_SHARE");
+    if (s && *s) {
+        float f = strtof(s, NULL);
+        if (f >= 0.0f && f <= 1.0f) p->moe_cache_cpu_share = f;
+    }
+    static int said;
+    if (!said++) fprintf(stderr, "ell: MoE cache %ld MiB, CPU share of misses %.2f\n", mib, (double) p->moe_cache_cpu_share);
+}
+
 void *ell_new_context(void *model, uint32_t n_ctx, uint32_t n_batch,
                       int32_t type_k, int32_t type_v, int32_t flash_attn) {
     struct llama_context_params p = llama_context_default_params();
     p.n_threads = ell_n_threads();
     p.n_threads_batch = ell_n_threads_batch();
+    ell_moe_cache(&p);
     p.n_ctx = n_ctx;
     if (n_batch) { p.n_batch = n_batch; }
     p.type_k = ell_ggml_kv_type(type_k);
@@ -405,6 +464,7 @@ void *ell_new_server(void *model, uint32_t n_ctx, uint32_t n_batch, uint32_t n_s
     struct llama_context_params p = llama_context_default_params();
     p.n_threads = ell_n_threads();
     p.n_threads_batch = ell_n_threads_batch();
+    ell_moe_cache(&p);
     p.n_ctx = n_ctx;
     if (n_batch) { p.n_batch = n_batch; }
     if (n_seq_max) { p.n_seq_max = n_seq_max; }
