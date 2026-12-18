@@ -405,7 +405,12 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // copy across cards). The guest spreads sessions over them, fewest open first, and packs a card only once every
       // card holds its share (wasmtime-nn-remote.patch, ENCLAVE_NN_PLAIN_ADDR list).
       const groups = String(pl.gpu).split(';').map((g) => g.trim()).filter(Boolean);
-      const sessions = shield.sessions || 8, ctx = Math.max(16384, sessions * 4096);
+      // PARKS: the prefix cache (mm32..mm38) - a finished conversation stays parked, so its next turn branches off it
+      // instead of re-reading everything before it. 6 slots, like the fleet's large Shield deployments (dominit.c).
+      // They share the sessions' KV pool and are evicted when live sessions need the room: growing the pool for them
+      // (57344 tokens) left no card memory for the per-shape compute buffers on a 32 GB card (cudaMalloc failures
+      // under 16 chats, 2026-12-18)
+      const sessions = shield.sessions || 8, parks = 6, ctx = Math.max(16384, sessions * 4096);
       for (const [i] of groups.entries()) {
         const port = pl.port + i;
         if (i && new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host: choose another --shield-plain-port`);
@@ -428,7 +433,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
         // SESSIONS: concurrent sequences per copy (--shield-sessions, 8 by default) out of one KV pool of 4096 tokens a
         // session; the hybrid model keeps attention for few layers, so 64k tokens cost about 1.3 GB on the card
-        '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
+        '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', `ENCLAVE_GGML_PARK_SLOTS=${parks}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
         // a draft model for speculative decode (the app's "draft":"mtp" drives it): 78 -> 106-136 tok/s on the 35B
         ...(pl.draft ? ['-E', `ENCLAVE_GGML_DFLASH2=${path.resolve(pl.draft)}`, '-E', 'ENCLAVE_GGML_DFLASH2_NGL=99', '-E', 'ENCLAVE_GGML_N_RS_SEQ=3'] : []),
         '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
@@ -437,7 +442,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       }
       plainUnit = plains[0].unit; plainArgs = plains[0].args; plainLog = plains[0].log;
       // the guest's own masked engine takes the same session count (dominit.c reads these from the env file)
-      envLines.push(`ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, `ENCLAVE_GGML_N_CTX=${ctx}`);
+      envLines.push(`ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, `ENCLAVE_GGML_N_CTX=${ctx}`, `ENCLAVE_GGML_PARK_SLOTS=${parks}`);
     }
     if (shield.experts) {
       const m = /^(\d+)\/(\d+)$/.exec(shield.experts);
