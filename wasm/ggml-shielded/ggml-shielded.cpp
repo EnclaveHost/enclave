@@ -2676,8 +2676,11 @@ static void sh_place_report() {
             p.has_rest ? "yes" : "no", (unsigned long long)p.sweeps, (unsigned long long)p.moved, threads, stragglers);
 }
 
+static double g_cc_ms[4]; static long g_cc_n[4]; static double g_cc_loop_ms;   /* SHIELDED_PROFILE: card compute by section: preamble, dense groups, experts, tail */
 static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
+    const double tlk0 = sh_now_ms();
     std::lock_guard<std::mutex> lk(s.mu);
+    g_cc_ms[3] += sh_now_ms() - tlk0; g_cc_n[3]++;
     if (s.card_index == 0) {
         sh_place_main_self();
         if ((s.graph_calls & 255) == 0) sh_place_sweep();
@@ -2758,6 +2761,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         }
     }
 
+    g_cc_ms[0] += sh_now_ms() - tg0; g_cc_n[0]++;
     std::vector<char> &done = s.done;
     done.assign((size_t)n, 0);
     {
@@ -2792,6 +2796,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         auto f = idx_of.find(t);
         if (f != idx_of.end()) produced[f->second] = 1;
     };
+    struct sh_loop_timer { double t0; sh_loop_timer() : t0(sh_now_ms()) {} ~sh_loop_timer() { g_cc_loop_ms += sh_now_ms() - t0; } } loop_timer;
     for (int i = 0; i < n; i++) {
         if (done[i]) continue;
         ggml_tensor *node = ggml_graph_node(cgraph, i);
@@ -3077,7 +3082,10 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
         if (node->op != GGML_OP_MUL_MAT) {
             sh_fusion_pattern pattern;
             if (sh_local_island_pattern(node, pattern)) {
-                if (!sh_compute_local_island(s, node, pattern)) return GGML_STATUS_FAILED;
+                const double tis = sh_now_ms();
+                const bool iok = sh_compute_local_island(s, node, pattern);
+                g_cc_ms[2] += sh_now_ms() - tis; g_cc_n[2]++;
+                if (!iok) return GGML_STATUS_FAILED;
                 done[i] = 1;
                 if (!idx_of.empty()) produced[i] = 1;
                 continue;
@@ -3085,6 +3093,7 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
             fprintf(stderr, "[shielded] refusing an op we never claimed (%s); failing the graph\n", ggml_op_name(node->op));
             return GGML_STATUS_FAILED;
         }
+        struct sh_dense_timer { double t0; sh_dense_timer() : t0(sh_now_ms()) {} ~sh_dense_timer() { g_cc_ms[1] += sh_now_ms() - t0; g_cc_n[1]++; } } dense_timer;
         const ggml_tensor *a = node->src[1];
         auto it = s.weights.find(ggml_get_name(node->src[0]));
         if (it == s.weights.end()) {
@@ -3703,7 +3712,25 @@ static enum ggml_status sh_card_compute(sh_state &s, ggml_cgraph *cgraph) {
     return GGML_STATUS_SUCCESS;
 }
 
-static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml_cgraph *graph) {
+/* SHIELDED_PROFILE: where the backend's graph time goes, by part (counters only) */
+static double g_gc_ms[5]; static long g_gc_calls, g_gc_nodes[3];
+static void sh_gc_report() {
+    fprintf(stderr, "[shielded] graph parts: calls=%ld lock+scan+plan=%.1fms islands=%.1fms/%ld unowned=%.1fms/%ld card=%.1fms/%ld total=%.1fms\n",
+            g_gc_calls, g_gc_ms[0], g_gc_ms[1], g_gc_nodes[0], g_gc_ms[2], g_gc_nodes[1], g_gc_ms[3], g_gc_nodes[2], g_gc_ms[4]);
+    fprintf(stderr, "[shielded] card parts: preamble=%.1fms/%ld dense=%.1fms/%ld experts=%.1fms/%ld islands=%.1fms/%ld lockwait=%.1fms loop+rest=%.1fms\n", g_cc_ms[0], g_cc_n[0], g_cc_ms[1], g_cc_n[1], g_mmid_ms, g_mmid_n, g_cc_ms[2], g_cc_n[2], g_cc_ms[3], g_cc_loop_ms);
+}
+static enum ggml_status ggml_backend_shielded_graph_compute_impl(ggml_backend_t, ggml_cgraph *graph);
+static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t be, ggml_cgraph *graph) {
+    static const bool prof = sh_env_int("SHIELDED_PROFILE", 0) == 1;
+    if (!prof) return ggml_backend_shielded_graph_compute_impl(be, graph);
+    const double t0 = sh_now_ms();
+    const enum ggml_status rc = ggml_backend_shielded_graph_compute_impl(be, graph);
+    g_gc_ms[4] += sh_now_ms() - t0;
+    if (++g_gc_calls % 20000 == 0) sh_gc_report();
+    return rc;
+}
+static enum ggml_status ggml_backend_shielded_graph_compute_impl(ggml_backend_t, ggml_cgraph *graph) {
+    const double tgc0 = sh_now_ms();
     sh_pool &p = sh_pool_get();
     std::unique_lock<std::mutex> lk(p.mu);
     // Prior CPU split is complete. Its workers otherwise poll while this
@@ -3753,6 +3780,7 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
     }
     sh_plan(p);
     for (const auto *s : p.cards) if (s->weight_cache_failed || s->source_verification_failed) return GGML_STATUS_FAILED;
+    g_gc_ms[0] += sh_now_ms() - tgc0;
     // Preserve dependency order. Each contiguous run belongs to one link;
     // completion caches still combine q/k/v or gate/up across scheduler splits.
     for (int i = 0; i < graph->n_nodes;) {
@@ -3768,9 +3796,12 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
         const int owner = sh_graph_node_owner(p, node);
         if (p.invalid || owner < 0) {
             if (local_island) {
+                const double ti = sh_now_ms();
                 if (!sh_compute_local_island(*p.cards[0], node, local_pattern)) return GGML_STATUS_FAILED;
+                g_gc_ms[1] += sh_now_ms() - ti; g_gc_nodes[0]++;
                 i++; continue;
             }
+            const double tu = sh_now_ms();
             if (g_weight_verifier) {
                 fprintf(stderr, "[shielded] no authenticated owner for %s; refusing source fallback\n", ggml_get_name(node->src[0]));
                 return GGML_STATUS_FAILED;
@@ -3783,7 +3814,7 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
             } else {
                 sh_plain_mul_mat(node->src[0], node->src[1], node);
             }
-            p.cards[0]->local_nodes++; i++; continue;
+            p.cards[0]->local_nodes++; g_gc_ms[2] += sh_now_ms() - tu; g_gc_nodes[1]++; i++; continue;
         }
         int end = i + 1;
         while (end < graph->n_nodes) {
@@ -3795,7 +3826,9 @@ static enum ggml_status ggml_backend_shielded_graph_compute(ggml_backend_t, ggml
         view.n_nodes = view.size = end - i;
         view.nodes = graph->nodes + i;
         view.order = graph->order;
+        const double tc = sh_now_ms();
         auto rc = sh_card_compute(*p.cards[owner], &view);
+        g_gc_ms[3] += sh_now_ms() - tc; g_gc_nodes[2] += end - i;
         if (rc != GGML_STATUS_SUCCESS) return rc;
         i = end;
     }
