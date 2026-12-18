@@ -605,6 +605,48 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
 // off the copy runs and takes its share of the sessions. The proxy sees every switch made through it: turning Shield on
 // waits for the copy to exit before the guest hears of it, turning it off starts the copy after the guest has. A poll
 // every few seconds catches the rest (a guest that just started, with Shield on; a switch made from elsewhere).
+// PLACEMENT. A confidential guest's vCPUs that the host scheduler stacks on two SMT siblings of one core slow every
+// barrier of its CPU work: the same boot ran 4 tok/s floating and 12 pinned (2026-12-18). vCPU i goes on the first
+// thread of physical core i, the VM's other threads and the Shield worker on the second threads. Applied only where it
+// differs (cheap to repeat), and only when the host has a core for every vCPU.
+function pinGuest(name, log = () => {}) {
+  try {
+    const m = readMeta(name); if (!m?.unit) return;
+    const pid = Number(spawnSync('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', m.unit], { encoding: 'utf8' }).stdout);
+    if (!pid) return;
+    const cores = new Map();   // core id -> [threads]
+    for (const d of fs.readdirSync('/sys/devices/system/cpu')) {
+      if (!/^cpu\d+$/.test(d)) continue;
+      try {
+        const id = fs.readFileSync(`/sys/devices/system/cpu/${d}/topology/core_id`, 'utf8').trim() + '/' + fs.readFileSync(`/sys/devices/system/cpu/${d}/topology/physical_package_id`, 'utf8').trim();
+        (cores.get(id) || cores.set(id, []).get(id)).push(Number(d.slice(3)));
+      } catch {}
+    }
+    const list = [...cores.values()].map((t) => t.sort((a, b) => a - b)).sort((a, b) => a[0] - b[0]);
+    const tasks = fs.readdirSync(`/proc/${pid}/task`).map((t) => ({ tid: t, comm: (() => { try { return fs.readFileSync(`/proc/${pid}/task/${t}/comm`, 'utf8').trim(); } catch { return ''; } })() }));
+    const vcpus = tasks.filter((t) => /^CPU \d+\/KVM$/.test(t.comm));
+    if (!vcpus.length || vcpus.length > list.length || list.some((t) => t.length < 2)) return;
+    const seconds = list.map((t) => t[1]);
+    const want = (tid, cpus) => {
+      let cur = ''; try { cur = /Cpus_allowed_list:\s*(\S+)/.exec(fs.readFileSync(`/proc/${pid}/task/${tid}/status`, 'utf8'))?.[1] || ''; } catch { return; }
+      if (cur !== cpus) spawnSync('taskset', ['-pc', cpus, tid]);
+    };
+    for (const v of vcpus) want(v.tid, String(list[Number(/^CPU (\d+)/.exec(v.comm)[1])][0]));
+    // the kernel's own list form (ranges), so an unchanged placement compares equal and is left alone
+    const ranges = (a) => a.slice().sort((x, y) => x - y).reduce((o, c) => { const l = o.at(-1); if (l && c === l[1] + 1) l[1] = c; else o.push([c, c]); return o; }, [])
+      .map(([x, y]) => x === y ? `${x}` : `${x}-${y}`).join(',');
+    const rest = ranges(seconds.slice(0, -1));
+    for (const t of tasks) if (!vcpus.includes(t)) want(t.tid, rest);
+    if (m.shieldUnit) {
+      const w = Number(spawnSync('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', m.shieldUnit], { encoding: 'utf8' }).stdout);
+      if (w) for (const t of fs.readdirSync(`/proc/${w}/task`)) {
+        let cur = ''; try { cur = /Cpus_allowed_list:\s*(\S+)/.exec(fs.readFileSync(`/proc/${w}/task/${t}/status`, 'utf8'))?.[1] || ''; } catch { continue; }
+        if (cur !== String(seconds.at(-1))) spawnSync('taskset', ['-pc', String(seconds.at(-1)), t]);
+      }
+    }
+  } catch (e) { log(`placement: ${e.message}`); }
+}
+
 function followShield(name, c, log) {
   const SHIELD = '/.well-known/enclave-shield';
   const cardsOf = (x) => String(x || '').split(/[,;]/).map((u) => u.trim()).filter(Boolean);
@@ -616,13 +658,24 @@ function followShield(name, c, log) {
   let busy = Promise.resolve();
   const serial = (f) => (busy = busy.then(f, f));
   const doStop = async () => {
+    let stopped = 0;
     for (const p of shared()) {
       if (!unitActive(p.unit)) continue;
       log(`Shield on: stopping the plain engine on ${p.gpu} so the Shield worker can use the card`);
       spawnSync('systemctl', ['--user', 'stop', p.unit]);
       for (let i = 0; i < 60 && unitActive(p.unit); i++) await sleep(500);
       await sleep(1500);   // the driver hands the card's memory back after the process is gone
+      stopped++;
     }
+    // A worker that ran beside the copy set itself up on a card the copy was filling: its exchanges then took 110-130 us
+    // instead of 31 until it was restarted (2026-12-18, at every boot with Shield on). Start it again on the free card;
+    // the guest's masked engine reconnects on its next graph with its whole registry, and its pad bank is kept.
+    const m = readMeta(name);
+    if (stopped && m?.shieldUnit && unitActive(m.shieldUnit)) {
+      log('Shield on: restarting the Shield worker on the card the plain engine left');
+      spawnSync('systemctl', ['--user', 'restart', m.shieldUnit]);
+    }
+    pinGuest(name, log);
   };
   const stopCopies = () => serial(doStop);
   // the Shield worker keeps the experts it was given (about 28 GB) until the guest's link to it closes, and with Shield off
@@ -668,6 +721,7 @@ function followShield(name, c, log) {
     },
   } : null);
   const poll = async () => {
+    pinGuest(name, log);
     if (inFlight) return;
     try {
       const g = gen, on = await state();
