@@ -484,7 +484,12 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
       at = m;
     } };
   };
-  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate });
+  // what the verdict was held to, for the app's attestation dialog (CONNECT_PATH)
+  const describe = () => ({ expected: { measurement: at.measurement, appId: at.appId, source: 'built on this machine by enclave run' },
+    checks: ['AMD SEV-SNP report signed by this chip\'s VCEK, chained to AMD\'s root', 'fresh: bound to this proxy\'s nonce',
+      'measurement and AppID are the expected ones', 'the TLS key this proxy pins is the one the report binds'],
+    product: first.col.product, deployment: null });
+  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe });
   return { meta, connect: c, product: first.col.product, current: () => at };
 }
 

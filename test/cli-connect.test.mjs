@@ -171,6 +171,20 @@ test('a guest started again elsewhere: the proxy follows it only once the replac
   assert.equal(JSON.parse(r.body).headers.origin, undefined);
 });
 
+test('the proxy answers its own verdict locally and never forwards that path', async (t) => {
+  const { a } = await setup(t), g = await fakeGuest(t, a);
+  const c = await startConnect({ host: '127.0.0.1', port: g.port, servername: 'app.test', verify: trusting(new Set([sha(a.spki)])),
+    describe: () => ({ expected: { appId: 'cd'.repeat(32) } }) });
+  t.after(c.stop);
+  const r = await get(c.url + '/.well-known/enclave-connect');
+  assert.equal(r.status, 200);
+  const v = JSON.parse(r.body);
+  assert.equal(v.ok, true); assert.equal(v.spkiSha256, sha(a.spki)); assert.equal(v.measurement, 'ab'.repeat(48));
+  assert.equal(v.expected.appId, 'cd'.repeat(32));
+  assert.equal(g.seen.app, 0, 'the guest never saw the request');
+  assert.equal((await get(c.url + '/.well-known/enclave-connect', { headers: { origin: 'http://evil.test' } })).status, 403);
+});
+
 test('WebSocket-style upgrades and TCP ports ride the pinned key', async (t) => {
   const { a } = await setup(t), g = await fakeGuest(t, a);
   const free = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

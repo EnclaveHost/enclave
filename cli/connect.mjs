@@ -25,6 +25,7 @@ const GUEST_BUSY = /attestation busy; retry|too many concurrent report requests/
 const DROP_UP = ['proxy-authorization', 'proxy-connection', 'forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'];
 const DROP_DOWN = ['strict-transport-security', 'alt-svc'];
 export class PinMismatch extends Error {}
+export const CONNECT_PATH = '/.well-known/enclave-connect';
 
 // verify(doc, spki, nonce) -> { ok, reason?, measurement?, format? }. Throws only on a usage error.
 // relocate() -> { host?, port, verify, moved? } | null: where the guest is now, when the one this proxy attested stopped
@@ -33,7 +34,7 @@ export class PinMismatch extends Error {}
 // against that before anything is forwarded to it. null: nothing new to try yet.
 export async function startConnect({ host, port = 443, servername = host, verify, listen = { host: '127.0.0.1', port: 0 },
   serveHttp = true, ports = null, gamestream = false, portHost = '127.0.0.1', authorization = null, stateFile = null, log = () => {}, connect = tls.connect,
-  relocate = null, debug = !!process.env.ENCLAVE_CONNECT_DEBUG } = {}) {
+  relocate = null, describe = null, debug = !!process.env.ENCLAVE_CONNECT_DEBUG } = {}) {
   if (typeof verify !== 'function') throw new Error('connect needs a verifier');
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('connect needs a guest host and port');
   if (!/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(listen.host)) throw new Error('the local origin binds only to a 127.x loopback address');
@@ -171,6 +172,15 @@ export async function startConnect({ host, port = 443, servername = host, verify
   if (serveHttp) {
     server = http.createServer((req, res) => {
       if (!allowed(req)) return refuse(res, 403, 'refused: this proxy serves only its own loopback origin');
+      // this proxy's own verdict, answered here and never forwarded: what it checked before it served anything,
+      // so an app page can show the proof a user's own machine produced next to the report it fetches itself
+      if (req.method === 'GET' && req.url.split('?')[0] === CONNECT_PATH) {
+        const at = current;
+        res.writeHead(at ? 200 : 503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify(at ? { verifiedBy: 'enclave connect on this machine', ok: true, format: at.verdict.format || null,
+          measurement: at.verdict.measurement || null, spkiSha256: sha(at.pin), attestedAt: at.at, remote: remoteOrigin,
+          ...(describe ? describe() : {}) } : { ok: false, error: 'not attested yet' }) + '\n');
+      }
       const up = https.request({ host, port, method: req.method, path: req.url, headers: upHeaders(req), agent }, (reply) => {
         res.writeHead(reply.statusCode, reply.statusMessage, downHeaders(reply.headers));
         reply.pipe(res);
