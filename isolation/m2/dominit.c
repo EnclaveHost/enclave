@@ -1022,9 +1022,9 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             /* the image's own settings first: getenv takes the first match, so they win over the defaults below */
             for (int q = 0; q < sl_env_n && ei < 50; q++) envp[ei++] = sl_env[q];
             /* many chats at once, and a tool-using turn holds more than one session (the turn, its router pass, a
-             * sub-agent): 16 by default, 4096 tokens of KV pool each (enclave run --shield-sessions sets both) */
-            envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=16";
-            envp[ei++] = "ENCLAVE_GGML_N_CTX=65536";
+             * sub-agent): 8 by default, 4096 tokens of KV pool each (enclave run --shield-sessions sets both) */
+            envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=8";
+            envp[ei++] = "ENCLAVE_GGML_N_CTX=32768";
             envp[ei++] = "ENCLAVE_GGML_POOLED=1";
             /* no draft head in the masked engine: its rejected drafts are not rolled back cleanly (garbled text at
              * 7 tok/s with "draft":"mtp", 2026-12-17) and drafting never paid under masking. A config that drafts still

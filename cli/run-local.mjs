@@ -405,7 +405,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // copy across cards). The guest spreads sessions over them, fewest open first, and packs a card only once every
       // card holds its share (wasmtime-nn-remote.patch, ENCLAVE_NN_PLAIN_ADDR list).
       const groups = String(pl.gpu).split(';').map((g) => g.trim()).filter(Boolean);
-      const sessions = shield.sessions || 16, ctx = Math.max(16384, sessions * 4096);
+      const sessions = shield.sessions || 8, ctx = Math.max(16384, sessions * 4096);
       for (const [i] of groups.entries()) {
         const port = pl.port + i;
         if (i && new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host: choose another --shield-plain-port`);
@@ -426,7 +426,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         '-p', 'CPUWeight=1000', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
         '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${gpu}`,
         '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
-        // SESSIONS: concurrent sequences per copy (--shield-sessions, 16 by default) out of one KV pool of 4096 tokens a
+        // SESSIONS: concurrent sequences per copy (--shield-sessions, 8 by default) out of one KV pool of 4096 tokens a
         // session; the hybrid model keeps attention for few layers, so 64k tokens cost about 1.3 GB on the card
         '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
         // a draft model for speculative decode (the app's "draft":"mtp" drives it): 78 -> 106-136 tok/s on the 35B

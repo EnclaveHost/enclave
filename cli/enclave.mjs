@@ -5522,7 +5522,7 @@ async function cmdLocal(rest) {
   const usage = "usage: enclave run <app.wasm|app.bundle|crate dir> [--name N] [--mem MiB] [--vcpus N] [--listen [127.x.y.z:]PORT] [-d|--detach] [--keep] [--repo PATH]\n"
     + "                   [--config app.json] [--volume NAME[=DIR][,…]] [--nn-runtime DIR] [--volume-store DIR]\n"
     + "                   [--shield [--shield-gpu UUID] [--shield-vram-gb N] [--shield-port N] [--shield-backend SO] [--shield-calib FILE] [--shield-worker BIN]\n"
-    + "                    [--shield-sessions N (16)] [--shield-plain-gpu UUID[;UUID…] (one copy of the model per card, sessions spread over them) [--shield-plain-draft GGUF] [--shield-plain-runtime DIR] [--shield-plain-dir MODELDIR] [--shield-plain-port N]]]\n"
+    + "                    [--shield-sessions N (8)] [--shield-plain-gpu UUID[;UUID…] (one copy of the model per card, sessions spread over them) [--shield-plain-draft GGUF] [--shield-plain-runtime DIR] [--shield-plain-dir MODELDIR] [--shield-plain-port N]]]\n"
     + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …] | shield <name> [on|off]";
   const listen = () => {
     const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
@@ -5600,8 +5600,8 @@ async function cmdLocal(rest) {
         vramGb: Number(f["shield-vram-gb"] || 6), port: num(f["shield-port"], 9713, 1024, 65535, "--shield-port"),
         threads: num(f["shield-threads"], 0, 0, 64, "--shield-threads"), refill: num(f["shield-refill"], 0, 0, 64, "--shield-refill"),
         experts: f["shield-experts"] || null,
-        // concurrent sessions per engine copy (the guest's masked engine and each plain one), 16 by default
-        sessions: num(f["shield-sessions"], 16, 1, 256, "--shield-sessions"),
+        // concurrent sessions per engine copy (the guest's masked engine and each plain one), 8 by default
+        sessions: num(f["shield-sessions"], 8, 1, 256, "--shield-sessions"),
         plain: f["shield-plain-gpu"] ? { gpu: f["shield-plain-gpu"], runtime: f["shield-plain-runtime"] || ["nnrt-gpu-volta", "nnrt-gpu"].map((d) => path.join(path.dirname(nnDefault), d)).find((d) => fs.existsSync(path.join(d, "wasmtime"))),
           dir: f["shield-plain-dir"] || null, draft: f["shield-plain-draft"] || null, port: num(f["shield-plain-port"], 9714, 1024, 65535, "--shield-plain-port"),
           memGb: num(f["shield-plain-mem-gb"], 32, 2, 1024, "--shield-plain-mem-gb") } : null,
