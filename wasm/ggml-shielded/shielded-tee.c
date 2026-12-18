@@ -441,6 +441,7 @@ struct sh_link {
     pthread_cond_t  pool_filled;   /* a pad was published (start waits on it) */
     pthread_t *threads; int n_threads; bool threads_running, stop;
     int threads_env;               /* SHIELDED_REFILL_THREADS, or -1 = derive from the weights */
+    int pool_depth_expert;   /* SHIELDED_POOL_DEPTH_EXPERT: the ring depth of an expert's group (thousands of them) */
     int pool_depth, refill_batch, refill_unit, target_ms, warm_ms, pad_wait_us, refill_cost_priority;
     int64_t Kmax, Nmax, ulen_max;
 
@@ -701,6 +702,7 @@ sh_link *sh_link_open(const char *host, int port, bool verify, int *err) {
     pthread_condattr_destroy(&filled_attr);
     l->threads_env  = env_int("SHIELDED_REFILL_THREADS", -1, 0, 64);
     l->pool_depth   = env_int("SHIELDED_POOL_DEPTH", -1, -1, 4096);   /* -1: 4 x the widest max_m, within [16, 32] */
+    l->pool_depth_expert = env_int("SHIELDED_POOL_DEPTH_EXPERT", -1, -1, 4096);   /* -1: as SHIELDED_POOL_DEPTH */
     l->refill_batch = env_int("SHIELDED_REFILL_BATCH", 4, 1, 64);
     /* The refill unit (pick_refill_group): a group short of this many pads is
      * refilled at once, one missing at least this many is topped up. Bounded
@@ -2241,7 +2243,9 @@ static int start_pools(sh_link *l) {
             if (want < 16) want = 16;
             if (want > 32) want = 32;
             if (want < g->max_m) want = g->max_m;     /* never narrower than the widest exchange */
-            g->depth = l->pool_depth > 0 ? l->pool_depth : want;
+            /* an expert's group (<base>#e<n>) is one of thousands and serves one token in 32: its own depth */
+            const bool expert = g->n_nodes > 0 && strstr(l->nodes[g->nodes[0]].name, "#e") != NULL;
+            g->depth = expert && l->pool_depth_expert > 0 ? l->pool_depth_expert : l->pool_depth > 0 ? l->pool_depth : want;
         }
         g->r_store = (int32_t *)malloc((size_t)g->depth * g->K * sizeof(int32_t));
         g->u_store = (int32_t *)malloc((size_t)g->depth * g->u_len * sizeof(int32_t));
