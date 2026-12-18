@@ -29,3 +29,19 @@ export function intelRoot() {
     throw new Error(`cli/roots/intel is not the pinned Intel SGX Root CA (${INTEL_SGX_ROOT_SHA256.slice(0, 16)}…)`);
   return pem;
 }
+
+// NVIDIA's two roots for GPU confidential computing, as nvtrust ships them
+// (guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/certs: verifier_device_root.pem, verifier_RIM_root.pem);
+// their sha256 also stated in docs/security/independent-verifier-references.md. device: ends every GPU attestation
+// chain; corim: ends the signing chain of every reference integrity manifest (RIM).
+export const NVIDIA_DEVICE_ROOT_SHA256 = '102bf659d5419614c9d8e6aecebc80454eb26b1df6a769ac720b9a690b167b48';
+export const NVIDIA_CORIM_ROOT_SHA256 = '12977b5115acb0381179279fffeb5a8c4d264971ebb32298023a465fa41df5d1';
+export function nvidiaRoots() {
+  const load = (f, want) => {
+    const c = new X509Certificate(fs.readFileSync(path.join(DIR, 'nvidia', f), 'utf8'));
+    if (c.fingerprint256.replace(/:/g, '').toLowerCase() !== want || c.subject !== c.issuer || !c.verify(c.publicKey))
+      throw new Error(`cli/roots/nvidia/${f} is not the pinned root (${want.slice(0, 16)}…)`);
+    return c;
+  };
+  return { device: load('NVIDIA_Device_Identity_CA.pem', NVIDIA_DEVICE_ROOT_SHA256), corim: load('NVIDIA_CoRIM_signing_Root_CA.pem', NVIDIA_CORIM_ROOT_SHA256) };
+}

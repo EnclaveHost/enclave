@@ -198,6 +198,16 @@ test('files the caller serves locally are answered by the proxy, never forwarded
   assert.equal(g.seen.app, 1);
 });
 
+test('a local handler answers per request with the query it was given, never forwarded', async (t) => {
+  const { a } = await setup(t), g = await fakeGuest(t, a);
+  const c = await startConnect({ host: '127.0.0.1', port: g.port, servername: 'app.test', verify: trusting(new Set([sha(a.spki)])),
+    localFiles: { '/.well-known/enclave-connect/gpu': { handler: async (u) => ({ body: JSON.stringify({ role: u.searchParams.get('role') }) }) } } });
+  t.after(c.stop);
+  const r = await get(c.url + '/.well-known/enclave-connect/gpu?role=plain&nonce=00');
+  assert.equal(r.status, 200); assert.deepEqual(JSON.parse(r.body), { role: 'plain' }); assert.equal(r.headers['cache-control'], 'no-store');
+  assert.equal(g.seen.app, 0);
+});
+
 test('WebSocket-style upgrades and TCP ports ride the pinned key', async (t) => {
   const { a } = await setup(t), g = await fakeGuest(t, a);
   const free = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

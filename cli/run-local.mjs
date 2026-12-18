@@ -168,6 +168,46 @@ async function amdCrl(dir, product, log) {
   return fs.existsSync(f) ? fs.readFileSync(f) : null;
 }
 
+// A card's confidential-computing attestation over `nonce`: its evidence through NVML (cli/tools/gpu-evidence.c, built
+// once into the cache), NVIDIA's reference measurements for its driver and VBIOS (the RIM service, cached), and the
+// verdict of cli/nvidia-gpu.mjs. A card without CC mode answers { cc: false } and its reason.
+async function gpuAttest(uuid, nonce, log = () => {}) {
+  if (!uuid) return { cc: false, reason: 'no card' };
+  const tool = path.join(cacheRoot(), 'bin', 'gpu-evidence'), src = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'gpu-evidence.c');
+  if (!fs.existsSync(tool) || fs.statSync(tool).mtimeMs < fs.statSync(src).mtimeMs) {
+    fs.mkdirSync(path.dirname(tool), { recursive: true });
+    const b = spawnSync('cc', ['-O2', '-o', tool + '.tmp', src, '-ldl'], { encoding: 'utf8' });
+    if (b.status !== 0) return { cc: false, reason: `could not build the NVML helper: ${(b.stderr || '').trim().split('\n').pop()}` };
+    fs.renameSync(tool + '.tmp', tool);
+  }
+  const r = spawnSync(tool, [uuid, nonce], { encoding: 'utf8', timeout: 30000 });
+  let ev; try { ev = JSON.parse(r.stdout); } catch { return { cc: false, reason: `the NVML helper failed: ${(r.stderr || '').trim()}` }; }
+  if (!ev.report) return { cc: false, uuid, state: ev.cc || null, reason: ev.error || 'no attestation report' };
+  const G = await import('./nvidia-gpu.mjs');
+  const certChain = Buffer.from(ev.certChain, 'base64').toString('utf8');
+  let p; try { p = G.parseReport(Buffer.from(ev.report, 'hex')); } catch (e) { return { cc: true, uuid, state: ev.cc, verdict: { status: 'rejected', reasons: [e.message], omissions: [] } }; }
+  const dir = path.join(cacheRoot(), 'nvidia-rim'); fs.mkdirSync(dir, { recursive: true });
+  const rims = {};
+  for (const [k, id] of Object.entries(G.rimIds(p))) {
+    if (!/^NV_GPU_[A-Z0-9_.]+$/i.test(id)) continue;
+    const f = path.join(dir, id + '.xml');
+    if (!fs.existsSync(f)) {
+      try {
+        const res = await fetch(G.RIM_SERVICE + id, { signal: AbortSignal.timeout(15000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        fs.writeFileSync(f, Buffer.from((await res.json()).rim, 'base64'));
+      } catch (e) { log(`NVIDIA RIM ${id} not fetched (${e.message})`); continue; }
+    }
+    rims[k] = fs.readFileSync(f, 'utf8');
+  }
+  const verdict = G.verifyGpu({ report: ev.report, certChain, nonce: Buffer.from(nonce, 'hex'), rims });
+  // devtools mode or a non-production environment is CC in name only: never a pass
+  if (verdict.status === 'verified' && (ev.cc?.devtools !== 0 || ev.cc?.environment !== 2)) {
+    verdict.status = 'rejected'; verdict.reasons.push(`CC is in ${ev.cc?.devtools ? 'devtools mode' : 'a non-production environment'}, which lets the host inspect the GPU`);
+  }
+  return { cc: true, uuid, state: ev.cc, verdict, evidence: { report: ev.report, certChain } };
+}
+
 // What the host says about a card, from its own driver: name, driver, memory. A host statement, not a hardware report.
 function gpuInfo(uuid) {
   if (!uuid) return null;
@@ -524,6 +564,13 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
       plain: gpus.plain && { ...gpus.plain, role: 'plain engine for Shield off: unmasked' } } });
   const bundle = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'verifier', 'web', 'dist', 'enclave-verifier-web.js');
   const localFiles = fs.existsSync(bundle) ? { '/.well-known/enclave-connect/verifier.js': { type: 'text/javascript; charset=utf-8', file: bundle } } : {};
+  // the GPU attestation: ?role=masked|plain&nonce=<64 hex>, the card's own evidence over the page's nonce, verified here
+  localFiles['/.well-known/enclave-connect/gpu'] = { handler: async (u) => {
+    const role = u.searchParams.get('role') === 'plain' ? 'plain' : 'masked', nonce = u.searchParams.get('nonce') || '';
+    if (!/^[0-9a-f]{64}$/.test(nonce)) throw new Error('nonce: 64 hex digits');
+    const uuid = role === 'plain' ? at.shield?.plain?.gpu : at.shield?.gpu;
+    return { body: JSON.stringify(await gpuAttest(uuid, nonce, log)) + '\n' };
+  } };
   const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe, localFiles });
   return { meta, connect: c, product: first.col.product, current: () => at };
 }

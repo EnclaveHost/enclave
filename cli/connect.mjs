@@ -177,6 +177,12 @@ export async function startConnect({ host, port = 443, servername = host, verify
       // files the caller serves from this machine (the verifier the dialog runs), likewise never forwarded
       const lf = req.method === 'GET' && Object.hasOwn(localFiles, req.url.split('?')[0]) ? localFiles[req.url.split('?')[0]] : null;
       if (lf) {
+        if (lf.handler) {   // an answer computed on this machine per request (the GPU's evidence over the page's nonce)
+          return Promise.resolve().then(() => lf.handler(new URL(req.url, 'http://local'))).then((r) => {
+            res.writeHead(200, { 'content-type': r.type || 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+            res.end(r.body);
+          }, (e) => refuse(res, 500, e.message));
+        }
         let body; try { body = lf.body ?? fs.readFileSync(lf.file); } catch (e) { return refuse(res, 404, `not available: ${e.message}`); }
         res.writeHead(200, { 'content-type': lf.type || 'application/octet-stream', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
         return res.end(body);
