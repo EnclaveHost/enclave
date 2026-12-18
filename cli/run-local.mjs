@@ -291,6 +291,11 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       const pl = shield.plain, rt = path.resolve(pl.runtime);
       for (const f of ['wasmtime', 'backends/libggml-cuda.so']) if (!fs.existsSync(path.join(rt, f))) throw new Error(`--shield-plain-runtime ${rt}: no ${f}`);
       if (pl.draft && !fs.existsSync(pl.draft)) throw new Error(`--shield-plain-draft: no file at ${pl.draft}`);
+      // <runtime>/engine.env: the settings that runtime's engine is meant to run with (kernel switches of the build it
+      // carries), one NAME=value a line, # for comments; --shield-plain-env adds to them
+      const envFile = path.join(rt, 'engine.env');
+      const rtEnv = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8').split('\n').map((l) => l.trim()).filter((l) => /^[A-Z_][A-Z0-9_]*=/.test(l)) : [];
+      pl.env = [...rtEnv, ...(pl.env || [])];
       const hasGguf = (d) => fs.existsSync(d) && fs.readdirSync(d).some((n) => n.endsWith('.gguf'));
       const src = pl.dir ? path.resolve(pl.dir) : hasGguf(volumes[0].dir) ? volumes[0].dir : path.join(volumeStore(), '.src', volumes[0].name);
       if (!hasGguf(src)) throw new Error(`--shield-plain-dir: no .gguf in ${src} (the host engine loads the model's files, not the volume image)`);

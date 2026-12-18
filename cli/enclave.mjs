@@ -5600,7 +5600,7 @@ async function cmdLocal(rest) {
         vramGb: Number(f["shield-vram-gb"] || 6), port: num(f["shield-port"], 9713, 1024, 65535, "--shield-port"),
         threads: num(f["shield-threads"], 0, 0, 64, "--shield-threads"), refill: num(f["shield-refill"], 0, 0, 64, "--shield-refill"),
         experts: f["shield-experts"] || null,
-        plain: f["shield-plain-gpu"] ? { gpu: f["shield-plain-gpu"], runtime: f["shield-plain-runtime"] || path.join(path.dirname(nnDefault), "nnrt-gpu"),
+        plain: f["shield-plain-gpu"] ? { gpu: f["shield-plain-gpu"], runtime: f["shield-plain-runtime"] || ["nnrt-gpu-volta", "nnrt-gpu"].map((d) => path.join(path.dirname(nnDefault), d)).find((d) => fs.existsSync(path.join(d, "wasmtime"))),
           dir: f["shield-plain-dir"] || null, draft: f["shield-plain-draft"] || null, port: num(f["shield-plain-port"], 9714, 1024, 65535, "--shield-plain-port"),
           memGb: num(f["shield-plain-mem-gb"], 32, 2, 1024, "--shield-plain-mem-gb") } : null,
         bankGb: num(f["shield-bank-gb"], f["shield-experts"] ? 96 : 0, 0, 2048, "--shield-bank-gb"), bankDir: f["shield-bank-dir"] ? path.resolve(f["shield-bank-dir"]) : null };
