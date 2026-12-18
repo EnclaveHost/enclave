@@ -39,7 +39,7 @@ diff --git a/crates/wasi-nn/src/remote.rs b/crates/wasi-nn/src/remote.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/wasi-nn/src/remote.rs
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,596 @@
 +//! Enclave: a preloaded graph whose execution contexts can run in ANOTHER wasmtime process.
 +//!
 +//! `enclave run --shield` keeps the model inside the guest and sends its matrix products to the host's card under
@@ -75,6 +75,7 @@ new file mode 100644
 +use crate::wit::TensorType;
 +use crate::{ExecutionContext, Graph, Tensor};
 +use std::collections::HashMap;
++use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 +use std::io::{self, BufReader, BufWriter, Read, Write};
 +use std::net::{SocketAddr, TcpListener, TcpStream};
 +use std::path::PathBuf;
@@ -334,6 +335,48 @@ new file mode 100644
 +    order
 +}
 +
++/// Takes one slot of a replica only while it still has one: of several sessions opening at the same instant, only as
++/// many as there are free slots get them, and the others look again (a load-then-add let two take the last slot).
++fn claim(open: &AtomicUsize, slots: usize) -> bool {
++    let mut m = open.load(SeqCst);
++    while m < slots {
++        match open.compare_exchange_weak(m, m + 1, SeqCst, SeqCst) {
++            Ok(_) => return true,
++            Err(now) => m = now,
++        }
++    }
++    false
++}
++
++/// Opens a session on the first replica in `placement_order` that takes it, from (tier, cap, open count) of each:
++/// a replica with room is claimed atomically (`claim`; lost to another session, the order is computed again), and
++/// one is packed past its cap only when none has room. `open(i)` connects to replica i; a replica that fails is
++/// released and passed over. Returns the session and its replica, or the last error (None: no replica at all).
++fn place<T, E>(reps: &[(u8, usize, &AtomicUsize)], mut open: impl FnMut(usize) -> Result<T, E>) -> Result<(T, usize), Option<E>> {
++    let mut failed = vec![false; reps.len()];
++    let mut last = None;
++    loop {
++        let state: Vec<(u8, usize, usize)> = reps.iter().map(|&(tier, slots, n)| (tier, n.load(SeqCst), slots)).collect();
++        let Some(i) = placement_order(&state).into_iter().find(|&i| !failed[i]) else { return Err(last) };
++        let (_, slots, n) = reps[i];
++        if state[i].1 < slots {
++            if !claim(n, slots) {
++                continue; // its last slot went to another session meanwhile: look again
++            }
++        } else {
++            n.fetch_add(1, SeqCst); // every replica is full: pack, primary tier first (placement_order)
++        }
++        match open(i) {
++            Ok(t) => return Ok((t, i)),
++            Err(e) => {
++                n.fetch_sub(1, SeqCst);
++                failed[i] = true;
++                last = Some(e);
++            }
++        }
++    }
++}
++
 +/// A preloaded graph with the switch in front of it.
 +struct SwitchGraph {
 +    local: Graph,
@@ -346,25 +389,14 @@ new file mode 100644
 +    /// Spread first, then pack, overflow only when the primary tier is full (`placement_order`); an unreachable
 +    /// replica is passed over for the next (and is an error only when none answers).
 +    fn open_remote(&self) -> Result<RemoteContext, BackendError> {
-+        use std::sync::atomic::Ordering::SeqCst;
-+        let state: Vec<(u8, usize, usize)> = self.replicas.iter().map(|r| (r.tier, r.open.load(SeqCst), r.slots)).collect();
-+        let order = placement_order(&state);
-+        let mut last = None;
-+        for i in order {
-+            let rp = &self.replicas[i];
-+            rp.open.fetch_add(1, SeqCst);
-+            match RemoteContext::open(rp.addr, &self.name) {
-+                Ok(mut c) => {
-+                    c.open = Some(rp.open.clone());
-+                    return Ok(c);
-+                }
-+                Err(e) => {
-+                    rp.open.fetch_sub(1, SeqCst);
-+                    last = Some(e);
-+                }
++        let reps: Vec<(u8, usize, &AtomicUsize)> = self.replicas.iter().map(|r| (r.tier, r.slots, &*r.open)).collect();
++        match place(&reps, |i| RemoteContext::open(self.replicas[i].addr, &self.name)) {
++            Ok((mut c, i)) => {
++                c.open = Some(self.replicas[i].open.clone());
++                Ok(c)
 +            }
++            Err(last) => Err(last.unwrap_or_else(|| err("[plain_gpu] no host plain engine is configured"))),
 +        }
-+        Err(last.unwrap_or_else(|| err("[plain_gpu] no host plain engine is configured")))
 +    }
 +}
 +
@@ -549,6 +581,51 @@ new file mode 100644
 +        // everything at its cap: the least-loaded primary card, never the slow overflow copy
 +        let o = placement_order(&[(0, 9, 8), (0, 8, 8), (1, 2, 2)]);
 +        assert_eq!(o, vec![1, 0, 2]);
++    }
++
++    #[test]
++    fn a_burst_never_takes_more_slots_than_are_free() {
++        use super::{claim, place};
++        use std::sync::atomic::AtomicUsize;
++        use std::sync::{Arc, Barrier};
++        // the claim alone: 32 sessions at once on a replica with 2 free slots
++        let n = Arc::new(AtomicUsize::new(0));
++        let b = Arc::new(Barrier::new(32));
++        let won: usize = (0..32)
++            .map(|_| { let (n, b) = (n.clone(), b.clone()); std::thread::spawn(move || { b.wait(); claim(&n, 2) as usize }) })
++            .collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).sum();
++        assert_eq!((won, n.load(std::sync::atomic::Ordering::SeqCst)), (2, 2));
++        // the whole placement, as on this host: two primary copies with 8 slots and one overflow copy with 2,
++        // 20 sessions opening at the same instant and holding their slots
++        for _ in 0..50 {
++            let counts: Arc<[AtomicUsize; 3]> = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]);
++            let b = Arc::new(Barrier::new(20));
++            let hs: Vec<_> = (0..20).map(|_| {
++                let (c, b) = (counts.clone(), b.clone());
++                std::thread::spawn(move || {
++                    let reps = [(0u8, 8usize, &c[0]), (0, 8, &c[1]), (1, 2, &c[2])];
++                    b.wait();
++                    place(&reps, |i| Ok::<usize, ()>(i)).unwrap().1
++                })
++            }).collect();
++            let mut on = [0usize; 3];
++            for h in hs { on[h.join().unwrap()] += 1; }
++            assert_eq!(on[2], 2, "the overflow copy took {} sessions: {:?}", on[2], on);
++            assert_eq!(on[0] + on[1], 18);
++            assert!(on[0] >= 8 && on[1] >= 8, "a primary copy was left with room: {:?}", on);
++        }
++    }
++
++    #[test]
++    fn a_replica_that_does_not_answer_is_passed_over() {
++        use super::place;
++        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++        let c = [AtomicUsize::new(0), AtomicUsize::new(0)];
++        let reps = [(0u8, 8usize, &c[0]), (0, 8, &c[1])];
++        let r = place(&reps, |i| if i == 0 { Err("down") } else { Ok(i) });
++        assert_eq!(r.map(|x| x.1), Ok(1));
++        assert_eq!((c[0].load(SeqCst), c[1].load(SeqCst)), (0, 1));
++        assert_eq!(place(&reps, |_| Err::<usize, _>("down")).map(|x| x.1), Err(Some("down")));
 +    }
 +
 +    #[test]
