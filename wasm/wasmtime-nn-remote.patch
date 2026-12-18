@@ -39,7 +39,7 @@ diff --git a/crates/wasi-nn/src/remote.rs b/crates/wasi-nn/src/remote.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/wasi-nn/src/remote.rs
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,519 @@
 +//! Enclave: a preloaded graph whose execution contexts can run in ANOTHER wasmtime process.
 +//!
 +//! `enclave run --shield` keeps the model inside the guest and sends its matrix products to the host's card under
@@ -56,6 +56,10 @@ new file mode 100644
 +//!              copy of the model (a replica, on its own card or cards). A new session goes to the replica with the
 +//!              fewest open sessions here, skipping any at `ENCLAVE_NN_PLAIN_SLOTS` (its session cap) while another has
 +//!              room, so streams spread over the cards first and share a card only once every card is busy,
++//!              `ENCLAVE_NN_PLAIN_OVERFLOW_ADDR=IP:PORT[,…]`  OVERFLOW copies on slower resources (a small card with
++//!              the experts in host memory and on NVMe, or CPUs alone). A new session goes to one only while every
++//!              replica above is at its cap, and never past `ENCLAVE_NN_PLAIN_OVERFLOW_SLOTS` (default 2) there:
++//!              once the overflow is full too, sessions pack onto the replicas above as they did without it,
 +//!              `ENCLAVE_NN_PLAIN_MODELS=a,b`      the preloaded graphs it serves (others always run here),
 +//!              `ENCLAVE_NN_PLAIN_FILE=/path`      a context opens remotely while this path EXISTS.
 +//!
@@ -309,10 +313,25 @@ new file mode 100644
 +    }
 +}
 +
-+/// One copy of the model on the host: where it is reached, and how many of this guest's sessions it holds now.
++/// One copy of the model on the host: where it is reached, its tier (0 = a card that holds the model, 1 = overflow),
++/// its session cap, and how many of this guest's sessions it holds now.
 +struct Replica {
 +    addr: SocketAddr,
++    tier: u8,
++    slots: usize,
 +    open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
++}
++
++/// The order a new session tries the replicas in, from (tier, open sessions, cap) of each: first every replica with
++/// room, primary tier before overflow and fewest open first (spread, then pack); then the full ones, primary tier
++/// first, so a busy host packs its fast cards rather than piling onto a slow overflow copy.
++fn placement_order(state: &[(u8, usize, usize)]) -> Vec<usize> {
++    let mut order: Vec<usize> = (0..state.len()).collect();
++    order.sort_by_key(|&i| {
++        let (tier, n, slots) = state[i];
++        (n >= slots, tier, n, i)
++    });
++    order
 +}
 +
 +/// A preloaded graph with the switch in front of it.
@@ -320,20 +339,16 @@ new file mode 100644
 +    local: Graph,
 +    name: String,
 +    replicas: std::sync::Arc<Vec<Replica>>,
-+    slots: usize,
 +    file: PathBuf,
 +}
 +
 +impl SwitchGraph {
-+    /// Spread first, then pack: the replica with the fewest open sessions, preferring one below its session cap; an
-+    /// unreachable replica is passed over for the next (and is an error only when none answers).
++    /// Spread first, then pack, overflow only when the primary tier is full (`placement_order`); an unreachable
++    /// replica is passed over for the next (and is an error only when none answers).
 +    fn open_remote(&self) -> Result<RemoteContext, BackendError> {
 +        use std::sync::atomic::Ordering::SeqCst;
-+        let mut order: Vec<usize> = (0..self.replicas.len()).collect();
-+        order.sort_by_key(|&i| {
-+            let n = self.replicas[i].open.load(SeqCst);
-+            (n >= self.slots, n, i)
-+        });
++        let state: Vec<(u8, usize, usize)> = self.replicas.iter().map(|r| (r.tier, r.open.load(SeqCst), r.slots)).collect();
++        let order = placement_order(&state);
 +        let mut last = None;
 +        for i in order {
 +            let rp = &self.replicas[i];
@@ -371,26 +386,45 @@ new file mode 100644
 +    else {
 +        return;
 +    };
-+    let mut addrs = Vec::new();
-+    for a in addr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-+        let Ok(a) = a.parse::<SocketAddr>() else {
-+            eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_ADDR={addr}: {a} is not IP:PORT; the plain engine is not wired");
-+            return;
-+        };
-+        addrs.push(a);
-+    }
++    let parse = |var: &str, list: &str| -> Option<Vec<SocketAddr>> {
++        let mut out = Vec::new();
++        for a in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
++            let Ok(a) = a.parse::<SocketAddr>() else {
++                eprintln!("wasi-nn: {var}={list}: {a} is not IP:PORT; the plain engine is not wired");
++                return None;
++            };
++            out.push(a);
++        }
++        Some(out)
++    };
++    let slots_of = |var: &str, default: usize| {
++        std::env::var(var).ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(default)
++    };
++    let Some(addrs) = parse("ENCLAVE_NN_PLAIN_ADDR", &addr) else { return };
 +    if addrs.is_empty() {
 +        return;
 +    }
-+    let slots = std::env::var("ENCLAVE_NN_PLAIN_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(usize::MAX);
-+    let replicas = std::sync::Arc::new(addrs.iter().map(|&addr| Replica { addr, open: Default::default() }).collect::<Vec<_>>());
++    // the overflow tier is optional: an unparseable list is said once and leaves the primary tier wired alone
++    let over = std::env::var("ENCLAVE_NN_PLAIN_OVERFLOW_ADDR").ok().and_then(|o| parse("ENCLAVE_NN_PLAIN_OVERFLOW_ADDR", &o)).unwrap_or_default();
++    let (slots, over_slots) = (slots_of("ENCLAVE_NN_PLAIN_SLOTS", usize::MAX), slots_of("ENCLAVE_NN_PLAIN_OVERFLOW_SLOTS", 2));
++    let replicas = std::sync::Arc::new(
++        addrs.iter().map(|&addr| Replica { addr, tier: 0, slots, open: Default::default() })
++            .chain(over.iter().map(|&addr| Replica { addr, tier: 1, slots: over_slots, open: Default::default() }))
++            .collect::<Vec<_>>(),
++    );
 +    for name in models.split(',').map(str::trim).filter(|s| !s.is_empty()) {
 +        match graphs.remove(name) {
 +            Some(local) => {
-+                let g: Box<dyn BackendGraph> = Box::new(SwitchGraph { local, name: name.to_string(), replicas: replicas.clone(), slots, file: PathBuf::from(&file) });
++                let g: Box<dyn BackendGraph> = Box::new(SwitchGraph { local, name: name.to_string(), replicas: replicas.clone(), file: PathBuf::from(&file) });
 +                graphs.insert(name.to_string(), g.into());
 +                let list = addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
-+                eprintln!("wasi-nn: {name}: sessions open on the host's plain engine{} at {list} while {file} exists", if addrs.len() > 1 { "s" } else { "" });
++                let spill = if over.is_empty() {
++                    String::new()
++                } else {
++                    let l = over.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
++                    format!(", overflowing to {l} (up to {over_slots} each) once those are full")
++                };
++                eprintln!("wasi-nn: {name}: sessions open on the host's plain engine{} at {list}{spill} while {file} exists", if addrs.len() > 1 { "s" } else { "" });
 +            }
 +            None => eprintln!("wasi-nn: ENCLAVE_NN_PLAIN_MODELS names {name}, which is not preloaded here"),
 +        }
@@ -491,4 +525,37 @@ new file mode 100644
 +        }
 +    })?;
 +    Ok(())
++}
++
++#[cfg(test)]
++mod placement_tests {
++    use super::placement_order;
++
++    #[test]
++    fn spreads_over_primary_cards_first() {
++        // two primary cards (cap 8) and one overflow (cap 2): a new session goes to the emptier card
++        assert_eq!(placement_order(&[(0, 3, 8), (0, 1, 8), (1, 0, 2)])[0], 1);
++    }
++
++    #[test]
++    fn overflow_only_when_every_primary_is_full() {
++        assert_eq!(placement_order(&[(0, 8, 8), (0, 7, 8), (1, 0, 2)])[0], 1);
++        assert_eq!(placement_order(&[(0, 8, 8), (0, 8, 8), (1, 0, 2)])[0], 2);
++        assert_eq!(placement_order(&[(0, 8, 8), (0, 8, 8), (1, 1, 2)])[0], 2);
++    }
++
++    #[test]
++    fn full_overflow_packs_back_onto_primary() {
++        // everything at its cap: the least-loaded primary card, never the slow overflow copy
++        let o = placement_order(&[(0, 9, 8), (0, 8, 8), (1, 2, 2)]);
++        assert_eq!(o, vec![1, 0, 2]);
++    }
++
++    #[test]
++    fn without_overflow_behaves_as_before() {
++        // the old key was (full, open, index)
++        assert_eq!(placement_order(&[(0, 2, 8), (0, 2, 8)]), vec![0, 1]);
++        assert_eq!(placement_order(&[(0, 8, 8), (0, 9, 8)]), vec![0, 1]);
++        assert_eq!(placement_order(&[(0, 5, usize::MAX), (0, 4, usize::MAX)]), vec![1, 0]);
++    }
 +}

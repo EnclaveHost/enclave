@@ -39,6 +39,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { detectDevices, readPaths, choosePath, planTiers, modelBytes } from './engine-paths.mjs';
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 export const stateRoot = () => path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'enclave', 'run');
@@ -437,9 +438,11 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         const port = pl.port + i;
         if (i && new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host: choose another --shield-plain-port`);
       }
-      forwards = [...groups.map((g, i) => ({ name: i ? `enclave-plain-gpu${i + 1}` : 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port + i}` })), ...forwards];
+      // the guest reaches forward i at 127.64.0.(10+i): the plain copies first, then the overflow copies (below)
+      const plainFwd = groups.map((g, i) => ({ name: i ? `enclave-plain-gpu${i + 1}` : 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port + i}` }));
       envLines.push(`ENCLAVE_NN_PLAIN_ADDR=${groups.map((g, i) => `127.64.0.${10 + i}:7411`).join(',')}`, `ENCLAVE_NN_PLAIN_SLOTS=${sessions}`,
         `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
+      const overFwd = [];
       for (const [i, gpu] of groups.entries()) {
       const unitName = i ? `enclave-run-${name}-plain${i + 1}` : `enclave-run-${name}-plain`, port = pl.port + i;
       const plog = path.join(W, i ? `plain-engine-${i + 1}.log` : 'plain-engine.log');
@@ -463,6 +466,65 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       plains.push({ unit: unitName, args, log: plog, gpu, port });
       }
       plainUnit = plains[0].unit; plainArgs = plains[0].args; plainLog = plains[0].log;
+      // OVERFLOW (--shield-plain-overflow UUID[;UUID…] | auto): copies of the model on cards too small to hold it, each
+      // with the engine build its hardware needs (cli/engine-paths.mjs). Attention, the shared layers and the KV cache
+      // are on the card; the experts stay in the mapped model file on the CPU side (ENCLAVE_GGML_N_CPU_MOE), the hot
+      // ones in a cache on the card (ENCLAVE_GGML_MOE_CACHE_MIB), misses read with direct I/O. A soft memory cap
+      // (MemoryHigh) instead of MemoryLow: what does not fit is dropped and read again, never pushing the primary
+      // copies or the guest into swap. Low CPU weight: the primary copies keep the cores. The guest opens a session
+      // here only while every primary copy is at its cap (wasmtime-nn-remote.patch, ENCLAVE_NN_PLAIN_OVERFLOW_ADDR).
+      if (pl.overflow) {
+        const ov = pl.overflow;
+        const devices = detectDevices();
+        const paths = [...(ov.runtime ? readPaths(path.dirname(path.resolve(ov.runtime))).filter((p) => p.dir === path.resolve(ov.runtime)) : []),
+          ...readPaths(path.dirname(rt))];
+        const osrc = ov.dir ? path.resolve(ov.dir) : src;
+        if (!hasGguf(osrc)) throw new Error(`--shield-plain-overflow-dir: no .gguf in ${osrc}`);
+        const primaryCards = groups.flatMap((g) => g.split(',')).map((s) => s.trim());
+        let targets;
+        if (ov.gpu === 'auto') {
+          const plan = planTiers({ devices, paths, modelBytes: modelBytes(osrc), kvBytes: 2 * 1024 ** 3, exclude: [shield.gpu, ...primaryCards].filter(Boolean) });
+          for (const why of plan.skipped) log(`overflow: ${why}`);
+          targets = plan.overflow;
+        } else {
+          targets = String(ov.gpu).split(';').map((s) => s.trim()).filter(Boolean).map((uuid) => {
+            const dev = devices.find((d) => d.uuid === uuid);
+            if (!dev) throw new Error(`--shield-plain-overflow ${uuid}: no such card on this host (nvidia-smi -L)`);
+            if (primaryCards.includes(uuid) || uuid === shield.gpu) throw new Error(`--shield-plain-overflow ${uuid}: that card already serves another tier`);
+            const c = choosePath(dev, paths);
+            if (!c.path) throw new Error(`--shield-plain-overflow: ${c.why}`);
+            return { dev, path: c.path };
+          });
+        }
+        const omdir = path.join(W, 'overflow-models'), olink = path.join(omdir, volumes[0].name);
+        fs.rmSync(omdir, { recursive: true, force: true }); fs.mkdirSync(omdir); fs.symlinkSync(osrc, olink);
+        for (const [j, { dev, path: p }] of targets.entries()) {
+          const port = ov.port + j, unitName = `enclave-run-${name}-overflow${j + 1}`, olog = path.join(W, `overflow-engine-${j + 1}.log`);
+          if (new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host: choose another --shield-plain-overflow-port`);
+          const oenv = fs.existsSync(path.join(p.dir, 'engine.env'))
+            ? fs.readFileSync(path.join(p.dir, 'engine.env'), 'utf8').split('\n').map((l) => l.trim()).filter((l) => /^[A-Z_][A-Z0-9_]*=/.test(l)) : [];
+          // the card's free memory after the dense weights and the KV pool goes to the expert cache, unless given
+          const cacheMib = ov.cacheMib || Math.max(512, Math.floor(dev.memMiB * 0.92 - 4096));
+          const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', `MemoryHigh=${ov.memGb}G`, '-p', `MemoryMax=${ov.memGb + 4}G`,
+            '-p', 'MemorySwapMax=0', '-p', 'CPUWeight=50', '-p', 'Nice=5',
+            '-p', `StandardOutput=file:${olog}`, '-p', `StandardError=file:${olog}`, '-E', `CUDA_VISIBLE_DEVICES=${dev.uuid}`,
+            '-E', `LD_LIBRARY_PATH=${p.dir}:${path.join(p.dir, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(p.dir, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
+            '-E', 'ENCLAVE_GGML_N_CPU_MOE=all', '-E', `ENCLAVE_GGML_MOE_CACHE_MIB=${cacheMib}`, '-E', 'ENCLAVE_GGML_EXTRA_BUFTS=0',
+            '-E', 'ENCLAVE_GGML_LOAD_MODE=mmap', '-E', 'ENCLAVE_GGML_LAZY_MODE=auto',
+            '-E', `ENCLAVE_GGML_N_THREADS=${ov.threads}`, '-E', `ENCLAVE_GGML_N_THREADS_BATCH=${ov.threads}`,
+            '-E', `ENCLAVE_GGML_N_CTX=${Math.max(8192, ov.sessions * 4096)}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${ov.sessions}`, '-E', 'ENCLAVE_GGML_PARK_SLOTS=0', '-E', 'ENCLAVE_GGML_POOLED=1',
+            '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...oenv.flatMap((e) => ['-E', e]), ...(ov.env || []).flatMap((e) => ['-E', e]),
+            path.join(p.dir, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${olink}`, path.join(W, 'plain-idle.wat')];
+          plains.push({ unit: unitName, args, log: olog, gpu: dev.uuid, port, tier: 'overflow', path: p.id });
+          overFwd.push({ name: `enclave-plain-overflow${j + 1}`, port: 7411, target: `127.0.0.1:${port}` });
+          log(`overflow ${j + 1}: ${dev.name} (${dev.uuid}) on ${p.id}, ${ov.sessions} sessions, expert cache ${cacheMib} MiB, RAM cap ${ov.memGb} GB`);
+        }
+        if (overFwd.length) {
+          envLines.push(`ENCLAVE_NN_PLAIN_OVERFLOW_ADDR=${overFwd.map((f, j) => `127.64.0.${10 + plainFwd.length + j}:7411`).join(',')}`,
+            `ENCLAVE_NN_PLAIN_OVERFLOW_SLOTS=${ov.sessions}`);
+        }
+      }
+      forwards = [...plainFwd, ...overFwd, ...forwards];
       // the guest's own masked engine takes the same session count (dominit.c reads these from the env file)
       envLines.push(`ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, `ENCLAVE_GGML_N_CTX=${ctx}`, `ENCLAVE_GGML_PARK_SLOTS=${parks}`);
     }
@@ -560,7 +622,9 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   }
   for (const p of plains) {
     spawnSync('systemctl', ['--user', 'stop', p.unit]);
-    log(`starting the plain engine for Shield off (${p.gpu}, unmasked, loopback port ${p.port})`);
+    log(p.tier === 'overflow'
+      ? `starting an overflow copy for Shield off (${p.gpu}, ${p.path}, experts on CPU + NVMe, loopback port ${p.port})`
+      : `starting the plain engine for Shield off (${p.gpu}, unmasked, loopback port ${p.port})`);
     must(root, p.args, 'starting the plain engine');
   }
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
@@ -585,10 +649,17 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (short) { stop(name); throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): ${short[0].replace(/^DOM /, '')}. Give more --mem`); }
   }
   if (shield && !/DOM Shield \(local run\)/.test(fs.readFileSync(serial, 'latin1'))) { stop(name); throw new Error('the guest came up without Shield: see `enclave local logs ' + name + '`'); }
-  for (const p of plains) {
+  for (const p of [...plains]) {
     // each copy loaded beside the guest; the switch is only offered once they serve
     if (!await waitFor(p.log, /wasi-nn: serving /, 600000, () => unitActive(p.unit))) {
       const tail = (() => { try { return fs.readFileSync(p.log, 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })();
+      if (p.tier === 'overflow') {
+        // spare capacity, not a promise: the guest passes over a copy that does not answer, so the run goes on
+        spawnSync('systemctl', ['--user', 'stop', p.unit]);
+        plains.splice(plains.indexOf(p), 1);
+        log(`overflow copy on ${p.gpu} did not come up; running without it:\n${tail}`);
+        continue;
+      }
       stop(name);
       throw new Error(`the plain engine on ${p.gpu} did not come up:\n${tail}`);
     }

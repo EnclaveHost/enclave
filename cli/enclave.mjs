@@ -5515,14 +5515,19 @@ async function cmdStatusIndependent(rest) {
 async function cmdLocal(rest) {
   const sub = rest[0] && !rest[0].startsWith("-") && ["run", "ps", "ls", "stop", "logs", "connect", "shield"].includes(rest[0]) ? rest.shift() : "run";
   const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f", "--shield", "--debug-console"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen", "--config", "--volume", "--nn-runtime", "--volume-store",
-      "--shield-backend", "--shield-calib", "--shield-worker", "--shield-gpu", "--shield-vram-gb", "--shield-port", "--shield-threads", "--shield-refill", "--shield-experts", "--shield-plain-gpu", "--shield-plain-draft", "--shield-plain-runtime", "--shield-plain-dir", "--shield-plain-port", "--shield-plain-mem-gb", "--shield-sessions", "--shield-bank-gb", "--shield-bank-dir", "--forward"] });
+      "--shield-backend", "--shield-calib", "--shield-worker", "--shield-gpu", "--shield-vram-gb", "--shield-port", "--shield-threads", "--shield-refill", "--shield-experts", "--shield-plain-gpu", "--shield-plain-draft", "--shield-plain-runtime", "--shield-plain-dir", "--shield-plain-port", "--shield-plain-mem-gb", "--shield-plain-overflow", "--shield-plain-overflow-runtime", "--shield-plain-overflow-dir",
+      "--shield-plain-overflow-port", "--shield-plain-overflow-sessions", "--shield-plain-overflow-mem-gb", "--shield-plain-overflow-threads", "--shield-plain-overflow-cache-mib",
+      "--shield-sessions", "--shield-bank-gb", "--shield-bank-dir", "--forward"] });
   if (rest.includes("--shield")) f.shield = true;
   const L = await import("./run-local.mjs");
   const log = (s) => stderr.write(s + "\n");
   const usage = "usage: enclave run <app.wasm|app.bundle|crate dir> [--name N] [--mem MiB] [--vcpus N] [--listen [127.x.y.z:]PORT] [-d|--detach] [--keep] [--repo PATH]\n"
     + "                   [--config app.json] [--volume NAME[=DIR][,…]] [--nn-runtime DIR] [--volume-store DIR]\n"
     + "                   [--shield [--shield-gpu UUID] [--shield-vram-gb N] [--shield-port N] [--shield-backend SO] [--shield-calib FILE] [--shield-worker BIN]\n"
-    + "                    [--shield-sessions N (8)] [--shield-plain-gpu UUID[;UUID…] (one copy of the model per card, sessions spread over them) [--shield-plain-draft GGUF] [--shield-plain-runtime DIR] [--shield-plain-dir MODELDIR] [--shield-plain-port N]]]\n"
+    + "                    [--shield-sessions N (8)] [--shield-plain-gpu UUID[;UUID…] (one copy of the model per card, sessions spread over them) [--shield-plain-draft GGUF] [--shield-plain-runtime DIR] [--shield-plain-dir MODELDIR] [--shield-plain-port N]\n"
+    + "                     [--shield-plain-overflow UUID[;UUID…]|auto (cards too small for the model: experts on CPU + NVMe, used once the copies above are full)\n"
+    + "                      [--shield-plain-overflow-sessions N (2)] [--shield-plain-overflow-mem-gb N (16)] [--shield-plain-overflow-threads N (8)]\n"
+    + "                      [--shield-plain-overflow-cache-mib N (card memory)] [--shield-plain-overflow-dir MODELDIR] [--shield-plain-overflow-runtime DIR] [--shield-plain-overflow-port N (9760)]]]]\n"
     + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …] | shield <name> [on|off]";
   const listen = () => {
     const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
@@ -5604,7 +5609,15 @@ async function cmdLocal(rest) {
         sessions: num(f["shield-sessions"], 8, 1, 256, "--shield-sessions"),
         plain: f["shield-plain-gpu"] ? { gpu: f["shield-plain-gpu"], runtime: f["shield-plain-runtime"] || ["nnrt-gpu-volta", "nnrt-gpu"].map((d) => path.join(path.dirname(nnDefault), d)).find((d) => fs.existsSync(path.join(d, "wasmtime"))),
           dir: f["shield-plain-dir"] || null, draft: f["shield-plain-draft"] || null, port: num(f["shield-plain-port"], 9714, 1024, 65535, "--shield-plain-port"),
-          memGb: num(f["shield-plain-mem-gb"], 32, 2, 1024, "--shield-plain-mem-gb") } : null,
+          memGb: num(f["shield-plain-mem-gb"], 32, 2, 1024, "--shield-plain-mem-gb"),
+          // cards too small for the model, used only once the copies above are full (cli/engine-paths.mjs picks each
+          // one's engine build; "auto" takes every card that holds no copy and is not the Shield card)
+          overflow: f["shield-plain-overflow"] ? { gpu: f["shield-plain-overflow"], runtime: f["shield-plain-overflow-runtime"] || null,
+            dir: f["shield-plain-overflow-dir"] || null, port: num(f["shield-plain-overflow-port"], 9760, 1024, 65535, "--shield-plain-overflow-port"),
+            sessions: num(f["shield-plain-overflow-sessions"], 2, 1, 64, "--shield-plain-overflow-sessions"),
+            memGb: num(f["shield-plain-overflow-mem-gb"], 16, 2, 1024, "--shield-plain-overflow-mem-gb"),
+            threads: num(f["shield-plain-overflow-threads"], 8, 1, 256, "--shield-plain-overflow-threads"),
+            cacheMib: num(f["shield-plain-overflow-cache-mib"], 0, 0, 1048576, "--shield-plain-overflow-cache-mib") } : null } : null,
         bankGb: num(f["shield-bank-gb"], f["shield-experts"] ? 96 : 48, 0, 2048, "--shield-bank-gb"), bankDir: f["shield-bank-dir"] ? path.resolve(f["shield-bank-dir"]) : null };
     })() : null, log });
   if (f.detach || f.d) {
