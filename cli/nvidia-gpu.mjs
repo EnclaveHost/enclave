@@ -10,7 +10,8 @@
 // NVSwitch (verifySwitch): the same SPDM report and chain rules, against the switch BIOS RIM. A multi-GPU system's links
 // (verifyTopology): every GPU's NVLinks end on exactly the switches that attested, and every switch reports exactly the GPUs
 // there are (nvtrust ppcie-verifier validate_topology.py, generalized from its fixed 8 GPUs / 4 switches).
-// Not checked: certificate revocation (NVIDIA's OCSP service). The verdict lists it under omissions rather than hiding it.
+// Revocation is checked by cli/nvidia-ocsp.mjs (revoke) on the chains a verdict carries; until then the verdict lists it
+// under omissions rather than hiding it.
 import { X509Certificate, createHash, verify as cryptoVerify } from 'node:crypto';
 import { nvidiaRoots } from './roots.mjs';
 
@@ -166,7 +167,8 @@ export function verifyRim(xml, { now = new Date(), root = nvidiaRoots().corim } 
       } else walk(c);
     }
   })(doc);
-  return { product: attr(meta, 'product'), version: String(attr(meta, 'colloquialVersion') || '').toLowerCase(), signer: leaf.subject.split('\n').pop(), golden };
+  const chain = fp(certs[certs.length - 1]) === fp(root) ? certs : [...certs, root];
+  return { product: attr(meta, 'product'), version: String(attr(meta, 'colloquialVersion') || '').toLowerCase(), signer: leaf.subject.split('\n').pop(), golden, chain };
 }
 
 export const RIM_SERVICE = 'https://rim.attestation.nvidia.com/v1/rim/';
@@ -177,15 +179,18 @@ export const rimIds = (p, chip = 'GH100') => ({
 
 // evidence: { report: hex|Buffer, certChain: PEM }, nonce: Buffer(32), rims: { driver: xml, vbios: xml } (fetched by the caller)
 export function verifyGpu({ report, certChain, nonce, rims = {}, now = new Date() }) {
-  const reasons = [], omissions = ['certificate revocation (NVIDIA OCSP) is not checked'];
-  const out = (status, why) => ({ status, reasons: why ? [...reasons, why] : reasons, omissions: status === 'rejected' ? [] : omissions, claims });
+  const reasons = [], omissions = ['certificate revocation (NVIDIA OCSP) is not checked'], chains = {};
+  // chains: the certificates behind the verdict, for the revocation check (cli/nvidia-ocsp.mjs revoke), not for display
+  const out = (status, why) => ({ status, reasons: why ? [...reasons, why] : reasons, omissions: status === 'rejected' ? [] : omissions, claims, chains });
   let claims = null;
   try {
     const roots = nvidiaRoots();
     const p = parseReport(Buffer.isBuffer(report) ? report : Buffer.from(String(report), 'hex'));
     claims = { driverVersion: p.driverVersion, vbiosVersion: p.vbiosVersion, project: p.project, projectSku: p.projectSku, chipSku: p.chipSku,
       measurements: p.measurements.filter(Boolean).length };
-    const leaf = checkChain(pemCerts(certChain), roots.device, 'GPU attestation chain', now);
+    const certs = pemCerts(certChain);
+    const leaf = checkChain(certs, roots.device, 'GPU attestation chain', now);
+    chains.device = fp(certs[certs.length - 1]) === fp(roots.device) ? certs : [...certs, roots.device];
     claims.device = leaf.subject.split('\n').pop();
     reasons.push(`attestation chain verified to NVIDIA Device Identity CA (pinned sha256 ${fp(roots.device).slice(0, 16)}…): ${claims.device}`);
     if (!nonce || !p.requestNonce.equals(Buffer.from(nonce))) return out('rejected', 'the report does not answer this nonce');
@@ -195,6 +200,7 @@ export function verifyGpu({ report, certChain, nonce, rims = {}, now = new Date(
     reasons.push(`the SPDM measurements response is signed by that key (ECDSA P-384): ${claims.measurements} measurements, driver ${p.driverVersion}, VBIOS ${p.vbiosVersion}`);
     if (!rims.driver || !rims.vbios) return out('rejected', 'no reference measurements (driver and VBIOS RIMs) to compare against');
     const d = verifyRim(rims.driver, { now, root: roots.corim }), v = verifyRim(rims.vbios, { now, root: roots.corim });
+    chains.driverRim = d.chain; chains.vbiosRim = v.chain;
     reasons.push(`driver RIM ${d.version} and VBIOS RIM ${v.version} are signed under NVIDIA's CoRIM root (pinned sha256 ${fp(roots.corim).slice(0, 16)}…)`);
     if (d.version !== String(p.driverVersion).toLowerCase()) return out('rejected', `the driver RIM is for ${d.version}, the GPU runs ${p.driverVersion}`);
     if (v.version !== String(p.vbiosVersion).toLowerCase()) return out('rejected', `the VBIOS RIM is for ${v.version}, the GPU runs ${p.vbiosVersion}`);
@@ -226,15 +232,17 @@ export const switchRimId = (p, arch = 'LS10') => { const a = SWITCH_ARCH[arch]; 
   return a && v ? `NV_SWITCH_BIOS_${a.project}_${a.projectSku}_${a.chipSku}_${v.replace(/\./g, '').toUpperCase()}` : null; };
 
 export function verifySwitch({ report, certChain, nonce, rims = {}, now = new Date() }) {
-  const reasons = [], omissions = ['certificate revocation (NVIDIA OCSP) is not checked'];
+  const reasons = [], omissions = ['certificate revocation (NVIDIA OCSP) is not checked'], chains = {};
   let claims = null;
-  const out = (status, why) => ({ status, reasons: why ? [...reasons, why] : reasons, omissions: status === 'rejected' ? [] : omissions, claims });
+  const out = (status, why) => ({ status, reasons: why ? [...reasons, why] : reasons, omissions: status === 'rejected' ? [] : omissions, claims, chains });
   try {
     const roots = nvidiaRoots();
     const p = parseReport(Buffer.isBuffer(report) ? report : Buffer.from(String(report), 'hex'));
     const id = switchIdentity(p);
     claims = { bios: id.bios, pdi: id.pdi, gpuPdis: id.gpuPdis, measurements: p.measurements.filter(Boolean).length };
-    const leaf = checkChain(pemCerts(certChain), roots.device, 'NVSwitch attestation chain', now);
+    const certs = pemCerts(certChain);
+    const leaf = checkChain(certs, roots.device, 'NVSwitch attestation chain', now);
+    chains.device = fp(certs[certs.length - 1]) === fp(roots.device) ? certs : [...certs, roots.device];
     claims.device = leaf.subject.split('\n').pop();
     reasons.push(`attestation chain verified to NVIDIA Device Identity CA: ${claims.device}`);
     if (!nonce || !p.requestNonce.equals(Buffer.from(nonce))) return out('rejected', 'the report does not answer this nonce');
@@ -244,6 +252,7 @@ export function verifySwitch({ report, certChain, nonce, rims = {}, now = new Da
     reasons.push(`the SPDM measurements response is signed by that key: ${claims.measurements} measurements, BIOS ${id.bios}, PDI ${id.pdi}, ${id.gpuPdis.length} GPUs on its ports`);
     if (!rims.bios) return out('rejected', 'no reference measurements (switch BIOS RIM) to compare against');
     const b = verifyRim(rims.bios, { now, root: roots.corim });
+    chains.biosRim = b.chain;
     reasons.push(`switch BIOS RIM ${b.version} is signed under NVIDIA's CoRIM root`);
     if (b.version !== String(id.bios).toLowerCase()) return out('rejected', `the BIOS RIM is for ${b.version}, the switch runs ${id.bios}`);
     const golden = Object.entries(b.golden).filter(([, g]) => g.active);

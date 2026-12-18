@@ -19,3 +19,7 @@ NVSwitch and the fabric:
 - `NV_SWITCH_BIOS_5612_0002_890_9610730001.xml`: that switch BIOS's RIM, as NVIDIA's RIM service served it on 2026-12-18.
 - `switchAttestationReportInvalidSignature.txt`: from NVIDIA's attestation-sdk (`nv-attestation-sdk-cpp/unit-tests/testdata/`),
   Apache License 2.0: a switch report whose signature does not verify.
+
+- `ocsp-recorded.json`: NVIDIA's OCSP responder (`https://ocsp.ndis.nvidia.com/`) answering for every certificate of the
+  H100 sample's attestation chain and both of its RIM signing chains, recorded on 2026-12-18 over one fixed nonce
+  (request DER, hex, to response DER, base64). `test/cli-nvidia-ocsp.test.mjs` replays them at the recorded time.

@@ -183,6 +183,7 @@ async function gpuAttest(uuid, nonce, log = () => {}) {
   const rims = {};
   for (const [k, id] of Object.entries(G.rimIds(p))) { const x = await nvidiaRim(id, log); if (x) rims[k] = x; }
   const verdict = G.verifyGpu({ report: ev.report, certChain, nonce: Buffer.from(nonce, 'hex'), rims });
+  await (await import('./nvidia-ocsp.mjs')).revoke(verdict);
   // devtools mode or a non-production environment is CC in name only: never a pass
   if (verdict.status === 'verified' && (ev.cc?.devtools !== 0 || ev.cc?.environment !== 2)) {
     verdict.status = 'rejected'; verdict.reasons.push(`CC is in ${ev.cc?.devtools ? 'devtools mode' : 'a non-production environment'}, which lets the host inspect the GPU`);
@@ -229,6 +230,7 @@ async function switchAttest(nonce, log = () => {}) {
     let p; try { p = G.parseReport(Buffer.from(sw.report, 'hex')); } catch (e) { out.push({ uuid: sw.uuid, verdict: { status: 'rejected', reasons: [e.message], omissions: [] } }); continue; }
     const bios = await nvidiaRim(G.switchRimId(p), log);
     const verdict = G.verifySwitch({ report: sw.report, certChain: Buffer.from(sw.certChain, 'base64').toString('utf8'), nonce: Buffer.from(nonce, 'hex'), rims: bios ? { bios } : {} });
+    await (await import('./nvidia-ocsp.mjs')).revoke(verdict);
     if (verdict.status === 'verified' && !((sw.tnvl & 1) && (sw.tnvl & 2))) { verdict.status = 'rejected'; verdict.reasons.push(`the switch is not in locked trusted-NVLink mode (pcie_mode ${sw.tnvl})`); }
     out.push({ uuid: sw.uuid, tnvl: sw.tnvl, verdict, report: sw.report });
   }
