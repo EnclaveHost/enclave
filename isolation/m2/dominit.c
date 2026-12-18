@@ -313,7 +313,7 @@ static int shield_local_bank_find(void) {
     closedir(d);
     return 0;
 }
-#define SL_ENV_MAX 24
+#define SL_ENV_MAX 40
 static char sl_env_buf[8192], *sl_env[SL_ENV_MAX];
 static int sl_env_n;
 static void shield_local_env_read(void) {
@@ -334,6 +334,14 @@ static void shield_local_env_read(void) {
         /* how the CPU backend's OpenMP team waits between graph pieces: a wake from sleep is an IPI, which costs a
          * VM exit in an SNP guest, and a masked step is cut into hundreds of pieces. Scheduling only, measured. */
         else if (strncmp(line, "GOMP_SPINCOUNT=", 15) == 0 || strncmp(line, "OMP_WAIT_POLICY=", 16) == 0) sl_env[sl_env_n++] = line;
+        /* speculative decoding in the masked engine: the model's own MTP head, and the recurrent-state snapshots that
+         * let a rejected draft roll back (without them the hybrid model's state keeps the rejected tokens) */
+        else if (strncmp(line, "ENCLAVE_GGML_N_RS_SEQ=", 22) == 0 || strncmp(line, "ENCLAVE_GGML_LOAD_MTP=", 22) == 0) sl_env[sl_env_n++] = line;
+        /* the CPU backend's repacked (interleaved) weight layout: off by default because a repacked expert cannot be
+         * offloaded, which does not matter when every expert stays in the enclave */
+        else if (strncmp(line, "ENCLAVE_GGML_EXTRA_BUFTS=", 25) == 0) sl_env[sl_env_n++] = line;
+        /* the CPU backend runs a piece of a split graph that holds only small work on one thread (ggml-cpu.c) */
+        else if (strncmp(line, "GGML_CPU_LIGHT_MACS=", 20) == 0) sl_env[sl_env_n++] = line;
         else if (strncmp(line, "SHIELDED_", 9) == 0 && strchr(line, '=') && !strstr(line, "SHIELDED_HOST=") && !strstr(line, "SHIELDED_PORT=")
             && !strstr(line, "SHIELDED_WORKERS=") && !strstr(line, "SHIELDED_SHM") && !strstr(line, "SHIELDED_CALIB=") && !strstr(line, "SHIELDED_PAD_SPILL="))
             sl_env[sl_env_n++] = line;
@@ -851,7 +859,7 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
                 _exit(125);
             }
         }
-        char *envp[80] = {"HOME=/tmp", "PATH=/rt"};
+        char *envp[128] = {"HOME=/tmp", "PATH=/rt"};
         int ei = 2;
         /* Protocol credential, not a security boundary: one app owns this guest.
          * Policy is enforced by the measured front, CID admission and host IP checks. */
@@ -1050,7 +1058,7 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
              * model names, the preloads, the CPU backend directory and N_GPU_LAYERS=0) */
             envp[ei++] = "GGML_BACKEND_PATH=/rt/backends/libggml-shielded.so";
             /* the image's own settings first: getenv takes the first match, so they win over the defaults below */
-            for (int q = 0; q < sl_env_n && ei < 50; q++) envp[ei++] = sl_env[q];
+            for (int q = 0; q < sl_env_n && ei < 90; q++) envp[ei++] = sl_env[q];
             /* many chats at once, and a tool-using turn holds more than one session (the turn, its router pass, a
              * sub-agent): 8 by default, 4096 tokens of KV pool each (enclave run --shield-sessions sets both) */
             envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=8";

@@ -460,7 +460,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     }
     // ENCLAVE_SHIELD_EXTRA_ENV: extra SHIELDED_* engine settings for a local experiment ("A=1;B=2"); measured like the rest
     for (const kv of String(process.env.ENCLAVE_SHIELD_EXTRA_ENV || '').split(';').map((s) => s.trim()).filter(Boolean)) {
-      if (!/^(SHIELDED_[A-Z0-9_]+|GOMP_SPINCOUNT|OMP_WAIT_POLICY)=[^\n]*$/.test(kv)) throw new Error(`ENCLAVE_SHIELD_EXTRA_ENV: ${kv} is not a SHIELDED_NAME=value`);
+      if (!/^(SHIELDED_[A-Z0-9_]+|GOMP_SPINCOUNT|OMP_WAIT_POLICY|ENCLAVE_GGML_N_RS_SEQ|ENCLAVE_GGML_LOAD_MTP|ENCLAVE_GGML_EXTRA_BUFTS|GGML_CPU_LIGHT_MACS)=[^\n]*$/.test(kv)) throw new Error(`ENCLAVE_SHIELD_EXTRA_ENV: ${kv} is not a SHIELDED_NAME=value`);
       const k = kv.split('=')[0], at = envLines.findIndex((l) => l.startsWith(k + '='));
       if (at >= 0) envLines[at] = kv; else envLines.push(kv);
     }
@@ -470,6 +470,9 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     shieldUnit = `enclave-run-${name}-shield`;
     shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `MemoryMax=${Math.ceil(shield.vramGb + 8)}G`, '-p', 'MemorySwapMax=0', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
       '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []),
+      // the worker's captured exchange graphs: one per (group, row count), cleared when full. The 35B has ~243 groups and
+      // every prefill tail adds a row count, so the default 1024 thrashed (~100 us an exchange re-captured, 2026-12-18)
+      '-E', 'SHIELDED_GRAPH_CACHE_ENTRIES=4096',
       path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), '--vsock-port', String(port), '--vram-gb', String(shield.vramGb),
       '--shm', shieldRing(name), ...(cachedRing ? ['--guest-ram', guestRam(name)] : [])];
     // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
