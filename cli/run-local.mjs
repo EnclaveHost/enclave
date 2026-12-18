@@ -460,12 +460,32 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
   if (!meta) throw new Error(`no local guest named "${name}": enclave local ps`);
   if (!unitActive(meta.unit)) throw new Error(`"${name}" is not running`);
   const root = meta.repo, W = path.join(stateRoot(), name);
-  const col = await collateral({ root, origin: meta.origin, measurement: meta.measurement, appId: meta.appId, W, log });
   const C = await import('./connect.mjs');
-  const verify = C.composeVerifier({ snp: await C.guestVerifier({ unbound: true, measurements: [meta.measurement], appSha: meta.appId,
-    minTcb: col.minTcb, vcek: col.vcek, amdChain: col.amdChain, kds: false }), shield: null });
-  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify, listen, log });
-  return { meta, connect: c, product: col.product };
+  // what a guest of this name must be: the measurement and AppID this machine built for it (meta.json, written by
+  // `enclave run`), on this machine's AMD collateral
+  const expect = async (m) => {
+    const col = await collateral({ root, origin: m.origin, measurement: m.measurement, appId: m.appId, W, log });
+    const verify = C.composeVerifier({ snp: await C.guestVerifier({ unbound: true, measurements: [m.measurement], appSha: m.appId,
+      minTcb: col.minTcb, vcek: col.vcek, amdChain: col.amdChain, kds: false }), shield: null });
+    return { col, verify };
+  };
+  const first = await expect(meta);
+  // `enclave run` again under this name (a new config or app) starts a new guest on another port: follow it, held to
+  // what this machine built for the new one, instead of serving a dead origin until someone reconnects by hand
+  let at = meta;
+  const relocate = async () => {
+    const m = readMeta(name);
+    // a guest still starting has a record without its port yet
+    if (!m || !Number.isInteger(m.port) || !m.measurement || !unitActive(m.unit) || (m.port === at.port && m.measurement === at.measurement && m.unit === at.unit)) return null;
+    const { verify } = await expect(m);
+    // followed only once the proxy has attested it (moved); until then every request that finds the old guest gone asks again
+    return { port: m.port, verify, moved: () => {
+      if (m.measurement !== at.measurement) log(`${name} was started again: measurement ${at.measurement.slice(0, 16)}… -> ${m.measurement.slice(0, 16)}…, app ${m.appId.slice(0, 12)}…`);
+      at = m;
+    } };
+  };
+  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate });
+  return { meta, connect: c, product: first.col.product, current: () => at };
 }
 
 // The Shield off switch of a --shield guest (isolation/m2/front/localrun.go). on: true|false sets it, null only reads.

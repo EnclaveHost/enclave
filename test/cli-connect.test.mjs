@@ -143,6 +143,34 @@ test('a guest restart: a new key is attested before use; an unverifiable one get
   assert.ok(c.attestation().pin.equals(b.spki));
 });
 
+test('a guest started again elsewhere: the proxy follows it only once the replacement verifies', async (t) => {
+  const { a, b } = await setup(t), g1 = await fakeGuest(t, a);
+  let next = null;   // what the caller's records say the guest is now
+  const c = await startConnect({ host: '127.0.0.1', port: g1.port, servername: 'app.test', verify: trusting(new Set([sha(a.spki)])),
+    relocate: async () => next });
+  t.after(c.stop);
+  assert.equal((await get(c.url + '/one')).status, 200);
+  const oldPort = g1.port;
+  g1.server.closeAllConnections(); await new Promise((r) => g1.server.close(r));
+  // gone, nothing new yet: a page load gets a page that reloads itself, an API call a plain 503
+  const page = await get(c.url + '/', { headers: { accept: 'text/html' } });
+  assert.equal(page.status, 503); assert.match(page.body, /http-equiv="refresh"/);
+  const api = await get(c.url + '/api');
+  assert.equal(api.status, 503); assert.match(api.body, /not answering/);
+  // a replacement whose key the caller does not expect gets nothing
+  const g2 = await fakeGuest(t, b);
+  assert.notEqual(g2.port, oldPort);
+  next = { port: g2.port, verify: trusting(new Set([sha(a.spki)])) };
+  const refused = await get(c.url + '/two');
+  assert.equal(refused.status, 503); assert.equal(g2.seen.app, 0);
+  // the caller's records name the new guest and what it must be: it is attested, then served on the same local URL
+  next = { port: g2.port, verify: trusting(new Set([sha(b.spki)])) };
+  const r = await get(c.url + '/three');
+  assert.equal(r.status, 200); assert.equal(JSON.parse(r.body).url, '/three');
+  assert.ok(c.attestation().pin.equals(b.spki));
+  assert.equal(JSON.parse(r.body).headers.origin, undefined);
+});
+
 test('WebSocket-style upgrades and TCP ports ride the pinned key', async (t) => {
   const { a } = await setup(t), g = await fakeGuest(t, a);
   const free = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

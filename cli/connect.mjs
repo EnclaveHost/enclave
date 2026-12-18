@@ -27,16 +27,42 @@ const DROP_DOWN = ['strict-transport-security', 'alt-svc'];
 export class PinMismatch extends Error {}
 
 // verify(doc, spki, nonce) -> { ok, reason?, measurement?, format? }. Throws only on a usage error.
+// relocate() -> { host?, port, verify, moved? } | null: where the guest is now, when the one this proxy attested stopped
+// answering (a local guest started again under the same name comes back on another port, often with another
+// measurement). The caller decides, from its own records, what the new guest must be; it is attested from scratch
+// against that before anything is forwarded to it. null: nothing new to try yet.
 export async function startConnect({ host, port = 443, servername = host, verify, listen = { host: '127.0.0.1', port: 0 },
   serveHttp = true, ports = null, gamestream = false, portHost = '127.0.0.1', authorization = null, stateFile = null, log = () => {}, connect = tls.connect,
-  debug = !!process.env.ENCLAVE_CONNECT_DEBUG } = {}) {
+  relocate = null, debug = !!process.env.ENCLAVE_CONNECT_DEBUG } = {}) {
   if (typeof verify !== 'function') throw new Error('connect needs a verifier');
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('connect needs a guest host and port');
   if (!/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(listen.host)) throw new Error('the local origin binds only to a 127.x loopback address');
   if (ports) parseBindings(ports);
   if (!serveHttp && !ports && !gamestream) throw new Error('nothing to serve: --no-http needs --port or --gamestream');
   const sni = isIP(servername) ? undefined : servername;
-  const remoteOrigin = `https://${servername}${port === 443 ? '' : ':' + port}`;
+  let remoteOrigin = `https://${servername}${port === 443 ? '' : ':' + port}`;
+  // a guest that is not there at all (refused, reset, timed out), as opposed to one that answered wrongly
+  const GONE = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|guest TLS timeout|socket hang up/;
+  let moving = null;
+  // the guest stopped answering: ask the caller where it is now, and move there only on a fresh passing verdict
+  function relocated() {
+    if (!relocate) return Promise.resolve(false);
+    if (moving) return moving;
+    moving = (async () => {
+      const to = await relocate();
+      if (!to || ((to.host || host) === host && to.port === port)) return false;
+      const was = { host, port, verify, remoteOrigin, current };
+      host = to.host || host; port = to.port; verify = to.verify;
+      remoteOrigin = `https://${servername}${port === 443 ? '' : ':' + port}`;
+      current = null;
+      log(`guest at ${was.host}:${was.port} is gone; attesting its replacement at ${host}:${port}`);
+      // the move holds only on a passing verdict: a replacement that is still starting, or that does not verify,
+      // leaves the proxy where it was, so the next request asks again
+      try { await attest(); to.moved?.(); return true; }
+      catch (e) { ({ host, port, verify, remoteOrigin, current } = was); throw e; }
+    })().finally(() => { moving = null; });
+    return moving;
+  }
 
   // One TLS connection. With a pin, it is handed over only after the handshake showed exactly that key; there is
   // no session cache (a resumed TLS 1.3 handshake shows no certificate), so every connection shows its key.
@@ -99,9 +125,15 @@ export async function startConnect({ host, port = 443, servername = host, verify
     return flight;
   }
   async function pinned() {
-    const at = current || await attest();
-    try { return (await dial(at.pin)).socket; }
+    let at;
+    try { at = current || await attest(); return (await dial(at.pin)).socket; }
     catch (e) {
+      if (GONE.test(e.message || e.code || '')) {
+        let why = e;
+        try { if (await relocated()) return (await dial(current.pin)).socket; }
+        catch (e2) { if (!GONE.test(e2.message || e2.code || '')) throw e2; why = e2; }   // the replacement is still starting
+        throw Object.assign(new Error(`the guest is not answering (${why.code || why.message}); this proxy reconnects when it is back`), { gone: true });
+      }
       if (!(e instanceof PinMismatch)) throw e;
       log(`${e.message}; attesting again`);
       if (current === at) current = null;
@@ -143,7 +175,16 @@ export async function startConnect({ host, port = 443, servername = host, verify
         res.writeHead(reply.statusCode, reply.statusMessage, downHeaders(reply.headers));
         reply.pipe(res);
       });
-      up.once('error', (e) => refuse(res, e instanceof PinMismatch || /attestation/.test(e.message) ? 503 : 502, e.message));
+      up.once('error', (e) => {
+        // a page load while the guest restarts: a page that tries again by itself, so the tab comes back on its own
+        if (e.gone && req.method === 'GET' && /text\/html/.test(req.headers.accept || '') && !res.headersSent) {
+          res.writeHead(503, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'retry-after': '3' });
+          return res.end('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Reconnecting</title>' +
+            '<body style="font:15px system-ui,sans-serif;margin:3em;color:#888;background:#1a1a1a">' +
+            '<p>The app is restarting. This page reloads when it is back.</p></body>\n');
+        }
+        refuse(res, e.gone || e instanceof PinMismatch || /attestation/.test(e.message) ? 503 : 502, e.message);
+      });
       res.once('close', () => { if (!res.writableFinished) up.destroy(); });
       req.pipe(up);
     });
