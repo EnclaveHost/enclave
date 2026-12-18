@@ -312,11 +312,14 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // Few CPU threads and a high CPU weight: every layer is on the card, but the engine's CPU pool still meets at
       // a barrier on each graph, and 32 threads beside a guest minting pads on its vCPUs got preempted there
       // (113-153 tok/s alone, 49-64 right after Shield-on turns, 2026-12-17).
-      plainArgs = ['systemd-run', '--user', `--unit=${plainUnit}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0',
+      // LOAD_MODE=none + MemoryLow: the weights go into anonymous memory the cap does not reclaim. Mapped from a USB
+      // volume, the 11.5 GB per-layer embedding table (read on the host every token) was evicted under the cap and
+      // read from the disk again while generating.
+      plainArgs = ['systemd-run', '--user', `--unit=${plainUnit}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0', '-p', 'MemoryLow=16G',
         '-p', 'CPUWeight=1000', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
         '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${pl.gpu}`,
         '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
-        '-E', 'ENCLAVE_GGML_N_CTX=16384', '-E', 'ENCLAVE_GGML_MAX_SESSIONS=4', '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off',
+        '-E', 'ENCLAVE_GGML_N_CTX=16384', '-E', 'ENCLAVE_GGML_MAX_SESSIONS=4', '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
         // a draft model for speculative decode (the app's "draft":"mtp" drives it): 78 -> 106-136 tok/s on the 35B
         ...(pl.draft ? ['-E', `ENCLAVE_GGML_DFLASH2=${path.resolve(pl.draft)}`, '-E', 'ENCLAVE_GGML_DFLASH2_NGL=99', '-E', 'ENCLAVE_GGML_N_RS_SEQ=3'] : []),
         '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${pl.port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
