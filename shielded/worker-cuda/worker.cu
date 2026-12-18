@@ -2716,7 +2716,13 @@ struct Conn {
      * the pinned staging, run the unchanged handler, publish the reply.
      * Returns false when the connection must close (a violation, as on the
      * socket: the reason is left in the reply slot with status 1). */
+    double ring_service_ms = 0, ring_gap_ms = 0; std::chrono::steady_clock::time_point ring_last_done{};
     bool service_ring(uint64_t seq) {
+        const auto ts0 = std::chrono::steady_clock::now();
+        if (ring_last_done.time_since_epoch().count()) {
+            const double gap = std::chrono::duration<double, std::milli>(ts0 - ring_last_done).count();
+            if (gap < 5.0) ring_gap_ms += gap;   /* the guest's time between a reply and its next request, inside a burst */
+        }
         uint8_t *r = ring;
         const uint8_t cmd = r[RING_OFF_RQH];
         const uint64_t size = rd_u64(r + RING_OFF_RQH + 1);
@@ -2753,12 +2759,17 @@ struct Conn {
         r[RING_OFF_RPH] = violation ? STATUS_VIOLATION : STATUS_OK;
         wr_u64(r + RING_OFF_RPH + 1, rl);
         ring_st(r + RING_OFF_REP, seq);
+        ring_last_done = std::chrono::steady_clock::now();
+        ring_service_ms += std::chrono::duration<double, std::milli>(ring_last_done - ts0).count();
         ring_exchanges++;
-        if (ring_exchanges % 50000 == 0)   /* a long-lived link's cache health, without waiting for it to close */
-            logf("%s graph cache after %llu ring exchanges: limit=%zu high_water=%zu hits=%llu misses=%llu capacity_flushes=%llu invalidations=%llu capture=%.1f ms",
+        if (ring_exchanges % 50000 == 0) {  /* a long-lived link's cache health, without waiting for it to close */
+            logf("%s graph cache after %llu ring exchanges: limit=%zu high_water=%zu hits=%llu misses=%llu capacity_flushes=%llu invalidations=%llu capture=%.1f ms; service %.1f us an exchange, guest gap %.1f us",
                  peer.c_str(), (unsigned long long)ring_exchanges, graphs.limit(), graphs.stats.high_water,
                  (unsigned long long)graphs.stats.hits, (unsigned long long)graphs.stats.misses,
-                 (unsigned long long)graphs.stats.capacity_flushes, (unsigned long long)graphs.stats.invalidations, graph_capture_ms);
+                 (unsigned long long)graphs.stats.capacity_flushes, (unsigned long long)graphs.stats.invalidations, graph_capture_ms,
+                 ring_service_ms * 1000.0 / 50000, ring_gap_ms * 1000.0 / 50000);
+            ring_service_ms = ring_gap_ms = 0;
+        }
 #ifdef SH_XPROF
         if (!violation) profile.finish(ring_exchanges, rl);
 #endif
