@@ -1101,6 +1101,15 @@ static int32_t ell_dflash_draft(struct ell_dflash *d, int32_t seq, int32_t id_la
     if (llama_process(d->dctx, LLAMA_PROCESS_TYPE_DECODE, d->b) == 0) {
         const float *lattice = llama_get_embeddings_nextn(d->dctx);
         int32_t pred = 0;
+        /* LLAMA_SPEC_PMIN_CUM=1: cut on the product of the confidences so far (the estimated chance the whole prefix is
+         * accepted) rather than on this position alone; LLAMA_SPEC_PMIN_LO=n keeps the first n whatever they score.
+         * The same switches as the engine fork's llama-server, whose V100 runs measured 193 vs 184 tok/s with them. */
+        static int pmin_cum = -1, pmin_lo = 0;
+        if (pmin_cum < 0) {
+            const char *e = getenv("LLAMA_SPEC_PMIN_CUM"); pmin_cum = e && atoi(e) != 0;
+            const char *l = getenv("LLAMA_SPEC_PMIN_LO");  pmin_lo = l ? atoi(l) : 0;
+        }
+        double conf = 1.0;
         for (int32_t i = 1; lattice && i <= k; i++) {
             /* row: top_k candidate ids, then top_k x top_k transition scores [predecessor][candidate] */
             const float *row    = lattice + (size_t)i * (size_t)d->n_embd_dec;
@@ -1112,7 +1121,8 @@ static int32_t ell_dflash_draft(struct ell_dflash *d, int32_t seq, int32_t id_la
             if (p_min > 0.0f) {
                 double sum = 0.0;
                 for (int32_t c = 0; c < d->top_k; c++) { sum += exp((double)(scores[c] - scores[best])); }
-                if ((float)(1.0 / sum) < p_min) { break; }
+                conf = pmin_cum ? conf / sum : 1.0 / sum;
+                if ((float)conf < p_min && n >= pmin_lo) { break; }
             }
             pred = best;
             tokens_out[n++] = (int32_t)row[pred];

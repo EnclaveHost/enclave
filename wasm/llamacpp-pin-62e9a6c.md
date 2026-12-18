@@ -778,3 +778,21 @@ nothing and computes every claimed matmul, experts included, on the CPU backend 
 is read once per graph, so it flips between requests with no reload, and it is refused under a weight verifier.
 Measured in the `enclave run --shield` guest (16 vCPU, 35B Q4, experts of 29/40 layers on the V100), 160 tokens of
 the same prompt, wall time including prefill: on 14.3 s with a filled pad bank, off 21.8 s with the card at 0 %.
+
+## Shield off on the Volta fast path (2026-12-17, candidate)
+
+`enclave run --shield-plain-gpu` first ran its host engine on this pin's stock libraries: 134 tok/s through the guest
+(Qwen4-35B Q4_K_M, DFlash2 drafts, PG500-216, four prompts x 128 tokens, greedy), against ~195 for the engine fork's
+llama-server the app used before it moved into a VM. The difference was the fork's one commit on top of 62e9a6c
+("cuda: Volta fast path for Qwen4-35B-A3B with DFlash2 drafts", llama-src-new 5b1fa3f). It cherry-picks cleanly onto
+this pin's patch series; built shared with `GGML_BACKEND_DL=ON GGML_NATIVE=OFF CMAKE_CUDA_ARCHITECTURES=70-real` (and
+`-I` to an nvml.h: ggml-cuda.cu includes it) and the shim linked against it, the same app through the guest does:
+
+| host engine | mean tok/s | range | prefill (167-token prompt) |
+|---|---|---|---|
+| stock libraries | 134.0 | 118 - 154 | 440 ms |
+| app + engine in one host process, stock (the old layout) | 140.7 | 130 - 153 | - |
+| Volta fast path, its switches on (runtime `engine.env`) | 183.7 | 158 - 220 | 160 ms |
+
+The shim's DFlash2 draft now also takes the fork's cumulative confidence cut (LLAMA_SPEC_PMIN_CUM, LLAMA_SPEC_PMIN_LO).
+The guest-to-host hop itself costs little: the app on the host against the same remote engine measured 138.7.
