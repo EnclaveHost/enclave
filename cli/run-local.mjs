@@ -290,6 +290,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (shield.plain) {
       const pl = shield.plain, rt = path.resolve(pl.runtime);
       for (const f of ['wasmtime', 'backends/libggml-cuda.so']) if (!fs.existsSync(path.join(rt, f))) throw new Error(`--shield-plain-runtime ${rt}: no ${f}`);
+      if (pl.draft && !fs.existsSync(pl.draft)) throw new Error(`--shield-plain-draft: no file at ${pl.draft}`);
       const hasGguf = (d) => fs.existsSync(d) && fs.readdirSync(d).some((n) => n.endsWith('.gguf'));
       const src = pl.dir ? path.resolve(pl.dir) : hasGguf(volumes[0].dir) ? volumes[0].dir : path.join(volumeStore(), '.src', volumes[0].name);
       if (!hasGguf(src)) throw new Error(`--shield-plain-dir: no .gguf in ${src} (the host engine loads the model's files, not the volume image)`);
@@ -303,10 +304,16 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       envLines.push('ENCLAVE_NN_PLAIN_ADDR=127.64.0.10:7411', `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
       plainUnit = `enclave-run-${name}-plain`;
       const plog = path.join(W, 'plain-engine.log');
+      // Few CPU threads and a high CPU weight: every layer is on the card, but the engine's CPU pool still meets at
+      // a barrier on each graph, and 32 threads beside a guest minting pads on its vCPUs got preempted there
+      // (113-153 tok/s alone, 49-64 right after Shield-on turns, 2026-12-17).
       plainArgs = ['systemd-run', '--user', `--unit=${plainUnit}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0',
+        '-p', 'CPUWeight=1000', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
         '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${pl.gpu}`,
         '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
         '-E', 'ENCLAVE_GGML_N_CTX=16384', '-E', 'ENCLAVE_GGML_MAX_SESSIONS=4', '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off',
+        // a draft model for speculative decode (the app's "draft":"mtp" drives it): 78 -> 106-136 tok/s on the 35B
+        ...(pl.draft ? ['-E', `ENCLAVE_GGML_DFLASH2=${path.resolve(pl.draft)}`, '-E', 'ENCLAVE_GGML_DFLASH2_NGL=99', '-E', 'ENCLAVE_GGML_N_RS_SEQ=3'] : []),
         '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${pl.port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
         path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, path.join(W, 'plain-idle.wat')];
       plainLog = plog;

@@ -1023,6 +1023,10 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
             envp[ei++] = "ENCLAVE_GGML_MAX_SESSIONS=4";
             envp[ei++] = "ENCLAVE_GGML_N_CTX=16384";
             envp[ei++] = "ENCLAVE_GGML_POOLED=1";
+            /* no draft head in the masked engine: its rejected drafts are not rolled back cleanly (garbled text at
+             * 7 tok/s with "draft":"mtp", 2026-12-17) and drafting never paid under masking. A config that drafts still
+             * drafts on the host's plain engine (Shield off), whose sessions report their own head. */
+            envp[ei++] = "ENCLAVE_GGML_LOAD_MTP=0";
             envp[ei++] = "SHIELDED_HOST=unix:/run/enclave-shield/gpu0";
             envp[ei++] = sl_port;
             envp[ei++] = "SHIELDED_BYPASS_FILE=/run/enclave-shield/bypass";   /* the off switch: front/localrun.go */
