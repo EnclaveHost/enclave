@@ -1,0 +1,202 @@
+Batched decoding that keeps the draft head fed (crates/wasi-nn/src/backend/ggml.rs), on top of the ggml patch series
+(wasmtime-nn-ggml.patch, -arbiter, -mm37-end-parks, -mm38-boundary-parks-idle).
+
+A speculative round takes the decode turn alone, so a chat beside other chats drops to plain steps that merge into one
+batch ([mtp_shared], mm31). Before this its draft head stopped being fed, so the chat stayed plain for the rest of its
+answer. Now:
+- {"mtp_keep": 1|2} beside a one-token "tokens": the merged leader copies that sequence's row of the batch (row = its index
+  in a batch of one-token steps, ascending seq_id) into the sequence's DFlash2 kept rows (shim ell_mtp_harvest_row) and the
+  step returns "kept" (rows so far, < 0 = not kept) and "shared" (1 while another sequence is generating);
+- {"mtp_catchup": [pos0]} feeds the kept rows into the draft head (ell_mtp_observe over ell_mtp_rows rows), so the guest
+  resumes speculative rounds once it decodes alone.
+Measured on the 35B (two V100-class cards, 128 tokens a chat): a chat alone 165 tok/s, 16 chats 760-966 tok/s of combined
+decode; a long chat that shared a card resumed drafting when it was alone again, with clean text.
+--- a/crates/wasi-nn/src/backend/ggml.rs
++++ b/crates/wasi-nn/src/backend/ggml.rs
+@@ -239,6 +239,8 @@
+     ) -> *mut c_void;
+     fn ell_mtp_free(m: *mut c_void);
+     fn ell_mtp_harvest(m: *mut c_void, target_ctx: *mut c_void, seq: i32, n_rows: i32);
++    fn ell_mtp_harvest_row(m: *mut c_void, target_ctx: *mut c_void, seq: i32, row: i32, reset: i32) -> i32;
++    fn ell_mtp_rows(m: *mut c_void, seq: i32) -> i32;
+     fn ell_mtp_observe(m: *mut c_void, seq: i32, pos0: i32, tokens: *const i32, n: i32) -> i32;
+     fn ell_mtp_draft(
+         m: *mut c_void,
+@@ -914,6 +916,8 @@
+     seq_id: i32,
+     pos0: i32,
+     tokens: Vec<i32>,
++    /// batched decoding keeps the draft head fed: 1 = keep this step's row for the head, 2 = the same, starting afresh
++    keep: i32,
+ }
+ 
+ /// A decoded output row in whichever form the engine produced it: the
+@@ -957,6 +961,8 @@
+     next_ticket: u64,
+     pending: VecDeque<PendingItem>,
+     results: HashMap<u64, Result<RowOut, String>>,
++    /// rows kept for the draft head by a keep step (ticket -> rows now kept, < 0 when the row could not be kept)
++    kept: HashMap<u64, i32>,
+     /// a leader is inside ell_decode_batch — exactly one at a time, and
+     /// seq removal (Drop) must also wait on this
+     decoding: bool,
+@@ -1265,6 +1271,7 @@
+             q: Mutex::new(DecodeQueue {
+                 next_ticket: 0,
+                 pending: VecDeque::new(),
++                kept: HashMap::new(),
+                 results: HashMap::new(),
+                 decoding: false,
+                 stepping: HashMap::new(),
+@@ -1299,6 +1306,11 @@
+     /// step against ~16 ms for the replayed single-sequence one, i.e. two
+     /// users were slower together than one user alone.
+     fn submit(&self, seq_id: i32, pos0: i32, tokens: Vec<i32>) -> Result<RowOut, String> {
++        self.submit_keep(seq_id, pos0, tokens, 0).map(|(r, _)| r)
++    }
++
++    /// `submit`, and (keep > 0) the step's row kept for this sequence's draft head: (row, rows kept so far).
++    fn submit_keep(&self, seq_id: i32, pos0: i32, tokens: Vec<i32>, keep: i32) -> Result<(RowOut, i32), String> {
+         if tokens.is_empty() {
+             return Err("empty token batch".into());
+         }
+@@ -1314,7 +1326,7 @@
+             let mut q = self.q.lock().unwrap();
+             let t = q.next_ticket;
+             q.next_ticket += 1;
+-            q.pending.push_back(PendingItem { ticket: t, seq_id, pos0, tokens });
++            q.pending.push_back(PendingItem { ticket: t, seq_id, pos0, tokens, keep });
+             if single {
+                 // a plain one-token step: this sequence is generating, so it
+                 // belongs to the cohort the leader holds the batch for
+@@ -1328,7 +1340,8 @@
+         let mut q = self.q.lock().unwrap();
+         loop {
+             if let Some(r) = q.results.remove(&ticket) {
+-                return r;
++                let k = q.kept.remove(&ticket).unwrap_or(-1);
++                return r.map(|row| (row, k));
+             }
+             if !q.decoding && !q.pending.is_empty() {
+                 // mm30: hold the batch for the rest of the cohort. This
+@@ -1338,7 +1351,8 @@
+                     continue;
+                 }
+                 if let Some(r) = q.results.remove(&ticket) {
+-                    return r;
++                    let k = q.kept.remove(&ticket).unwrap_or(-1);
++                    return r.map(|row| (row, k));
+                 }
+                 // become the leader: take from the front while it fits the
+                 // batch, one item per sequence (positions within one call
+@@ -1371,9 +1385,26 @@
+                 // one merged decode = one turn on the card (see arbiter.rs);
+                 // took the decode turn FIRST so a queued grant never blocks
+                 // this graph's other callers from merging behind us
++                let mut kept: Vec<(u64, i32)> = Vec::new();
+                 let results = {
+                     let _turn = crate::arbiter::turn(self.model.gpu);
+-                    self.decode_items(&items)
++                    let res = self.decode_items(&items);
++                    // the draft head's rows, read before any later decode overwrites them. A merged batch of one-token
++                    // steps lays its rows out in item order (ascending seq_id, as ubatch splitting keeps them), so a
++                    // step's row is its index; any longer item could shift that, and then nothing is kept
++                    if items.iter().any(|it| it.keep > 0) {
++                        let ok = items.iter().all(|it| it.tokens.len() == 1) && res.iter().all(|r| r.is_ok());
++                        let mtp = self.mtp.lock().unwrap();
++                        for (j, it) in items.iter().enumerate() {
++                            if it.keep == 0 { continue; }
++                            let n = match (ok, mtp.as_ref()) {
++                                (true, Some(h)) => unsafe { ell_mtp_harvest_row(h.0, self.raw, it.seq_id, j as i32, (it.keep == 2) as i32) },
++                                _ => -1,
++                            };
++                            kept.push((it.ticket, n));
++                        }
++                    }
++                    res
+                 };
+                 {
+                     let mut gperf = [0i64; 8];
+@@ -1384,6 +1415,9 @@
+                     }
+                 }
+                 q = self.q.lock().unwrap();
++                for (t, n) in kept {
++                    q.kept.insert(t, n);
++                }
+                 for (it, res) in items.into_iter().zip(results) {
+                     q.results.insert(it.ticket, res);
+                 }
+@@ -3468,6 +3502,42 @@
+                 // of a ~28 ms round. [mtp_obs_failed] = the folded observe
+                 // failed BEFORE any decode: recover exactly like the
+                 // standalone path (explicit mtp_accept, then retry unfolded).
++                // control verb {"mtp_catchup": I32 [1] = [pos0]}: the rows this sequence kept while it decoded batched
++                // ({"mtp_keep"} steps) go into its draft head, which then stands on the latest position again, so the
++                // guest can resume speculative rounds. Output "observed" I32 [1] = the rows fed (0 = nothing kept).
++                if let Some(mc) = inputs.iter().find(|nt| nt.name == "mtp_catchup") {
++                    let v = tokens_from_tensor(&mc.tensor)?;
++                    let Some(&pos0) = v.first() else { return Err(err("mtp_catchup needs [pos0]")) };
++                    self.server.ensure_mtp().map_err(err)?;
++                    let mut q = self.server.q.lock().unwrap();
++                    while q.decoding {
++                        q = self.server.cv.wait(q).unwrap();
++                    }
++                    q.decoding = true;
++                    drop(q);
++                    let rc = {
++                        let _turn = crate::arbiter::turn(self.server.model.gpu);
++                        let mtp = self.server.mtp.lock().unwrap();
++                        match mtp.as_ref() {
++                            Some(h) => unsafe {
++                                let n = ell_mtp_rows(h.0, self.seq_id);
++                                if n <= 0 { Ok(0) } else {
++                                    let dummy = vec![0i32; n as usize];
++                                    let rc = ell_mtp_observe(h.0, self.seq_id, pos0, dummy.as_ptr(), n);
++                                    if rc == 0 { Ok(n) } else { Err(format!("[mtp_obs_failed] catch-up observe of {n} rows at {pos0} failed (rc {rc})")) }
++                                }
++                            },
++                            None => Ok(0),
++                        }
++                    };
++                    let mut q = self.server.q.lock().unwrap();
++                    q.decoding = false;
++                    self.server.cv.notify_all();
++                    drop(q);
++                    let n = rc.map_err(err)?;
++                    return Ok(Some(vec![NamedTensor { name: "observed".to_string(),
++                        tensor: Tensor { dimensions: vec![1], ty: TensorType::I32, data: n.to_le_bytes().to_vec() } }]));
++                }
+                 if let Some(mr) = inputs.iter().find(|nt| nt.name == "mtp_round") {
+                     // mm32: first generation verb - resolve any deferred
+                     // prompt and park it before the round decodes
+@@ -3757,6 +3827,29 @@
+                     }
+                     return self.render_row(row, topk).map(Some);
+                 }
++                // {"mtp_keep": I32 [1] = 1|2} beside a one-token "tokens": a plain step that merges with the other
++                // chats' steps (batched decoding) and keeps its row for this sequence's draft head (2 = start the kept
++                // rows afresh). Adds "kept" I32 [1] (rows kept so far; < 0 = this step's row could not be kept, so the
++                // head cannot be caught up) and "shared" I32 [1] (1 while another chat is generating here: stay batched).
++                let keep = inputs
++                    .iter()
++                    .find(|nt| nt.name == "mtp_keep")
++                    .map(|nt| tokens_from_tensor(&nt.tensor))
++                    .transpose()?
++                    .and_then(|v| v.first().copied())
++                    .unwrap_or(0);
++                if keep > 0 && ids.len() == 1 {
++                    self.server.ensure_mtp().map_err(err)?;
++                    self.shadow(&ids);
++                    let (row, kept) = self.server.submit_keep(self.seq_id, self.n_past, ids.clone(), keep.min(2)).map_err(err)?;
++                    self.n_past += 1;
++                    self.mark_diverged();
++                    let shared = self.server.shared_with(self.seq_id) as i32;
++                    let mut out = self.render_row(row, topk)?;
++                    out.push(NamedTensor { name: "kept".to_string(), tensor: Tensor { dimensions: vec![1], ty: TensorType::I32, data: kept.to_le_bytes().to_vec() } });
++                    out.push(NamedTensor { name: "shared".to_string(), tensor: Tensor { dimensions: vec![1], ty: TensorType::I32, data: shared.to_le_bytes().to_vec() } });
++                    return Ok(Some(out));
++                }
+                 // mm34/mm32: same plan and branch/replay contract as the mtp
+                 // path, through the plain decode; also serves 1-token
+                 // generation steps, where both stand aside.
