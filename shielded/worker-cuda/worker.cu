@@ -2754,6 +2754,11 @@ struct Conn {
         wr_u64(r + RING_OFF_RPH + 1, rl);
         ring_st(r + RING_OFF_REP, seq);
         ring_exchanges++;
+        if (ring_exchanges % 50000 == 0)   /* a long-lived link's cache health, without waiting for it to close */
+            logf("%s graph cache after %llu ring exchanges: limit=%zu high_water=%zu hits=%llu misses=%llu capacity_flushes=%llu invalidations=%llu capture=%.1f ms",
+                 peer.c_str(), (unsigned long long)ring_exchanges, graphs.limit(), graphs.stats.high_water,
+                 (unsigned long long)graphs.stats.hits, (unsigned long long)graphs.stats.misses,
+                 (unsigned long long)graphs.stats.capacity_flushes, (unsigned long long)graphs.stats.invalidations, graph_capture_ms);
 #ifdef SH_XPROF
         if (!violation) profile.finish(ring_exchanges, rl);
 #endif
