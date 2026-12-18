@@ -552,7 +552,9 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     } };
   };
   // what the verdict was held to, for the app's attestation dialog (CONNECT_PATH)
-  const gpus = { shield: gpuInfo(meta.shield?.gpu), plain: gpuInfo(meta.shield?.plain?.gpu) };
+  // every card each mode runs on: --shield-gpu and --shield-plain-gpu are CUDA_VISIBLE_DEVICES lists (A,B splits the model)
+  const cardsOf = (list) => String(list || '').split(',').map((u) => u.trim()).filter(Boolean);
+  const gpus = { shield: cardsOf(meta.shield?.gpu).map(gpuInfo), plain: cardsOf(meta.shield?.plain?.gpu).map(gpuInfo) };
   const describe = () => ({ expected: { measurement: at.measurement, appId: at.appId, source: 'built on this machine by enclave run' },
     checks: ['AMD SEV-SNP report signed by this chip\'s VCEK, chained to AMD\'s root', 'fresh: bound to this proxy\'s nonce',
       'measurement and AppID are the expected ones', 'the TLS key this proxy pins is the one the report binds'],
@@ -560,16 +562,18 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
     // the bytes a page needs to verify the same report itself: AMD's chain as the CLI carries it, this chip's VCEK, AMD's CRL
     collateral: { product: first.col.product, chainPem: first.col.amdChain[first.col.product], vcek: first.col.vcek.toString('base64'),
       crl: first.col.crl ? first.col.crl.toString('base64') : null, minTcb: first.col.minTcb, verifier: '/.well-known/enclave-connect/verifier.js' },
-    gpu: { masked: gpus.shield && { ...gpus.shield, role: 'Shield worker: masked offload', vramGb: meta.shield?.vramGb ?? null },
-      plain: gpus.plain && { ...gpus.plain, role: 'plain engine for Shield off: unmasked' } } });
+    gpu: { masked: gpus.shield.map((g) => ({ ...g, role: 'Shield worker: masked offload' })), maskedVramGb: meta.shield?.vramGb ?? null,
+      plain: gpus.plain.map((g) => ({ ...g, role: 'plain engine for Shield off: unmasked' })) } });
   const bundle = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'verifier', 'web', 'dist', 'enclave-verifier-web.js');
   const localFiles = fs.existsSync(bundle) ? { '/.well-known/enclave-connect/verifier.js': { type: 'text/javascript; charset=utf-8', file: bundle } } : {};
   // the GPU attestation: ?role=masked|plain&nonce=<64 hex>, the card's own evidence over the page's nonce, verified here
   localFiles['/.well-known/enclave-connect/gpu'] = { handler: async (u) => {
     const role = u.searchParams.get('role') === 'plain' ? 'plain' : 'masked', nonce = u.searchParams.get('nonce') || '';
     if (!/^[0-9a-f]{64}$/.test(nonce)) throw new Error('nonce: 64 hex digits');
-    const uuid = role === 'plain' ? at.shield?.plain?.gpu : at.shield?.gpu;
-    return { body: JSON.stringify(await gpuAttest(uuid, nonce, log)) + '\n' };
+    // each card attests on its own (its own device key and report, all over this one nonce)
+    const cards = cardsOf(role === 'plain' ? at.shield?.plain?.gpu : at.shield?.gpu);
+    const out = []; for (const u of cards) out.push(await gpuAttest(u, nonce, log));
+    return { body: JSON.stringify({ role, cards: out }) + '\n' };
   } };
   const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify: first.verify, listen, log, relocate, describe, localFiles });
   return { meta, connect: c, product: first.col.product, current: () => at };
