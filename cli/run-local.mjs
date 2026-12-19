@@ -319,6 +319,21 @@ async function volumeRow(root, vol, log) {
 
 // Start one app in its own guest. Returns its record once the guest is serving and the forwarder is up; nothing is
 // trusted yet (attach() does that).
+// ENCLAVE_PLAIN_EXTRA_ENV: ggml CUDA-graph settings for the plain (unmasked, host-side) engine copies, "A=1;B=2". Only the
+// graph knobs are accepted. Why it exists (2026-12-19): under many concurrent sessions of varied length, the 35B plain
+// copy's captured CUDA graphs (kept 300 s idle, ggml-cuda.cu mm17) filled the V100 until a 4 MiB allocation failed and
+// ggml aborted (CUDA error: out of memory, every 10-40 min); GGML_CUDA_DISABLE_GRAPHS=1 or a short
+// GGML_CUDA_GRAPH_IDLE_SEC trades a little decode speed for a bounded footprint. Host-side only: not measured.
+export function plainExtraEnv(raw = process.env.ENCLAVE_PLAIN_EXTRA_ENV) {
+  const out = [];
+  for (const kv of String(raw || '').split(';').map((x) => x.trim()).filter(Boolean)) {
+    if (!/^(GGML_CUDA_DISABLE_GRAPHS|GGML_CUDA_GRAPH_IDLE_SEC|GGML_CUDA_GRAPH_CHUNK_SIZE)=[0-9A-Za-z_.-]*$/.test(kv))
+      throw new Error(`ENCLAVE_PLAIN_EXTRA_ENV: ${kv} is not one of GGML_CUDA_DISABLE_GRAPHS / GGML_CUDA_GRAPH_IDLE_SEC / GGML_CUDA_GRAPH_CHUNK_SIZE=value`);
+    out.push('-E', kv);
+  }
+  return out;
+}
+
 export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, shield = null, forwards = [], debugConsole = false, log = () => {} }) {
   if (!NAME_RE.test(name)) throw new Error('a name is 1-31 characters of a-z, 0-9 and "-", starting with a letter or digit');
   const be = detectBackend();
@@ -454,7 +469,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // read from the disk again while generating.
       const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0', '-p', 'MemoryLow=16G',
         '-p', 'CPUWeight=1000', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
-        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${gpu}`,
+        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${gpu}`, ...plainExtraEnv(),
         '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
         // SESSIONS: concurrent sequences per copy (--shield-sessions, 8 by default) out of one KV pool of 4096 tokens a
         // session; the hybrid model keeps attention for few layers, so 64k tokens cost about 1.3 GB on the card
@@ -507,7 +522,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
           const cacheMib = ov.cacheMib || Math.max(512, Math.floor(dev.memMiB * 0.92 - 4096));
           const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', `MemoryHigh=${ov.memGb}G`, '-p', `MemoryMax=${ov.memGb + 4}G`,
             '-p', 'MemorySwapMax=0', '-p', 'CPUWeight=50', '-p', 'Nice=5',
-            '-p', `StandardOutput=file:${olog}`, '-p', `StandardError=file:${olog}`, '-E', `CUDA_VISIBLE_DEVICES=${dev.uuid}`,
+            '-p', `StandardOutput=file:${olog}`, '-p', `StandardError=file:${olog}`, '-E', `CUDA_VISIBLE_DEVICES=${dev.uuid}`, ...plainExtraEnv(),
             '-E', `LD_LIBRARY_PATH=${p.dir}:${path.join(p.dir, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(p.dir, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
             '-E', 'ENCLAVE_GGML_N_CPU_MOE=all', '-E', `ENCLAVE_GGML_MOE_CACHE_MIB=${cacheMib}`, '-E', 'ENCLAVE_GGML_EXTRA_BUFTS=0',
             // no MTP head: each session's MTP context wants ~520 MB of compute buffers on the card, and beside the
