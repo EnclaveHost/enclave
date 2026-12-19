@@ -167,8 +167,12 @@ start)
       case "$vpath" in /*) ;; *) echo "model volume paths must be absolute" >&2; exit 2 ;; esac
       case "$vpath" in *,*) echo "commas are forbidden in QEMU asset paths" >&2; exit 2 ;; esac
       [ -f "$vpath" ] && [ ! -L "$vpath" ] || { echo "missing model volume image" >&2; exit 2; }
+      # Pinned slots, 0x08 + n: left to QEMU, the fourth disk took slot 5, which a local Shield guest's ring
+      # (below) is fixed to, and the guest would not start ("slot 5 function 0 not available for ivshmem-plain").
+      # The guest finds a volume by its serial, never its slot, and slots are not part of the launch measurement.
+      # Eight volumes end at 0x0f, below the pad bank's 0x10.
       set -- "$@" -drive "file=$vpath,format=raw,if=none,id=$serial,readonly=on,cache=none" \
-        -device "virtio-blk-pci,drive=$serial,serial=$serial"
+        -device "virtio-blk-pci,drive=$serial,serial=$serial,addr=$(printf '0x%x' $((7 + nvol)))"
     done < "$img.volumes"
   fi
   # `enclave run --shield` (a local-run image): ONE masked-data ring to the worker this guest alone uses, named by a

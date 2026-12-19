@@ -58,6 +58,21 @@ test('the image builder takes the same pin and refuses before building',async t=
   await assert.rejects(f.build(),/template\/front does not match its manifest entry/);
   await assert.rejects(fs.stat(path.join(f.dir,'out.cpio.gz')),{code:'ENOENT'});
 });
+test('model volumes get their own PCI slots, clear of a local Shield ring at slot 5',async t=>{
+  const f=await fixture(t);
+  const vols=[];
+  for(let i=0;i<5;i++){const v=path.join(f.dir,`vol${i}.img`);await fs.writeFile(v,'img');vols.push(`mv${String(i).repeat(18)} ${v}`);}
+  await fs.writeFile(f.image+'.volumes',vols.join('\n')+'\n');
+  const ring=path.join(f.dir,'ring');await fs.writeFile(ring,Buffer.alloc(64<<20));
+  await fs.writeFile(f.image+'.shield-ring',ring);
+  await f.launch();const args=JSON.parse(await fs.readFile(f.env.CAPTURE));
+  const devs=args.filter((a,i)=>args[i-1]==='-device');
+  const disks=devs.filter(d=>/^virtio-blk-pci,drive=mv/.test(d));
+  assert.equal(disks.length,5);
+  const slots=disks.map(d=>/,addr=(0x[0-9a-f]+)/.exec(d)?.[1]);
+  assert.deepEqual(slots,['0x8','0x9','0xa','0xb','0xc'],'pinned, in list order');
+  assert(devs.includes('ivshmem-plain,memdev=sh0,addr=5'),'the ring keeps slot 5');
+});
 test('stopping a guest does not require the release to remain readable',async t=>{
   const f=await fixture(t);await fs.rm(f.release,{recursive:true});
   await fs.writeFile(path.join(f.dir,'coldtest.host'),'HOST unit=already-stopped\n');

@@ -645,8 +645,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const serial = path.join(W, `${tag}.serial`);
   if (!await waitFor(serial, /DOM serving vsock=443/, volumes.length ? 900000 : 90000, () => unitActive(unit))) {
     const tail = (() => { try { return fs.readFileSync(serial, 'latin1').trim().split('\n').slice(-15).join('\n'); } catch { return '(no console output)'; } })();
+    // a guest QEMU refused never writes its console: its reason is on the unit's stderr, in the journal
+    const qemu = spawnSync('journalctl', ['--user', '-u', unit, '-n', '12', '--no-pager', '-o', 'cat'], { encoding: 'utf8' }).stdout?.trim();
     stop(name);
-    throw new Error(`the guest did not come up:\n${tail}`);
+    throw new Error(`the guest did not come up:\n${tail || '(no console output)'}${qemu ? `\n--- ${unit}:\n${qemu}` : ''}`);
   }
   if (volumes.length) {
     const short = /DOM model volume (\S+): [^\n]*mounted only/.exec(fs.readFileSync(serial, 'latin1'));
