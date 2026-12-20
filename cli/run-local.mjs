@@ -548,13 +548,18 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
           fs.symlinkSync(x.dir, path.join(rdir, x.name));
           const penv = fs.existsSync(path.join(p.dir, 'engine.env'))
             ? fs.readFileSync(path.join(p.dir, 'engine.env'), 'utf8').split('\n').map((l) => l.trim()).filter((l) => /^[A-Z_][A-Z0-9_]*=/.test(l)) : [];
-          // the main copy's settings, less what a small card cannot give (MemoryLow=16G, the 35B's draft model)
+          // the main copy's settings, less what a small card cannot give (MemoryLow=16G, the 35B's draft model).
+          // No MTP drafting (ENCLAVE_GGML_LOAD_MTP=0, as the overflow copies): with no recurrent-state rollback slots
+          // (ENCLAVE_GGML_N_RS_SEQ unset) a hybrid model's 2-token verify aborted the copy, GGML_ASSERT(rs_z >= 0) in
+          // llama-memory-recurrent.cpp, on its first drafted turn (run35, 2026-12-20). Nothing follows this card the way
+          // the Shield card's copy is followed, so systemd starts it again after a crash.
           const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', 'MemoryMax=8G', '-p', 'MemorySwapMax=0', '-p', 'CPUWeight=500',
+            '-p', 'Restart=on-failure', '-p', 'RestartSec=5',
             '-p', `StandardOutput=file:${rlog}`, '-p', `StandardError=file:${rlog}`, '-E', `CUDA_VISIBLE_DEVICES=${dev.uuid}`, ...plainExtraEnv(),
             '-E', `LD_LIBRARY_PATH=${p.dir}:${path.join(p.dir, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(p.dir, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
             '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
             '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', `ENCLAVE_GGML_PARK_SLOTS=${parks}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
-            '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...penv.flatMap((e) => ['-E', e]),
+            '-E', 'ENCLAVE_GGML_LOAD_MTP=0', '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...penv.flatMap((e) => ['-E', e]),
             path.join(p.dir, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${path.join(rdir, x.name)}`, path.join(W, 'plain-idle.wat')];
           plains.push({ unit: unitName, args, log: rlog, gpu: dev.uuid, port, tier: 'routed', path: p.id, model: x.name });
           routeTo.push(['--route', `${x.name}=127.0.0.1:${port}`]);
