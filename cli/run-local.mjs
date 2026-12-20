@@ -324,6 +324,38 @@ async function volumeRow(root, vol, log) {
 // copy's captured CUDA graphs (kept 300 s idle, ggml-cuda.cu mm17) filled the V100 until a 4 MiB allocation failed and
 // ggml aborted (CUDA error: out of memory, every 10-40 min); GGML_CUDA_DISABLE_GRAPHS=1 or a short
 // GGML_CUDA_GRAPH_IDLE_SEC trades a little decode speed for a bounded footprint. Host-side only: not measured.
+// ENCLAVE_SHIELD_WORKER_ENV: the Shield worker's yield settings, "A=1;B=2" (host-side, not measured). Why (2026-12-20):
+// with Shield off the 35B runs on a plain copy on the worker's card while the smaller models still run masked through
+// the worker; its background-mode yield (25% duty while the card's owner is busy) cut a 306M model to 8.7 tok/s
+// (42.9 with the card idle). SHIELDED_YIELD=0 gives the masked path full turns.
+// ENCLAVE_PLAIN_MODELS_EXTRA="name=dir[;name=dir]": guest volumes the plain (unmasked) copies serve beside the main
+// model, each from a host directory holding its .gguf (the engine names a graph after its directory, so name must be
+// the volume's). Why (2026-12-20): a 306M model on the masked Shield path shared the busy 35B card through masked
+// round trips: 8.7 tok/s under load (12.5 with the worker's yield off) against 43 with the card idle.
+export function plainExtraModels(volumes, raw = process.env.ENCLAVE_PLAIN_MODELS_EXTRA) {
+  const out = [];
+  for (const kv of String(raw || '').split(';').map((x) => x.trim()).filter(Boolean)) {
+    const m = /^([A-Za-z0-9._-]+)=(\/[^;,\s]+)$/.exec(kv);
+    if (!m) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${kv} is not name=/absolute/dir`);
+    const [, name, dir] = m;
+    if (!volumes.some((v) => v.name === name)) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${name} is not one of this guest's volumes`);
+    if (name === volumes[0].name) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${name} is already the main plain model`);
+    if (!fs.existsSync(dir) || !fs.readdirSync(dir).some((n) => n.endsWith('.gguf'))) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: no .gguf in ${dir}`);
+    out.push({ name, dir });
+  }
+  return out;
+}
+
+export function shieldWorkerEnv(raw = process.env.ENCLAVE_SHIELD_WORKER_ENV) {
+  const out = [];
+  for (const kv of String(raw || '').split(';').map((x) => x.trim()).filter(Boolean)) {
+    if (!/^(SHIELDED_YIELD|SHIELDED_YIELD_DUTY)=[0-9.]+$/.test(kv))
+      throw new Error(`ENCLAVE_SHIELD_WORKER_ENV: ${kv} is not SHIELDED_YIELD=0|1 or SHIELDED_YIELD_DUTY=<0..1>`);
+    out.push('-E', kv);
+  }
+  return out;
+}
+
 export function plainExtraEnv(raw = process.env.ENCLAVE_PLAIN_EXTRA_ENV) {
   const out = [];
   for (const kv of String(raw || '').split(';').map((x) => x.trim()).filter(Boolean)) {
@@ -438,6 +470,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // the engine names a graph after its directory: it must be the volume's name
       const mdir = path.join(W, 'plain-models'), link = path.join(mdir, volumes[0].name);
       fs.rmSync(mdir, { recursive: true, force: true }); fs.mkdirSync(mdir); fs.symlinkSync(src, link);
+      // ENCLAVE_PLAIN_MODELS_EXTRA: more of the guest's volumes the plain copies load (unmasked, like the main model)
+      const extra = plainExtraModels(volumes);
+      for (const x of extra) fs.symlinkSync(x.dir, path.join(mdir, x.name));
+      const extraGraphs = extra.flatMap((x) => ['-S', `nn-graph=ggml::${path.join(mdir, x.name)}`]);
       fs.writeFileSync(path.join(W, 'plain-idle.wat'), PLAIN_IDLE_WAT);
       // REPLICAS: --shield-plain-gpu A;B is two copies of the model, one per card (a comma inside one, A,B, splits a
       // copy across cards). The guest spreads sessions over them, fewest open first, and packs a card only once every
@@ -456,7 +492,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // the guest reaches forward i at 127.64.0.(10+i): the plain copies first, then the overflow copies (below)
       const plainFwd = groups.map((g, i) => ({ name: i ? `enclave-plain-gpu${i + 1}` : 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port + i}` }));
       envLines.push(`ENCLAVE_NN_PLAIN_ADDR=${groups.map((g, i) => `127.64.0.${10 + i}:7411`).join(',')}`, `ENCLAVE_NN_PLAIN_SLOTS=${sessions}`,
-        `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
+        `ENCLAVE_NN_PLAIN_MODELS=${[volumes[0].name, ...extra.map((x) => x.name)].join(',')}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
       const overFwd = [];
       for (const [i, gpu] of groups.entries()) {
       const unitName = i ? `enclave-run-${name}-plain${i + 1}` : `enclave-run-${name}-plain`, port = pl.port + i;
@@ -477,7 +513,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         // a draft model for speculative decode (the app's "draft":"mtp" drives it): 78 -> 106-136 tok/s on the 35B
         ...(pl.draft ? ['-E', `ENCLAVE_GGML_DFLASH2=${path.resolve(pl.draft)}`, '-E', 'ENCLAVE_GGML_DFLASH2_NGL=99', '-E', 'ENCLAVE_GGML_N_RS_SEQ=3'] : []),
         '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
-        path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, path.join(W, 'plain-idle.wat')];
+        path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, ...extraGraphs, path.join(W, 'plain-idle.wat')];
       plains.push({ unit: unitName, args, log: plog, gpu, port });
       }
       plainUnit = plains[0].unit; plainArgs = plains[0].args; plainLog = plains[0].log;
@@ -513,6 +549,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         }
         const omdir = path.join(W, 'overflow-models'), olink = path.join(omdir, volumes[0].name);
         fs.rmSync(omdir, { recursive: true, force: true }); fs.mkdirSync(omdir); fs.symlinkSync(osrc, olink);
+        for (const x of extra) fs.symlinkSync(x.dir, path.join(omdir, x.name));
         for (const [j, { dev, path: p }] of targets.entries()) {
           const port = ov.port + j, unitName = `enclave-run-${name}-overflow${j + 1}`, olog = path.join(W, `overflow-engine-${j + 1}.log`);
           if (new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host: choose another --shield-plain-overflow-port`);
@@ -533,7 +570,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
             '-E', `ENCLAVE_GGML_N_THREADS=${ov.threads}`, '-E', `ENCLAVE_GGML_N_THREADS_BATCH=${ov.threads}`,
             '-E', `ENCLAVE_GGML_N_CTX=${Math.max(8192, ov.sessions * 4096)}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${ov.sessions}`, '-E', 'ENCLAVE_GGML_PARK_SLOTS=0', '-E', 'ENCLAVE_GGML_POOLED=1',
             '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...oenv.flatMap((e) => ['-E', e]), ...(ov.env || []).flatMap((e) => ['-E', e]),
-            path.join(p.dir, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${olink}`, path.join(W, 'plain-idle.wat')];
+            path.join(p.dir, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${olink}`,
+            ...extra.flatMap((x) => ['-S', `nn-graph=ggml::${path.join(omdir, x.name)}`]), path.join(W, 'plain-idle.wat')];
           plains.push({ unit: unitName, args, log: olog, gpu: dev.uuid, port, tier: 'overflow', path: p.id });
           overFwd.push({ name: `enclave-plain-overflow${j + 1}`, port: 7411, target: `127.0.0.1:${port}` });
           log(`overflow ${j + 1}: ${dev.name} (${dev.uuid}) on ${p.id}, ${ov.sessions} sessions, expert cache ${cacheMib} MiB, RAM cap ${ov.memGb} GB`);
@@ -568,7 +606,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     buildEnv.SHIELD_LOCAL_ENV_FILE = path.join(W, 'shield-local-env');
     shieldUnit = `enclave-run-${name}-shield`;
     shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `MemoryMax=${Math.ceil(shield.vramGb + 8)}G`, '-p', 'MemorySwapMax=0', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
-      '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []),
+      '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []), ...shieldWorkerEnv(),
       // the worker's captured exchange graphs: one per (group, row count), cleared when full. The 35B has ~243 groups and
       // every prefill tail adds a row count, so the default 1024 thrashed (~100 us an exchange re-captured, 2026-12-18)
       '-E', 'SHIELDED_GRAPH_CACHE_ENTRIES=4096',
