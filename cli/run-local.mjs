@@ -332,6 +332,10 @@ async function volumeRow(root, vol, log) {
 // model, each from a host directory holding its .gguf (the engine names a graph after its directory, so name must be
 // the volume's). Why (2026-12-20): a 306M model on the masked Shield path shared the busy 35B card through masked
 // round trips: 8.7 tok/s under load (12.5 with the worker's yield off) against 43 with the card idle.
+// NOT QUALIFIED (2026-12-20): on warden-host's V100-PCIE, which the 35B copy's memory pool fills (~32 GB), the extra
+// model loaded but its KV pool could not be allocated later ("llama.cpp context allocation failed - the n_ctx KV pool
+// does not fit the share's free VRAM"), so its sessions failed. The speed first reported for it (75-136 tok/s) was the
+// 35B answering a stale model name, not the extra model. Use it only on a card with room to spare.
 export function plainExtraModels(volumes, raw = process.env.ENCLAVE_PLAIN_MODELS_EXTRA) {
   const out = [];
   for (const kv of String(raw || '').split(';').map((x) => x.trim()).filter(Boolean)) {
