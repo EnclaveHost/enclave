@@ -31,5 +31,9 @@ test('ENCLAVE_PLAIN_MODELS_EXTRA names guest volumes for the plain copies, each 
   assert.throws(() => plainExtraModels(vols, `big=${m}`), /already the main/);
   assert.throws(() => plainExtraModels(vols, `small=${d}`), /no \.gguf/);
   assert.throws(() => plainExtraModels(vols, 'small=relative/dir'), /name=\/absolute\/dir/);
+  // @GPU: a plain copy of its own on that card
+  assert.deepEqual(plainExtraModels(vols, `small=${m}@GPU-740c5d3d-ddbc-18af-8ef1-b9ba35d929a9`), [{ name: 'small', dir: m, gpu: 'GPU-740c5d3d-ddbc-18af-8ef1-b9ba35d929a9' }]);
+  assert.throws(() => plainExtraModels(vols, `small=${m}@1`), /name=\/absolute\/dir\[@GPU-UUID\]/);
+  assert.throws(() => plainExtraModels(vols, `small=${m}@GPU-x;y`), /not name=/);
   fs.rmSync(d, { recursive: true });
 });

@@ -336,16 +336,18 @@ async function volumeRow(root, vol, log) {
 // model loaded but its KV pool could not be allocated later ("llama.cpp context allocation failed - the n_ctx KV pool
 // does not fit the share's free VRAM"), so its sessions failed. The speed first reported for it (75-136 tok/s) was the
 // 35B answering a stale model name, not the extra model. Use it only on a card with room to spare.
+// name=dir@GPU-UUID: the model gets a plain copy of its OWN on that card (cli/plain-router.mjs joins its sessions to
+// it), instead of loading beside the main model. For a small model next to a large one that fills its card.
 export function plainExtraModels(volumes, raw = process.env.ENCLAVE_PLAIN_MODELS_EXTRA) {
   const out = [];
   for (const kv of String(raw || '').split(';').map((x) => x.trim()).filter(Boolean)) {
-    const m = /^([A-Za-z0-9._-]+)=(\/[^;,\s]+)$/.exec(kv);
-    if (!m) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${kv} is not name=/absolute/dir`);
-    const [, name, dir] = m;
+    const m = /^([A-Za-z0-9._-]+)=(\/[^;,\s@]+)(?:@(GPU-[0-9a-fA-F-]+))?$/.exec(kv);
+    if (!m) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${kv} is not name=/absolute/dir[@GPU-UUID]`);
+    const [, name, dir, gpu] = m;
     if (!volumes.some((v) => v.name === name)) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${name} is not one of this guest's volumes`);
     if (name === volumes[0].name) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: ${name} is already the main plain model`);
     if (!fs.existsSync(dir) || !fs.readdirSync(dir).some((n) => n.endsWith('.gguf'))) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA: no .gguf in ${dir}`);
-    out.push({ name, dir });
+    out.push(gpu ? { name, dir, gpu } : { name, dir });
   }
   return out;
 }
@@ -415,7 +417,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   // uncached BAR. In an SNP guest an exchange fell from 132-149 us to 31 us (host client on the same worker: 33 us)
   // and Qwen4-35B decode from 13.3 to 20.5 tok/s, 2026-12-18. ENCLAVE_SHIELD_CACHED_RING=0 keeps the BAR rings.
   const cachedRing = process.env.ENCLAVE_SHIELD_CACHED_RING !== '0';
-  let plainUnit = null, plainArgs = null, plainLog = null;
+  let plainUnit = null, plainArgs = null, plainLog = null, plainRouter = null;
   const plains = [];   // one { unit, args, log, gpu, port } per replica of the plain engine
   if (shield) {
     if (volumes.length < 1) throw new Error('--shield masks a model: give its --volume first (further volumes run unmasked on the guest CPUs)');
@@ -475,7 +477,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       const mdir = path.join(W, 'plain-models'), link = path.join(mdir, volumes[0].name);
       fs.rmSync(mdir, { recursive: true, force: true }); fs.mkdirSync(mdir); fs.symlinkSync(src, link);
       // ENCLAVE_PLAIN_MODELS_EXTRA: more of the guest's volumes the plain copies load (unmasked, like the main model)
-      const extra = plainExtraModels(volumes);
+      // (one with @GPU gets a copy of its own instead: ROUTED, below)
+      const extraAll = plainExtraModels(volumes), extra = extraAll.filter((x) => !x.gpu), routed = extraAll.filter((x) => x.gpu);
       for (const x of extra) fs.symlinkSync(x.dir, path.join(mdir, x.name));
       const extraGraphs = extra.flatMap((x) => ['-S', `nn-graph=ggml::${path.join(mdir, x.name)}`]);
       fs.writeFileSync(path.join(W, 'plain-idle.wat'), PLAIN_IDLE_WAT);
@@ -496,7 +499,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // the guest reaches forward i at 127.64.0.(10+i): the plain copies first, then the overflow copies (below)
       const plainFwd = groups.map((g, i) => ({ name: i ? `enclave-plain-gpu${i + 1}` : 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${pl.port + i}` }));
       envLines.push(`ENCLAVE_NN_PLAIN_ADDR=${groups.map((g, i) => `127.64.0.${10 + i}:7411`).join(',')}`, `ENCLAVE_NN_PLAIN_SLOTS=${sessions}`,
-        `ENCLAVE_NN_PLAIN_MODELS=${[volumes[0].name, ...extra.map((x) => x.name)].join(',')}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
+        `ENCLAVE_NN_PLAIN_MODELS=${[volumes[0].name, ...extraAll.map((x) => x.name)].join(',')}`, 'ENCLAVE_NN_PLAIN_FILE=/run/enclave-shield/bypass');
       const overFwd = [];
       for (const [i, gpu] of groups.entries()) {
       const unitName = i ? `enclave-run-${name}-plain${i + 1}` : `enclave-run-${name}-plain`, port = pl.port + i;
@@ -519,6 +522,44 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
         '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...(pl.env || []).flatMap((e) => ['-E', e]),
         path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, ...extraGraphs, path.join(W, 'plain-idle.wat')];
       plains.push({ unit: unitName, args, log: plog, gpu, port });
+      }
+      // ROUTED (ENCLAVE_PLAIN_MODELS_EXTRA name=dir@GPU): a plain copy of that model alone, on its own card, with the
+      // engine build that card needs. The guest still has one address per replica; cli/plain-router.mjs listens there
+      // in front of the copies and joins each session to the copy of the model it names.
+      const primaryCards0 = groups.flatMap((g) => g.split(',')).map((s) => s.trim());
+      const rdir = path.join(W, 'routed-models');
+      fs.rmSync(rdir, { recursive: true, force: true });
+      const routeTo = [];
+      if (routed.length) {
+        fs.mkdirSync(rdir);
+        // the engine builds to choose from: those beside the main runtime, and ENCLAVE_PLAIN_ROUTED_RUNTIMES="dir[;dir]"
+        // (a build for a card the main runtime has no code for, e.g. /vm/nn2code/nnrt-gpu-ampere for an RTX 3070 Ti)
+        const named = String(process.env.ENCLAVE_PLAIN_ROUTED_RUNTIMES || '').split(';').map((x) => x.trim()).filter(Boolean).map((d) => path.resolve(d));
+        for (const d of named) if (!fs.existsSync(path.join(d, 'path.json'))) throw new Error(`ENCLAVE_PLAIN_ROUTED_RUNTIMES ${d}: no path.json (not an engine build)`);
+        const devices = detectDevices(), paths = [...named.flatMap((d) => readPaths(path.dirname(d)).filter((p) => p.dir === d)), ...readPaths(path.dirname(rt))];
+        for (const [k, x] of routed.entries()) {
+          const dev = devices.find((d) => d.uuid === x.gpu);
+          if (!dev) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA ${x.name}@${x.gpu}: no such card on this host (nvidia-smi -L)`);
+          if (primaryCards0.includes(x.gpu) || x.gpu === shield.gpu) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA ${x.name}@${x.gpu}: that card already serves the main model or Shield`);
+          const c = choosePath(dev, paths);
+          if (!c.path) throw new Error(`ENCLAVE_PLAIN_MODELS_EXTRA ${x.name}: ${c.why}`);
+          const p = c.path, port = pl.port + 40 + k, unitName = `enclave-run-${name}-plain-${x.name}`, rlog = path.join(W, `plain-engine-${x.name}.log`);
+          if (new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this host (the plain copy of ${x.name})`);
+          fs.symlinkSync(x.dir, path.join(rdir, x.name));
+          const penv = fs.existsSync(path.join(p.dir, 'engine.env'))
+            ? fs.readFileSync(path.join(p.dir, 'engine.env'), 'utf8').split('\n').map((l) => l.trim()).filter((l) => /^[A-Z_][A-Z0-9_]*=/.test(l)) : [];
+          // the main copy's settings, less what a small card cannot give (MemoryLow=16G, the 35B's draft model)
+          const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', 'MemoryMax=8G', '-p', 'MemorySwapMax=0', '-p', 'CPUWeight=500',
+            '-p', `StandardOutput=file:${rlog}`, '-p', `StandardError=file:${rlog}`, '-E', `CUDA_VISIBLE_DEVICES=${dev.uuid}`, ...plainExtraEnv(),
+            '-E', `LD_LIBRARY_PATH=${p.dir}:${path.join(p.dir, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(p.dir, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
+            '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
+            '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', `ENCLAVE_GGML_PARK_SLOTS=${parks}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
+            '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...penv.flatMap((e) => ['-E', e]),
+            path.join(p.dir, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${path.join(rdir, x.name)}`, path.join(W, 'plain-idle.wat')];
+          plains.push({ unit: unitName, args, log: rlog, gpu: dev.uuid, port, tier: 'routed', path: p.id, model: x.name });
+          routeTo.push(['--route', `${x.name}=127.0.0.1:${port}`]);
+          log(`plain copy of ${x.name}: ${dev.name} (${dev.uuid}) on ${p.id}, loopback port ${port}`);
+        }
       }
       plainUnit = plains[0].unit; plainArgs = plains[0].args; plainLog = plains[0].log;
       // OVERFLOW (--shield-plain-overflow UUID[;UUID…] | auto): copies of the model on cards too small to hold it, each
@@ -584,6 +625,21 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
           envLines.push(`ENCLAVE_NN_PLAIN_OVERFLOW_ADDR=${overFwd.map((f, j) => `127.64.0.${10 + plainFwd.length + j}:7411`).join(',')}`,
             `ENCLAVE_NN_PLAIN_OVERFLOW_SLOTS=${ov.sessions}`);
         }
+      }
+      if (routed.length) {
+        // the router takes each forward's place: forward i reaches router port pl.port+30+i, whose default is the copy
+        // that forward reached before
+        const listen = [];
+        for (const [i, f] of [...plainFwd, ...overFwd].entries()) {
+          const rport = pl.port + 30 + i;
+          if (new RegExp(`:${rport}\\b`).test(tcp)) throw new Error(`TCP port ${rport} is already in use on this host (the plain-copy router)`);
+          listen.push('--listen', `127.0.0.1:${rport}=${f.target}`);
+          f.target = `127.0.0.1:${rport}`;
+        }
+        const rlog = path.join(W, 'plain-router.log');
+        plainRouter = { unit: `enclave-run-${name}-plain-router`, log: rlog,
+          args: ['systemd-run', '--user', `--unit=enclave-run-${name}-plain-router`, '--collect', '-q', '-p', `StandardOutput=file:${rlog}`, '-p', `StandardError=file:${rlog}`,
+            process.execPath, path.join(path.dirname(fileURLToPath(import.meta.url)), 'plain-router.mjs'), ...listen, ...routeTo.flat()] };
       }
       forwards = [...plainFwd, ...overFwd, ...forwards];
       // the guest's own masked engine takes the same session count (dominit.c reads these from the env file)
@@ -685,8 +741,16 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     spawnSync('systemctl', ['--user', 'stop', p.unit]);
     log(p.tier === 'overflow'
       ? `starting an overflow copy for Shield off (${p.gpu}, ${p.path}, experts on CPU + NVMe, loopback port ${p.port})`
+      : p.tier === 'routed' ? `starting the plain copy of ${p.model} for Shield off (${p.gpu}, ${p.path}, unmasked, loopback port ${p.port})`
       : `starting the plain engine for Shield off (${p.gpu}, unmasked, loopback port ${p.port})`);
     must(root, p.args, 'starting the plain engine');
+  }
+  if (plainRouter) {
+    spawnSync('systemctl', ['--user', 'stop', plainRouter.unit]);
+    fs.rmSync(plainRouter.log, { force: true });
+    must(root, plainRouter.args, 'starting the plain-copy router');
+    if (!await waitFor(plainRouter.log, /plain-router: listening/, 10000, () => unitActive(plainRouter.unit)))
+      throw new Error(`the plain-copy router did not start:\n${(() => { try { return fs.readFileSync(plainRouter.log, 'utf8').trim(); } catch { return ''; } })()}`);
   }
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
   const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
@@ -728,7 +792,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     }
   }
   if (plains.length) {
-    meta.plainUnit = plains[0].unit; meta.plainUnits = plains.map((p) => p.unit); meta.plainGpu = shield.plain.gpu;
+    meta.plainUnit = plains[0].unit; meta.plainUnits = [...plains.map((p) => p.unit), ...(plainRouter ? [plainRouter.unit] : [])]; meta.plainGpu = shield.plain.gpu;
+    if (plainRouter) meta.plainRouter = { unit: plainRouter.unit, args: plainRouter.args, log: plainRouter.log };
     // how to start each copy again: a copy on the Shield worker's card is stopped while Shield is on and started
     // again when it goes off (enclave local connect follows the switch, attach({ follow: true }))
     meta.plainLaunch = plains.map((p) => ({ unit: p.unit, gpu: p.gpu, args: p.args, log: p.log }));
