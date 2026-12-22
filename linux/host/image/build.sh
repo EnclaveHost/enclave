@@ -18,6 +18,7 @@ install -m 644 "$HERE/../../../relay/linuxhost-report.mjs" "$WORK/mkosi.extra/us
 if [ -n "${ENCLAVE_PREBUILT-}" ]; then
   for f in leased.bundle.mjs operator-sign.mjs privacy-agent.mjs windows-circuit-worker.mjs ingress-thread.mjs; do install -m 644 "$ENCLAVE_PREBUILT/$f" "$WORK/mkosi.extra/usr/lib/enclave/$f"; done
   install -m 755 "$ENCLAVE_PREBUILT/enclave-wg" "$WORK/mkosi.extra/usr/lib/enclave/enclave-wg"
+  install -m 755 "$ENCLAVE_PREBUILT/vsockrelay" "$WORK/mkosi.extra/usr/lib/enclave/vsockrelay"
 else
   sh "$HERE/prebuild.sh" "$WORK/mkosi.extra/usr/lib/enclave"
 fi

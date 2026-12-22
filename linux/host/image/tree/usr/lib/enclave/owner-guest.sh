@@ -135,6 +135,11 @@ start() {
   # the guest's way out when it has no card of its own: QEMU's built-in address translation over the host's uplink.
   # Nothing reaches the guest from outside through it, and the host forwards nothing.
   if [ "$NIC" = yes ]; then set -- "$@" -netdev user,id=own0 -device virtio-net-pci,netdev=own0,mac=52:54:00:0e:0c:01; say "the guest gets a virtual network port through the host"; fi
+  # The owner port (docs/design/linux-shield-local-run.md): a virtio serial port "enclave.owner" to hostd, through
+  # which the owner launches app guests of their own on this host, and vsock (CID 3) to reach them. Last, so the
+  # devices above keep the slots (and the guest's interface names) they had.
+  set -- "$@" -device vhost-vsock-pci,guest-cid=3 -device virtio-serial-pci,id=ownser \
+    -chardev socket,id=ownport,path=/run/enclave/owner.sock,reconnect=2 -device virtserialport,bus=ownser.0,chardev=ownport,name=enclave.owner
   say "starting the owner's system: $MEM GiB, $CPUS processors, $n devices ($RES GiB kept by the host)"
   : > "$R/running"
   exec qemu-system-x86_64 "$@"

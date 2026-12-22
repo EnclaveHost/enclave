@@ -17,6 +17,12 @@
 //                ("enclave.report"): it writes 64 bytes, it gets a 240-byte report back. Which guest is asking is
 //                which socket, never anything the guest says.
 //   control      /run/enclave/hostd.sock, root only, one JSON line: {"op":"launch"|"stop"|"list","name":...}
+//   owner        /run/enclave/owner.sock, the far end of the owner's system's virtio serial port "enclave.owner"
+//                (owner-guest.sh; framing and rules in owner-port.mjs; docs/design/linux-shield-local-run.md). The
+//                owner uploads an app guest of their own (kernel, initrd, command line, spec), launches, stops and
+//                watches it, and reads this host's attach evidence for a nonce of their own. An owner guest is no
+//                lease: its report names a zero deployment, it has no network, and it is reached over vsock
+//                through vsockrelay, which checks the peer of every connection.
 //   confinement  each guest's QEMU runs as a user id of its own (no account, no home, nothing else owned by it), in the
 //                group that may open /dev/kvm, under QEMU's seccomp sandbox (no new privileges, no child processes,
 //                no obsolete or resource-control calls). Its files are that user's alone. A guest is refused when the
@@ -26,7 +32,9 @@ import { generateKeyPairSync, createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import { signLinuxHostReport, linuxHostLaunchDigest } from "./linuxhost-report.mjs";
+import { FrameReader, encodeFrame, IDLE_MS, MAX_PAYLOAD, FILES, MAX_FILE, validateSpec, checkName, relayArgs, ownerQemuArgs } from "./owner-port.mjs";
 
 const RUN = "/run/enclave", GUESTS = `${RUN}/guests`, KEY_PCR = 15, KEY_DOMAIN = "enclave-linux-host-key-v1\n";
 const log = (m) => console.log(`[enclave hostd] ${m}`);
@@ -110,6 +118,128 @@ function launch(name) {
   return { launch: g.launch.toString("hex"), deployment: dep };
 }
 
+// ---- owner launches (docs/design/linux-shield-local-run.md): the machine owner's own app guests, asked for through
+// the owner port. Never a lease: the report names a zero deployment, and the guest is reached only over vsock through
+// relays that check the peer. Its files are kept apart from the tenant guests', under OWNER.
+const OWNER = `${RUN}/owner`, ZERO_DEPLOYMENT = Buffer.alloc(32);
+fs.mkdirSync(OWNER, { recursive: true, mode: 0o700 }); fs.chmodSync(OWNER, 0o711);
+let nextCid = 100;           // owner guests' vsock CIDs, never reused in a boot (the owner's system is CID 3)
+// the guests' QEMU, as their own users, open the vsock device through the kvm group
+try { execFileSync("modprobe", ["vhost_vsock"]); if (KVM_GID !== null) { fs.chownSync("/dev/vhost-vsock", 0, KVM_GID); fs.chmodSync("/dev/vhost-vsock", 0o660); } }
+catch (e) { log(`no vsock for owner guests: ${e.message}`); }
+const waitFor = (test, ms) => new Promise((ok) => { const t0 = Date.now(); const tick = () => test() || Date.now() - t0 > ms ? ok(test()) : setTimeout(tick, 50); tick(); });
+async function ownerLaunch(name) {
+  if (!key) throw new Error("this boot has no host key");
+  checkName(name);
+  const gname = `owner-${name}`;
+  if (guests.has(gname)) throw new Error("that guest is running");
+  if (KVM_GID === null) throw new Error("this machine has no KVM");
+  const d = `${OWNER}/${name}`, f = (n) => `${d}/${n}`;
+  for (const n of [...FILES, "spec.json"]) if (!fs.existsSync(f(n))) throw new Error(`no ${n}: put it first`);
+  const cmdline = fs.readFileSync(f("cmdline"), "utf8").replace(/\n+$/, "");
+  if (!cmdline || cmdline.length > 4096 || /[^\x20-\x7e]/.test(cmdline)) throw new Error("the command line is 1 to 4096 printable characters");
+  const spec = validateSpec(JSON.parse(fs.readFileSync(f("spec.json"), "utf8")), { nproc: os.cpus().length });
+  const busy = new Set([...guests.values()].flatMap((g) => g.ports || []));
+  for (const p of [spec.frontPort, ...spec.routes]) if (busy.has(p)) throw new Error(`vsock port ${p} is another owner guest's`);
+  if (freeMiB() < spec.memoryMiB + 1024) throw new Error(`not enough free memory for a ${spec.memoryMiB} MiB guest (${freeMiB()} MiB available)`);
+  for (const n of ["kernel", "initrd"]) fs.copyFileSync(f(n), f(`${n}.boot`));
+  const g = { launch: linuxHostLaunchDigest({ kernelSha256: fileSha256(f("kernel.boot")), initrdSha256: fileSha256(f("initrd.boot")), cmdlineSha256: sha256(Buffer.from(cmdline, "utf8")) }),
+              deployment: ZERO_DEPLOYMENT, svn: 0, reports: 0, owner: true, ports: [spec.frontPort, ...spec.routes], cid: nextCid++, spec };
+  try { fs.unlinkSync(f("report.sock")); } catch {}
+  g.server = net.createServer((c) => {
+    let buf = Buffer.alloc(0);
+    c.on("data", (x) => { buf = Buffer.concat([buf, x]); while (buf.length >= 64) { const data = buf.subarray(0, 64); buf = buf.subarray(64);
+      c.write(signLinuxHostReport({ launch: g.launch, deployment: g.deployment, data: Buffer.from(data), guestSvn: g.svn }, key.privateKey, key.publicKey)); g.reports++; } });
+    c.on("error", () => {});
+  });
+  g.server.listen(f("report.sock"));
+  const uid = nextUid++;
+  fs.writeFileSync(f("console.log"), ""); fs.writeFileSync(f("relay.log"), "");
+  for (const n of ["kernel.boot", "initrd.boot", "console.log", "relay.log", "report.sock"]) { fs.chownSync(f(n), uid, KVM_GID); if (n !== "report.sock") fs.chmodSync(f(n), /log$/.test(n) ? 0o600 : 0o400); }
+  fs.chownSync(d, uid, 0); fs.chmodSync(d, 0o710);
+  // the relays first: the guest's QEMU opens the volumes' NBD sockets as it starts
+  const relayLog = fs.openSync(f("relay.log"), "a");
+  g.relay = spawn("/usr/lib/enclave/vsockrelay", relayArgs(spec, { cid: g.cid, dir: d }), { stdio: ["ignore", relayLog, relayLog], uid, gid: KVM_GID, cwd: "/", env: { PATH: "/usr/bin:/bin" } });
+  fs.closeSync(relayLog);
+  const relayUp = await waitFor(() => g.relay.exitCode === null && spec.volumes.every((v) => fs.existsSync(f(`${v.serial}.nbd`))) &&
+    fs.readFileSync(f("relay.log"), "utf8").split("\n").filter((l) => l.startsWith("vsockrelay: ")).length === 1 + spec.routes.length + spec.volumes.length, 5000);
+  if (!relayUp) { g.relay.kill("SIGTERM"); g.server.close(); throw new Error(`the relays did not start: ${fs.readFileSync(f("relay.log"), "utf8").slice(-300)}`); }
+  g.child = spawn("qemu-system-x86_64", ["-name", `enclave-owner-${name}`, "-sandbox", SANDBOX, "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", String(spec.cpus), "-m", `${spec.memoryMiB}M`, "-nodefaults", "-display", "none", "-no-reboot",
+    "-kernel", f("kernel.boot"), "-initrd", f("initrd.boot"), "-append", cmdline, "-serial", `file:${f("console.log")}`,
+    "-device", "virtio-serial-pci", "-chardev", `socket,id=rep,path=${f("report.sock")}`, "-device", "virtserialport,chardev=rep,name=enclave.report", "-device", "virtio-rng-pci",
+    ...ownerQemuArgs(spec, { cid: g.cid, dir: d })],
+    { stdio: ["ignore", "inherit", "inherit"], uid, gid: KVM_GID, cwd: "/", env: { PATH: "/usr/bin:/bin" } });
+  g.child.on("exit", (code) => { log(`owner guest ${name} ended (${code}) after ${g.reports} report(s)`); g.server.close(); g.relay.kill("SIGTERM"); g.ended = Date.now(); guests.delete(gname); });
+  g.uid = uid;
+  guests.set(gname, g);
+  log(`owner guest ${name} started as user ${uid}, vsock CID ${g.cid}, sandboxed: launch ${g.launch.toString("hex")}`);
+  return { launch: g.launch.toString("hex"), cid: g.cid, deployment: `0x${"0".repeat(64)}` };
+}
+
+// the TPM side of an attach, for the owner's own check of this host (enclave run verifies the host before it trusts a
+// report signed by its key): tpm-evidence.sh in a directory of its own, so the agent's and the lease service's keys and
+// sessions are untouched. "log" also hands back the firmware's boot log.
+const TPM_CMDS = new Set(["keys", "activate", "quote", "log", "hostkey"]);
+function ownerTpm(cmd, args = []) {
+  if (!TPM_CMDS.has(cmd)) throw new Error("tpm: keys, activate, quote, log or hostkey");
+  if (!Array.isArray(args) || args.length > 2 || args.some((a) => typeof a !== "string" || !/^[0-9a-f]{0,8192}$/.test(a))) throw new Error("tpm: arguments are lowercase hex");
+  const out = execFileSync("/bin/sh", ["/usr/lib/enclave/tpm-evidence.sh", cmd, ...args], { timeout: 60000, maxBuffer: 16 << 20, env: { PATH: "/usr/bin:/bin", ENCLAVE_TPM_DIR: `${RUN}/owner-tpm` } }).toString();
+  const lines = Object.fromEntries(out.trim().split("\n").filter(Boolean).map((l) => { const i = l.indexOf(" "); return i < 0 ? [l, ""] : [l.slice(0, i), l.slice(i + 1)]; }));
+  return { lines, payload: cmd === "log" && lines.log ? fs.readFileSync(lines.log) : null };
+}
+
+// the owner port: the far end of the owner's system's virtio serial port "enclave.owner" (owner-guest.sh). One stream
+// at a time, requests answered in order. Uploads come in chunks of at most MAX_PAYLOAD, each with its offset.
+async function ownerOp(h, payload) {
+  switch (h.op) {
+    case "hello": return { hostKey: key ? key.publicKey.toString("hex") : null, owner: true };
+    case "put": {
+      checkName(h.name);
+      if (!FILES.includes(h.file) && h.file !== "spec.json") throw new Error(`put: ${FILES.join(", ")} or spec.json`);
+      const max = h.file === "spec.json" ? 64 << 10 : MAX_FILE[h.file];
+      if (!Number.isInteger(h.offset) || h.offset < 0 || h.offset + payload.length > max) throw new Error(`put ${h.file}: at most ${max} bytes`);
+      if (guests.has(`owner-${h.name}`)) throw new Error("that guest is running");
+      const d = `${OWNER}/${h.name}`;
+      if (h.offset === 0) { fs.mkdirSync(d, { recursive: true, mode: 0o700 }); fs.chownSync(d, 0, 0); fs.chmodSync(d, 0o700); }
+      const fd = fs.openSync(`${d}/${h.file}`, h.offset === 0 ? "w" : "r+", 0o600);
+      try { if (fs.fstatSync(fd).size !== h.offset) throw new Error(`put ${h.file}: the file has ${fs.fstatSync(fd).size} bytes, not ${h.offset}`); fs.writeSync(fd, payload, 0, payload.length, h.offset); }
+      finally { fs.closeSync(fd); }
+      return { size: h.offset + payload.length, sha256: h.last ? fileSha256(`${d}/${h.file}`).toString("hex") : undefined };
+    }
+    case "launch": return await ownerLaunch(h.name);
+    case "stop": { checkName(h.name); const g = guests.get(`owner-${h.name}`); if (g) g.child.kill("SIGTERM"); return { stopped: !!g }; }
+    case "list": return { guests: [...guests].filter(([, g]) => g.owner).map(([n, g]) => ({ name: n.slice(6), launch: g.launch.toString("hex"), cid: g.cid, reports: g.reports, ports: g.ports })) };
+    case "console": {
+      checkName(h.name);
+      const p = `${OWNER}/${h.name}/${h.file === "relay" ? "relay.log" : "console.log"}`, from = Number.isInteger(h.from) && h.from >= 0 ? h.from : 0;
+      if (!fs.existsSync(p)) return { size: 0, running: guests.has(`owner-${h.name}`), payload: Buffer.alloc(0) };
+      const size = fs.statSync(p).size, n = Math.max(0, Math.min(size - from, MAX_PAYLOAD - 1024)), b = Buffer.alloc(n);
+      if (n) { const fd = fs.openSync(p, "r"); try { fs.readSync(fd, b, 0, n, from); } finally { fs.closeSync(fd); } }
+      return { size, from, running: guests.has(`owner-${h.name}`), payload: b };
+    }
+    case "tpm": { const r = ownerTpm(h.cmd, h.args); return { lines: r.lines, payload: r.payload || undefined }; }
+    default: throw new Error("no such op");
+  }
+}
+function ownerPort() {
+  try { fs.unlinkSync(`${RUN}/owner.sock`); } catch {}
+  net.createServer((c) => {
+    const rd = new FrameReader(); let idle = null, chain = Promise.resolve();
+    c.on("data", (x) => {
+      clearTimeout(idle); idle = setTimeout(() => rd.idle(), IDLE_MS);
+      for (const { header, payload } of rd.push(x)) chain = chain.then(async () => {
+        let out, body = Buffer.alloc(0);
+        try { const r = await ownerOp(header, payload); if (r && Buffer.isBuffer(r.payload)) { body = r.payload; delete r.payload; } out = { ok: true, ...r }; }
+        catch (e) { out = { ok: false, error: String(e.message).slice(0, 500) }; }
+        out.id = header.id;
+        try { c.write(encodeFrame(out, body)); } catch {}
+      });
+    });
+    c.on("error", () => {});
+  }).listen(`${RUN}/owner.sock`, () => { fs.chmodSync(`${RUN}/owner.sock`, 0o600); log("owner port ready"); });
+}
+ownerPort();
+
 // ---- control: root's socket
 try { fs.unlinkSync(`${RUN}/hostd.sock`); } catch {}
 net.createServer((c) => {
@@ -124,4 +254,4 @@ net.createServer((c) => {
     c.end(JSON.stringify(out) + "\n"); });
   c.on("error", () => {});
 }).listen(`${RUN}/hostd.sock`, () => { fs.chmodSync(`${RUN}/hostd.sock`, 0o600); log("ready"); });
-process.on("SIGTERM", () => { for (const g of guests.values()) g.child.kill("SIGTERM"); setTimeout(() => process.exit(0), 1500); });
+process.on("SIGTERM", () => { for (const g of guests.values()) { g.child.kill("SIGTERM"); g.relay?.kill("SIGTERM"); } setTimeout(() => process.exit(0), 1500); });
