@@ -338,6 +338,30 @@ static int shield_local_bank_find(void) {
     closedir(d);
     return 0;
 }
+/* `enclave run --plain-gpu` with no Shield (docs/design/linux-shield-local-run.md, stage 1): /rt/plain-local (measured,
+ * local-run images only) names the host's plain engine copies the guest's runtime opens every session of the model on.
+ * Only the plain engine's own ENCLAVE_NN_PLAIN_* lines and the sessions' sizing are taken; the model stays preloaded
+ * here too (the switch wraps a preloaded graph). Unmasked: the host sees the tokens; the app runs here. */
+#define PL_ENV_MAX 12
+static char pl_env_buf[2048], *pl_env[PL_ENV_MAX];
+static int pl_env_n, plain_local;
+static void plain_local_read(void) {
+    int fd = open("/rt/plain-local", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, pl_env_buf, sizeof pl_env_buf - 1);
+    close(fd);
+    if (n <= 0) return;
+    pl_env_buf[n] = 0;
+    for (char *line = pl_env_buf; line && *line && pl_env_n < PL_ENV_MAX; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if ((strncmp(line, "ENCLAVE_NN_PLAIN_", 17) == 0 && strchr(line, '='))
+            || strncmp(line, "ENCLAVE_GGML_MAX_SESSIONS=", 26) == 0 || strncmp(line, "ENCLAVE_GGML_N_CTX=", 19) == 0
+            || strncmp(line, "ENCLAVE_GGML_PARK_SLOTS=", 24) == 0) pl_env[pl_env_n++] = line;
+        line = nl ? nl + 1 : NULL;
+    }
+    plain_local = 1;
+}
 #define SL_ENV_MAX 40
 static char sl_env_buf[8192], *sl_env[SL_ENV_MAX];
 static int sl_env_n;
@@ -1130,6 +1154,8 @@ static pid_t spawn(char *const argv[], char *extra, int fd3, int flags) {
                 envp[ei++] = "SHIELDED_SHM_RING=-1";
             }
         }
+        if (plain_local && !shield_local && !shield_on && drop)   /* sessions on the host's plain copies (plain_local_read) */
+            for (int q = 0; q < pl_env_n && ei < 90; q++) envp[ei++] = pl_env[q];
         if (drop) ei = enc_env(envp, ei);   /* the app only: the plane's URL, its token, the volume names */
         if (drop) ei = mv_env(envp, ei);    /* the app only: ENCLAVE_MODELS, preloads and the ggml CPU backend */
         envp[ei++] = extra; envp[ei] = NULL;
@@ -1308,6 +1334,8 @@ int main(void) {
         find_linux_host_port();
         if (linux_host_port[0]) printf("DOM Linux Shield host: reports from the host's port %s\n", linux_host_port);
     }
+    plain_local_read();
+    if (plain_local) printf("DOM plain engine (local run): %d measured settings; the model's sessions open on the host's copies\n", pl_env_n);
     lo_up();
     shield_profile();
     pid_t shield_pid = -1;

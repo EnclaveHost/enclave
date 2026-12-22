@@ -56,6 +56,13 @@ echo "app_guest $out: app_id $app_id, $(stat -c %s "$out") bytes, vcpus $vcpus"
 # The launch digest this guest will have. vCPU count is part of the identity, so predict and boot with the
 # same one. Because the bundle is in the image, two different apps give two DIFFERENT measurements - which is
 # the property M4a needs and M3a deliberately does not have (there the app is not in the measurement).
+if [ "${ENCLAVE_LAUNCH:-snp}" = linux-host ]; then
+  # a Linux Shield host's launch: the host hashes the kernel, initrd and command line it boots (relay/linuxhost-report.mjs);
+  # the caller computes the digest from exactly these
+  echo "linux-host kernel: $KERNEL"
+  echo "linux-host cmdline: $APPEND"
+  exit 0
+fi
 ~/.local/bin/sev-snp-measure --mode snp --vcpus "$vcpus" --vcpu-family 26 --vcpu-model 2 --vcpu-stepping 1 \
   --vmm-type QEMU --ovmf "$OVMF" --kernel "$KERNEL" --initrd "$out" --append "$APPEND" \
   | sed 's/^/predicted measurement: /'

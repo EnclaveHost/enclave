@@ -46,12 +46,15 @@ export const stateRoot = () => path.join(process.env.XDG_STATE_HOME || path.join
 const cacheRoot = () => path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'enclave', 'run');
 
 // Which backend can this machine run? Returns { backend } or { backend: null, why }.
-export function detectBackend({ platform = process.platform, readFile = fs.readFileSync, access = fs.accessSync } = {}) {
+export function detectBackend({ platform = process.platform, readFile = fs.readFileSync, access = fs.accessSync, exists = fs.existsSync } = {}) {
   if (platform === 'win32')
     return { backend: null, why: 'Windows runs one Hyper-V partition per app (windows/vbslike); `enclave run` does not drive it yet' };
   if (platform !== 'linux') return { backend: null, why: `no confidential guest backend on ${platform}` };
   let snp = '';
   try { snp = String(readFile('/sys/module/kvm_amd/parameters/sev_snp', 'utf8')).trim(); } catch { /* not an AMD KVM host */ }
+  // the owner's system on a Linux Shield host (docs/design/linux-shield-local-run.md): the host image's hostd starts the
+  // guest and reports for it under the key its TPM-attested boot made; this machine builds it and checks that report
+  if (snp !== 'Y' && snp !== '1' && exists('/dev/virtio-ports/enclave.owner')) return { backend: 'linux-host' };
   if (snp !== 'Y' && snp !== '1')
     return { backend: null, why: 'SEV-SNP is not enabled on this host (kvm_amd sev_snp), and a plain KVM guest would be unattested: Enclave has no plain tier' };
   try { access('/dev/sev', fs.constants.R_OK | fs.constants.W_OK); }
@@ -70,10 +73,10 @@ const must = (root, argv, what, opts) => {
   return r.stdout;
 };
 
-function needTools(root) {
+function needTools(root, backend = 'snp') {
   const missing = [];
-  for (const t of ['go', 'qemu-system-x86_64', 'systemd-run']) if (sh(root, ['sh', '-c', `command -v ${t}`]).status !== 0) missing.push(t);
-  if (!fs.existsSync(path.join(os.homedir(), '.local', 'bin', 'sev-snp-measure')) && sh(root, ['sh', '-c', 'command -v sev-snp-measure']).status !== 0)
+  for (const t of backend === 'linux-host' ? ['go', 'systemd-run', 'qemu-nbd'] : ['go', 'qemu-system-x86_64', 'systemd-run']) if (sh(root, ['sh', '-c', `command -v ${t}`]).status !== 0) missing.push(t);
+  if (backend === 'snp' && !fs.existsSync(path.join(os.homedir(), '.local', 'bin', 'sev-snp-measure')) && sh(root, ['sh', '-c', 'command -v sev-snp-measure']).status !== 0)
     missing.push('sev-snp-measure (pip install --user sev-snp-measure)');
   if (missing.length) throw new Error(`\`enclave run\` needs: ${missing.join(', ')}  (docs/network/cold-host.md lists a host's prerequisites)`);
   for (const f of ['isolation/m4/build-app-guest.sh', 'isolation/m2/run-domain.sh', 'isolation/m2/fwd', 'isolation/contract/cmd/bundle'])
@@ -317,6 +320,120 @@ async function volumeRow(root, vol, log) {
   return { row: { pin, manifest }, img, root: v.root, bytes: meta.bytes || st.size, MV };
 }
 
+// --plain-gpu: the model's plain engine copies on this machine's cards, every session of the model on them (no Shield).
+// plain = { gpu: "A,B,C;D,E,F" (';' = one copy per group, ',' = a copy split over those cards), runtime, dir, port,
+// sessions, memGb }. A runtime is an engine build (cli/engine-paths.mjs): backends/libggml-vulkan.so takes the cards as
+// Vulkan device indices (GGML_VK_VISIBLE_DEVICES, the order vulkaninfo lists them), backends/libggml-cuda.so as
+// CUDA_VISIBLE_DEVICES entries. The guest reaches copy i at 127.64.0.(10+i):7411 over its measured routes.
+export function plainOnly({ root, W, name, plain, volumes, log = () => {} }) {
+  const rt = path.resolve(plain.runtime || '');
+  if (!fs.existsSync(path.join(rt, 'wasmtime'))) throw new Error(`--plain-runtime ${rt}: no wasmtime (an engine build's directory)`);
+  const vulkan = fs.existsSync(path.join(rt, 'backends', 'libggml-vulkan.so')), cuda = fs.existsSync(path.join(rt, 'backends', 'libggml-cuda.so'));
+  if (!vulkan && !cuda) throw new Error(`--plain-runtime ${rt}: no backends/libggml-vulkan.so or backends/libggml-cuda.so`);
+  const envFile = path.join(rt, 'engine.env');
+  const rtEnv = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8').split('\n').map((l) => l.trim()).filter((l) => /^[A-Z_][A-Z0-9_]*=/.test(l)) : [];
+  const hasGguf = (d) => fs.existsSync(d) && fs.readdirSync(d).some((n) => n.endsWith('.gguf'));
+  const src = plain.dir ? path.resolve(plain.dir) : hasGguf(volumes[0].dir) ? volumes[0].dir : path.join(volumeStore(), '.src', volumes[0].name);
+  if (!hasGguf(src)) throw new Error(`--plain-dir: no .gguf in ${src} (the engine loads the model's files, not the volume image)`);
+  const mdir = path.join(W, 'plain-models'), link = path.join(mdir, volumes[0].name);
+  fs.rmSync(mdir, { recursive: true, force: true }); fs.mkdirSync(mdir); fs.symlinkSync(src, link);
+  fs.writeFileSync(path.join(W, 'plain-idle.wat'), PLAIN_IDLE_WAT);
+  const groups = String(plain.gpu).split(';').map((g) => g.trim()).filter(Boolean);
+  if (!groups.length || groups.some((g) => !/^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$/.test(g))) throw new Error('--plain-gpu takes cards: A,B,C for one copy split over them, ";" between copies');
+  if (vulkan && groups.some((g) => !/^\d+(,\d+)*$/.test(g))) throw new Error('--plain-gpu with a Vulkan runtime takes Vulkan device indices (0,1,2;3,4,5)');
+  const tcp = sh(root, ['ss', '-ltnH']).stdout || '';
+  const sessions = plain.sessions || 8, parks = 6, ctx = Math.max(16384, sessions * 4096);
+  const plains = groups.map((gpu, i) => {
+    const port = (plain.port || 9714) + i;
+    if (new RegExp(`:${port}\\b`).test(tcp)) throw new Error(`TCP port ${port} is already in use on this machine: choose another --plain-port`);
+    const unit = i ? `enclave-run-${name}-plain${i + 1}` : `enclave-run-${name}-plain`, plog = path.join(W, i ? `plain-engine-${i + 1}.log` : 'plain-engine.log');
+    const args = ['systemd-run', '--user', `--unit=${unit}`, '--collect', '-q', '-p', `MemoryMax=${plain.memGb || 32}G`, '-p', 'MemorySwapMax=0',
+      '-p', 'CPUWeight=1000', '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`,
+      ...(vulkan ? ['-E', `GGML_VK_VISIBLE_DEVICES=${gpu}`, '-E', `LD_LIBRARY_PATH=${rt}`] : ['-E', `CUDA_VISIBLE_DEVICES=${gpu}`, '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`]),
+      '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
+      '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', `ENCLAVE_GGML_PARK_SLOTS=${parks}`, '-E', 'ENCLAVE_GGML_POOLED=1',
+      '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none', '-E', `ENCLAVE_NN_SERVE=127.0.0.1:${port}`, ...rtEnv.flatMap((e) => ['-E', e]),
+      path.join(rt, 'wasmtime'), 'run', '-S', 'nn', '-S', `nn-graph=ggml::${link}`, path.join(W, 'plain-idle.wat')];
+    return { unit, args, log: plog, gpu, port, tier: 'primary' };
+  });
+  log(`plain engine copies of ${volumes[0].name}: ${groups.map((g) => `[${g}]`).join(' ')} (${vulkan ? 'Vulkan' : 'CUDA'}, unmasked: this machine sees the tokens)`);
+  const forwards = groups.map((g, i) => ({ name: i ? `enclave-plain-gpu${i + 1}` : 'enclave-plain-gpu', port: 7411, target: `127.0.0.1:${plains[i].port}` }));
+  // the switch file the guest's runtime checks before each session (wasmtime-nn-remote.patch): /rt/plain-local is
+  // always there, so every session opens on a copy
+  const envLines = [`ENCLAVE_NN_PLAIN_ADDR=${groups.map((g, i) => `127.64.0.${10 + i}:7411`).join(',')}`, `ENCLAVE_NN_PLAIN_SLOTS=${sessions}`,
+    `ENCLAVE_NN_PLAIN_MODELS=${volumes[0].name}`, 'ENCLAVE_NN_PLAIN_FILE=/rt/plain-local',
+    `ENCLAVE_GGML_MAX_SESSIONS=${sessions * groups.length}`, `ENCLAVE_GGML_N_CTX=${ctx}`, `ENCLAVE_GGML_PARK_SLOTS=${parks}`];
+  return { plains, forwards, envLines, gpu: plain.gpu };
+}
+
+// The launch on a Linux Shield host (docs/design/linux-shield-local-run.md): this machine is the owner's system, a guest
+// of the host image. The image already built here goes to hostd over the owner port with a spec of its ports and
+// volumes; hostd boots it and relays vsock between it and this machine. Here: the volumes' NBD exports, the route
+// forwarder (the guest's routes arrive from the host, CID 2) and the front forwarder (loopback TCP -> the host's relay).
+async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, routeArgs, plains, lhBoot, mem, vcpus, appId, measurement, input, volumes, cfg, hostImages, log }) {
+  const LH = await import('./linuxhost-local.mjs');
+  const busyV = sh(root, ['ss', '-lH', '--vsock']).stdout || '', busyT = sh(root, ['ss', '-ltnH']).stdout || '';
+  const free = (start, busy) => { let p = start; while (new RegExp(`:${p}\\b`).test(busy)) p++; return p; };
+  const vols = [], fwdRoutes = [...(routeArgs || [])];
+  let vport = free(19700, busyV), tport = free(10809, busyT);
+  for (const line of String(volLines || '').trim().split('\n').filter(Boolean)) {
+    const [serial, file] = line.split(' ');
+    vols.push({ serial, port: vport, tcp: tport, file, unit: `enclave-run-${name}-nbd${vols.length}` });
+    fwdRoutes.push('-route', `${vport}=127.0.0.1:${tport}`);
+    vport = free(vport + 1, busyV); tport = free(tport + 1, busyT);
+  }
+  const routes = []; for (let i = 0; i < (routeArgs || []).length; i += 2) routes.push(Number(routeArgs[i + 1].split('=')[0]));
+  const frontPort = free(20443, busyV);
+  const spec = { memoryMiB: mem, cpus: vcpus, frontPort, routes, volumes: vols.map((v) => ({ serial: v.serial, port: v.port })) };
+  const units = [];
+  const unit = (u, args, logFile) => { spawnSync('systemctl', ['--user', 'stop', u]); must(root, ['systemd-run', '--user', `--unit=${u}`, '--collect', '-q',
+    '-p', `StandardOutput=file:${logFile}`, '-p', `StandardError=file:${logFile}`, ...args], `starting ${u}`); units.push(u); };
+  // the owner's side first, so the guest finds its volumes and routes as it boots
+  for (const v of vols) unit(v.unit, ['qemu-nbd', '--read-only', '--persistent', '--shared=4', '--format=raw', '--bind=127.0.0.1', `--port=${v.tcp}`, v.file], path.join(W, `${v.unit}.log`));
+  const routeUnit = `enclave-run-${name}-routes`;
+  if (fwdRoutes.length) unit(routeUnit, [tools.forward, '-cid', String(LH.HOST_CID), ...fwdRoutes], path.join(W, 'routes.log'));
+  const fwdUnit = `enclave-run-${name}-fwd`, fwdLog = path.join(W, 'fwd.log');
+  fs.rmSync(fwdLog, { force: true });
+  unit(fwdUnit, [tools.fwd, '-cid', String(LH.HOST_CID), '-port', String(frontPort)], fwdLog);
+  const m = await waitFor(fwdLog, /FWD listening 127\.0\.0\.1:(\d+)/, 10000);
+  const port = await LH.OwnerPort.open();
+  const cleanup = async () => { try { await port.op({ op: 'stop', name }); } catch {} port.close(); for (const u of units) spawnSync('systemctl', ['--user', 'stop', u]); for (const p of plains) spawnSync('systemctl', ['--user', 'stop', p.unit]); };
+  try {
+    if (!m) throw new Error('the forwarder did not start');
+    const hello = await port.op({ op: 'hello' });
+    if (!hello.hostKey) throw new Error('this boot of the host has no host key: it signs no reports');
+    log(`uploading the guest to the host (${(lhBoot.initrd.length / 2 ** 20).toFixed(0)} MiB image)`);
+    await port.put(name, 'kernel', lhBoot.kernel, log);
+    await port.put(name, 'initrd', lhBoot.initrd, log);
+    await port.put(name, 'cmdline', Buffer.from(lhBoot.cmdline, 'utf8'), log);
+    await port.put(name, 'spec.json', Buffer.from(JSON.stringify(spec)), log);
+    log(`starting the guest on the Linux Shield host (${vcpus} vCPU, ${mem} MiB)`);
+    const l = await port.op({ op: 'launch', name }, undefined, { timeoutMs: 60000 });
+    if (l.launch !== measurement) throw new Error(`the host hashed launch ${l.launch.slice(0, 16)}…, not the ${measurement.slice(0, 16)}… built here`);
+    const meta = { name, backend: 'linux-host', tag, unit: fwdUnit, cid: l.cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString(),
+      volumes: volumes.map((v) => v.name), config: !!cfg, hostImages, frontPort, fwdUnit, routeUnit: fwdRoutes.length ? routeUnit : null, ownerUnits: units,
+      plain: plains.length ? { gpu: plains.map((p) => p.gpu).join(';') } : null, plainUnits: plains.map((p) => p.unit), port: Number(m[1]), origin: `https://127.0.0.1:${m[1]}` };
+    fs.writeFileSync(path.join(W, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
+    // the guest's console, as hostd has it, copied here as it grows (enclave local logs reads it)
+    const serial = path.join(W, `${tag}.serial`); let at = 0; fs.writeFileSync(serial, '');
+    const pull = async () => { const r = await port.request({ op: 'console', name, from: at }); if (r.payload.length) { fs.appendFileSync(serial, r.payload); at += r.payload.length; } return r.header; };
+    const t0 = Date.now(), limit = volumes.length ? 1800000 : 120000;
+    for (;;) {
+      const h = await pull(), text = fs.readFileSync(serial, 'latin1');
+      if (/DOM serving vsock=443/.test(text)) break;
+      if (!h.running) throw new Error(`the guest stopped:\n${text.trim().split('\n').slice(-15).join('\n')}`);
+      if (Date.now() - t0 > limit) throw new Error(`the guest did not come up in ${limit / 60000} min:\n${text.trim().split('\n').slice(-15).join('\n')}`);
+      await sleep(2000);
+    }
+    const short = /DOM model volume (\S+): [^\n]*mounted only/.exec(fs.readFileSync(serial, 'latin1'));
+    if (short) throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): give more --mem`);
+    for (const p of plains) if (!await waitFor(p.log, /wasi-nn: serving /, 900000, () => unitActive(p.unit)))
+      throw new Error(`the plain engine on ${p.gpu} did not come up:\n${(() => { try { return fs.readFileSync(p.log, 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })()}`);
+    port.close();
+    return meta;
+  } catch (e) { await cleanup(); throw e; }
+}
+
 // Start one app in its own guest. Returns its record once the guest is serving and the forwarder is up; nothing is
 // trusted yet (attach() does that).
 // ENCLAVE_PLAIN_EXTRA_ENV: ggml CUDA-graph settings for the plain (unmasked, host-side) engine copies, "A=1;B=2". Only the
@@ -372,11 +489,13 @@ export function plainExtraEnv(raw = process.env.ENCLAVE_PLAIN_EXTRA_ENV) {
   return out;
 }
 
-export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, shield = null, forwards = [], debugConsole = false, log = () => {} }) {
+export async function start({ root, input, name, mem = null, vcpus = 1, config = null, volumes = [], nnRuntime = null, shield = null, plain = null, hostImages = [], forwards = [], debugConsole = false, log = () => {} }) {
   if (!NAME_RE.test(name)) throw new Error('a name is 1-31 characters of a-z, 0-9 and "-", starting with a letter or digit');
   const be = detectBackend();
   if (!be.backend) throw new Error(`cannot run a confidential guest here: ${be.why}`);
-  needTools(root);
+  needTools(root, be.backend);
+  if (be.backend === 'linux-host' && shield) throw new Error('--shield on a Linux Shield host is stage 2 (docs/design/linux-shield-local-run.md): use --plain-gpu');
+  if (plain && shield) throw new Error('--plain-gpu runs the model on host cards with Shield off for good; --shield-plain-gpu is the switchable form: not both');
   const prior = readMeta(name);
   if (prior && unitActive(prior.unit)) throw new Error(`"${name}" is already running: enclave local stop ${name}`);
   const W = path.join(stateRoot(), name);
@@ -680,6 +799,18 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
     fs.rmSync(shieldRing(name), { force: true }); fs.writeFileSync(shieldRing(name), '', { mode: 0o600 }); fs.truncateSync(shieldRing(name), 64 << 20);
   }
+  // --plain-gpu (no Shield): every session of the model on plain engine copies on this machine's cards (unmasked: this
+  // machine sees the tokens; the app and its config run in the guest). Measured into the image as /rt/plain-local.
+  if (plain) {
+    if (volumes.length < 1) throw new Error('--plain-gpu serves a model: give its --volume first');
+    const pc = plainOnly({ root, W, name, plain, volumes, log });
+    plains.push(...pc.plains);
+    forwards = [...pc.forwards, ...forwards];
+    fs.writeFileSync(path.join(W, 'plain-local'), pc.envLines.join('\n') + '\n');
+    buildEnv.PLAIN_LOCAL_ENV_FILE = path.join(W, 'plain-local');
+    buildEnv.ISOLATION_LOCAL_RUN = '1';
+  }
+  if (be.backend === 'linux-host') buildEnv.ENCLAVE_LAUNCH = 'linux-host';
   // --forward NAME:PORT=HOST:PORT: a measured list of TCP destinations (m2/localbridge in the guest, local-forward here)
   let routeArgs = null;
   if (forwards.length) {
@@ -732,7 +863,14 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     fs.rmSync(bank, { force: true }); fs.writeFileSync(bank, ''); fs.truncateSync(bank, shield.bankGb * 2 ** 30);
     fs.writeFileSync(`${img}.shield-bank`, bank + '\n');
   }
-  const measurement = /^predicted measurement: ([0-9a-f]{96})$/m.exec(built)?.[1];
+  let measurement = /^predicted measurement: ([0-9a-f]{96})$/m.exec(built)?.[1], lhBoot = null;
+  if (be.backend === 'linux-host') {
+    const kernel = /^linux-host kernel: (.+)$/m.exec(built)?.[1], cmdline = /^linux-host cmdline: (.+)$/m.exec(built)?.[1];
+    if (!kernel || !cmdline) throw new Error(`the image build printed no Linux host launch:\n${built}`);
+    const LH = await import('./linuxhost-local.mjs');
+    lhBoot = { kernel: fs.readFileSync(kernel), initrd: fs.readFileSync(img), cmdline };
+    measurement = await LH.launchDigest(lhBoot.kernel, lhBoot.initrd, cmdline);
+  }
   if (!measurement) throw new Error(`the image build printed no measurement:\n${built}`);
   const tag = `er-${name}`;
   if (shieldArgs) {
@@ -757,6 +895,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     if (!await waitFor(plainRouter.log, /plain-router: listening/, 10000, () => unitActive(plainRouter.unit)))
       throw new Error(`the plain-copy router did not start:\n${(() => { try { return fs.readFileSync(plainRouter.log, 'utf8').trim(); } catch { return ''; } })()}`);
   }
+  if (be.backend === 'linux-host')
+    return await startOnLinuxHost({ root, W, name, tag, tools, img, volLines, routeArgs, forwards, plains, lhBoot, mem, vcpus, appId, measurement, input, volumes, cfg, hostImages, log });
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
   const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
   fs.writeFileSync(path.join(W, `${tag}.host`), host);
@@ -797,7 +937,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     }
   }
   if (plains.length) {
-    meta.plainUnit = plains[0].unit; meta.plainUnits = [...plains.map((p) => p.unit), ...(plainRouter ? [plainRouter.unit] : [])]; meta.plainGpu = shield.plain.gpu;
+    meta.plainUnit = plains[0].unit; meta.plainUnits = [...plains.map((p) => p.unit), ...(plainRouter ? [plainRouter.unit] : [])]; meta.plainGpu = shield?.plain?.gpu ?? plain?.gpu;
     if (plainRouter) meta.plainRouter = { unit: plainRouter.unit, args: plainRouter.args, log: plainRouter.log };
     // how to start each copy again: a copy on the Shield worker's card is stopped while Shield is on and started
     // again when it goes off (enclave local connect follows the switch, attach({ follow: true }))
@@ -962,6 +1102,7 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
   const meta = readMeta(name);
   if (!meta) throw new Error(`no local guest named "${name}": enclave local ps`);
   if (!unitActive(meta.unit)) throw new Error(`"${name}" is not running`);
+  if (meta.backend === 'linux-host') return attachOnLinuxHost({ meta, listen, log });
   const root = meta.repo, W = path.join(stateRoot(), name);
   const C = await import('./connect.mjs');
   // what a guest of this name must be: the measurement and AppID this machine built for it (meta.json, written by
@@ -1025,6 +1166,26 @@ export async function attach({ name, listen = { host: '127.0.0.1', port: 0 }, lo
   return { meta, connect: c, product: first.col.product, current: () => at };
 }
 
+// A Linux Shield host's guest: the host's own attach first, judged here for a fresh nonce (its TPM, the image the owner
+// pinned, PCR 15's host key), then every connection's report under that host key, for the launch built here.
+async function attachOnLinuxHost({ meta, listen, log }) {
+  const C = await import('./connect.mjs'), LH = await import('./linuxhost-local.mjs');
+  const port = await LH.OwnerPort.open();
+  let host;
+  try { host = await LH.verifyHost(port, { images: meta.hostImages, log }); } finally { port.close(); }
+  const linuxHost = await LH.linuxHostGuestVerifier({ hostKey: host.hostKey, launch: meta.measurement, appSha: meta.appId });
+  const verify = C.composeVerifier({ linuxHost });
+  const cards = String(meta.plain?.gpu || '').split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+  const describe = () => ({ expected: { measurement: meta.measurement, appId: meta.appId, source: 'built on this machine by enclave run' },
+    checks: ['the Linux Shield host\'s TPM attach for this proxy\'s nonce: EK chained to a pinned root, credential activated, boot quote replayed',
+      `the host booted the pinned image ${String(host.verdict.boot.image || '').slice(0, 16)}… and holds the host key on PCR 15`,
+      'the guest\'s report is signed by that host key, for the launch digest built here, with no deployment', 'the TLS key this proxy pins is the one the report binds'],
+    product: 'linux-host', deployment: null, hostExcluded: false,
+    gpu: { masked: [], plain: cards.map((c) => ({ vulkanDevice: c, role: 'plain engine: unmasked, the owner\'s system sees the tokens' })) } });
+  const c = await C.startConnect({ host: '127.0.0.1', port: meta.port, servername: '127.0.0.1', verify, listen, log, relocate: async () => null, describe, localFiles: {} });
+  return { meta, connect: c, product: 'linux-host', current: () => meta };
+}
+
 // The Shield off switch of a --shield guest (isolation/m2/front/localrun.go). on: true|false sets it, null only reads.
 // It goes over a fresh attested, key-pinned connection, like everything else said to the guest.
 export async function shieldSwitch({ name, on = null, log = () => {} }) {
@@ -1047,6 +1208,7 @@ function guestRam(name) { return `/dev/shm/enclave-${process.getuid?.() ?? 0}-${
 export function stop(name) {
   const meta = readMeta(name);
   if (!meta) throw new Error(`no local guest named "${name}"`);
+  if (meta.backend === 'linux-host') return stopOnLinuxHost(meta);
   if (meta.fwdUnit) spawnSync('systemctl', ['--user', 'stop', meta.fwdUnit]);
   if (meta.shieldUnit) spawnSync('systemctl', ['--user', 'stop', meta.shieldUnit]);
   for (const u of meta.plainUnits || [`enclave-run-${name}-plain`]) spawnSync('systemctl', ['--user', 'stop', u]);
@@ -1057,6 +1219,16 @@ export function stop(name) {
   fs.rmSync(guestRam(name), { force: true });
   fs.rmSync(shieldRing(name), { force: true });
   return { name, stopped: was };
+}
+
+// a Linux Shield host's guest: hostd stops it (owner port); this machine stops its own halves (exports, forwarders, copies)
+async function stopOnLinuxHost(meta) {
+  const LH = await import('./linuxhost-local.mjs');
+  let stopped = false;
+  try { const port = await LH.OwnerPort.open(); try { stopped = (await port.op({ op: 'stop', name: meta.name })).stopped; } finally { port.close(); } }
+  catch (e) { process.stderr.write(`could not ask the host to stop ${meta.name}: ${e.message}\n`); }
+  for (const u of [...(meta.ownerUnits || []), ...(meta.plainUnits || [])]) spawnSync('systemctl', ['--user', 'stop', u]);
+  return { name: meta.name, stopped };
 }
 
 export function list() {

@@ -5517,7 +5517,8 @@ async function cmdLocal(rest) {
   const f = flags(rest, { bool: ["--detach", "-d", "--keep", "--follow", "-f", "--shield", "--debug-console"], val: ["--name", "--mem", "--vcpus", "--repo", "--listen", "--config", "--volume", "--nn-runtime", "--volume-store",
       "--shield-backend", "--shield-calib", "--shield-worker", "--shield-gpu", "--shield-vram-gb", "--shield-port", "--shield-threads", "--shield-refill", "--shield-experts", "--shield-plain-gpu", "--shield-plain-draft", "--shield-plain-runtime", "--shield-plain-dir", "--shield-plain-port", "--shield-plain-mem-gb", "--shield-plain-overflow", "--shield-plain-overflow-runtime", "--shield-plain-overflow-dir",
       "--shield-plain-overflow-port", "--shield-plain-overflow-sessions", "--shield-plain-overflow-mem-gb", "--shield-plain-overflow-threads", "--shield-plain-overflow-cache-mib",
-      "--shield-sessions", "--shield-bank-gb", "--shield-bank-dir", "--forward"] });
+      "--shield-sessions", "--shield-bank-gb", "--shield-bank-dir", "--forward",
+      "--plain-gpu", "--plain-runtime", "--plain-dir", "--plain-port", "--plain-sessions", "--plain-mem-gb", "--host-image"] });
   if (rest.includes("--shield")) f.shield = true;
   const L = await import("./run-local.mjs");
   const log = (s) => stderr.write(s + "\n");
@@ -5528,6 +5529,8 @@ async function cmdLocal(rest) {
     + "                     [--shield-plain-overflow UUID[;UUID…]|auto (cards too small for the model: experts on CPU + NVMe, used once the copies above are full)\n"
     + "                      [--shield-plain-overflow-sessions N (2)] [--shield-plain-overflow-mem-gb N (16)] [--shield-plain-overflow-threads N (8)]\n"
     + "                      [--shield-plain-overflow-cache-mib N (card memory)] [--shield-plain-overflow-dir MODELDIR] [--shield-plain-overflow-runtime DIR] [--shield-plain-overflow-port N (9760)]]]]\n"
+    + "                   [--plain-gpu CARDS (no Shield: the model's sessions on plain copies; A,B,C splits one copy, ';' between copies) [--plain-runtime DIR] [--plain-dir MODELDIR] [--plain-port N] [--plain-sessions N]]\n"
+    + "                   [--host-image DIGEST[:KERNEL],… (a Linux Shield host: the image its attach must show)]\n"
     + "       enclave local ps | stop <name> | logs <name> [-f] | connect <name> [--listen …] | shield <name> [on|off]";
   const listen = () => {
     const lm = /^(?:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}):)?(\d{1,5})$/.exec(f.listen || "0");
@@ -5540,12 +5543,13 @@ async function cmdLocal(rest) {
     if (opt.json) jout({ name, url: a.connect.url, origin: a.meta.origin, backend: a.meta.backend, measurement: a.meta.measurement, appId: a.meta.appId, format: v.format || null });
     else kv([["name", name], ["guest", `${a.meta.backend.toUpperCase()}, ${a.meta.vcpus} vCPU, ${a.meta.mem} MiB, unit ${a.meta.unit}`],
       ["app id", a.meta.appId], ["measurement", a.meta.measurement],
-      ["verdict", `PASS: fresh AMD SEV-SNP report (${a.product}), expected measurement and AppID, key pinned; not bound to a deployment`],
+      ["verdict", a.meta.backend === "linux-host" ? "PASS: the Linux Shield host's attach (TPM, pinned image, host key) and its report for the launch built here, AppID, key pinned; host-attested, the host is not excluded"
+        : `PASS: fresh AMD SEV-SNP report (${a.product}), expected measurement and AppID, key pinned; not bound to a deployment`],
       ["local", a.connect.url]]);
     if (!opt.json) say(stopAfter ? "Ctrl-C stops the guest." : "Ctrl-C closes this connection; the guest keeps running.");
     await new Promise((resolve) => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); });
     a.connect.stop();
-    if (stopAfter) { L.stop(name); log(`stopped ${name}`); }
+    if (stopAfter) { await L.stop(name); log(`stopped ${name}`); }
     exit(0);
   };
   if (sub === "ps" || sub === "ls") {
@@ -5557,7 +5561,7 @@ async function cmdLocal(rest) {
   }
   if (sub === "stop") {
     if (!f._[0]) throw new Error(usage);
-    const r = L.stop(f._[0]);
+    const r = await L.stop(f._[0]);
     return opt.json ? jout(r) : say(r.stopped ? `stopped ${r.name}` : `${r.name} was not running`);
   }
   if (sub === "logs") {
@@ -5619,7 +5623,14 @@ async function cmdLocal(rest) {
             threads: num(f["shield-plain-overflow-threads"], 8, 1, 256, "--shield-plain-overflow-threads"),
             cacheMib: num(f["shield-plain-overflow-cache-mib"], 0, 0, 1048576, "--shield-plain-overflow-cache-mib") } : null } : null,
         bankGb: num(f["shield-bank-gb"], f["shield-experts"] ? 96 : 48, 0, 2048, "--shield-bank-gb"), bankDir: f["shield-bank-dir"] ? path.resolve(f["shield-bank-dir"]) : null };
-    })() : null, log });
+    })() : null,
+    // --plain-gpu (no Shield): the model's sessions on plain engine copies on this machine's cards; on a Linux Shield
+    // host, --host-image pins the host image digest(s) its attach must show (ENCLAVE_LINUX_HOST_IMAGES, space-separated)
+    plain: f["plain-gpu"] ? { gpu: f["plain-gpu"], runtime: f["plain-runtime"] || ["nnrt-vulkan", "nnrt-gpu-volta", "nnrt-gpu"].map((d) => path.join(path.dirname(nnDefault), d)).find((d) => fs.existsSync(path.join(d, "wasmtime"))),
+      dir: f["plain-dir"] || null, port: num(f["plain-port"], 9714, 1024, 65535, "--plain-port"), sessions: num(f["plain-sessions"], 8, 1, 256, "--plain-sessions"),
+      memGb: num(f["plain-mem-gb"], 32, 2, 1024, "--plain-mem-gb") } : null,
+    hostImages: [...String(f["host-image"] || "").split(","), ...String(env.ENCLAVE_LINUX_HOST_IMAGES || "").split(/\s+/)].map((x) => x.trim().toLowerCase()).filter(Boolean),
+    log });
   if (f.detach || f.d) {
     if (opt.json) return jout(meta);
     kv([["name", meta.name], ["guest", `${meta.backend.toUpperCase()}, unit ${meta.unit}`], ["app id", meta.appId], ["measurement", meta.measurement], ["origin", `${meta.origin}  (unverified until connected)`]]);

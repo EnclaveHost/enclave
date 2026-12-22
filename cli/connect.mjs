@@ -462,8 +462,11 @@ export function shieldVerifier({ apiBase = 'https://api.enclave.host', name, dep
 }
 
 // One verifier per evidence format; a format nobody asked to accept is refused with what would accept it.
-export function composeVerifier({ snp = null, shield = null }) {
+export function composeVerifier({ snp = null, shield = null, linuxHost = null }) {
   return async (doc, spki, nonce) => {
+    // a Linux Shield host's guest (cli/linuxhost-local.mjs): host-attested, the host is not excluded
+    if (doc?.format === 'linux-host-guest-domain-v1') return linuxHost ? linuxHost(doc, spki, nonce)
+      : { ok: false, format: doc.format, reason: 'this is a Linux Shield host\'s guest: judged only against that host\'s verified attach (enclave local connect on its owner\'s system)' };
     if (doc?.format === SHIELD_FORMAT || doc?.format === SHIELD_VM_FORMAT) return shield ? shield(doc, spki, nonce)
       : { ok: false, format: doc.format, reason: 'this is an Enclave Shield (Hyper-V) guest: host-attested, the host is not excluded; pass --shield to accept that' };
     return snp ? snp(doc, spki, nonce) : { ok: false, format: doc?.format, reason: 'an SEV-SNP guest needs its expected launch measurement (--expect)' };

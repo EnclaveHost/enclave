@@ -72,6 +72,17 @@ if [ -n "${LOCAL_ROUTES_FILE:-}" ]; then
   (cd "$m2" && GOFLAGS= CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$t/localbridge" ./localbridge)
   echo "app-image-template.sh: $(wc -l < "$LOCAL_ROUTES_FILE") local route(s) and their broker added: not a production image" >&2
 fi
+# `enclave run --plain-gpu` with no Shield (local-run images only, docs/design/linux-shield-local-run.md): the lines
+# init reads from /rt/plain-local, naming the host's plain engine copies the model's sessions open on. Measured.
+if [ -n "${PLAIN_LOCAL_ENV_FILE:-}" ]; then
+  [ "${ISOLATION_LOCAL_RUN:-}" = 1 ] || { echo "app-image-template.sh: plain engine copies are for local-run images only" >&2; exit 2; }
+  [ -z "${SHIELD_LOCAL_BACKEND:-}" ] || { echo "app-image-template.sh: --plain-gpu without Shield, or --shield-plain-gpu with it, not both" >&2; exit 2; }
+  [ -f "$t/rt/nn-ggml.enabled" ] || { echo "app-image-template.sh: plain engine copies need the model runtime (NN_RUNTIME_DIR)" >&2; exit 2; }
+  [ -r "$PLAIN_LOCAL_ENV_FILE" ] && [ "$(wc -c < "$PLAIN_LOCAL_ENV_FILE")" -le 2000 ] || { echo "app-image-template.sh: PLAIN_LOCAL_ENV_FILE unreadable or over 2000 bytes" >&2; exit 2; }
+  grep -q '^ENCLAVE_NN_PLAIN_ADDR=' "$PLAIN_LOCAL_ENV_FILE" || { echo "app-image-template.sh: PLAIN_LOCAL_ENV_FILE names no ENCLAVE_NN_PLAIN_ADDR" >&2; exit 2; }
+  cp "$PLAIN_LOCAL_ENV_FILE" "$t/rt/plain-local"
+  echo "app-image-template.sh: plain engine copies for the model's sessions: not a production image" >&2
+fi
 # `enclave run --shield` (local-run images only): the Shield backend, the model's calibration and a one-route broker.
 # SHIELD_LOCAL_BACKEND = libggml-shielded.so, SHIELD_LOCAL_CALIB = <volume>.calib, SHIELD_LOCAL_SPEC = the line init
 # reads from /rt/shield-local ("port reserveBytes vramBytes calibName threads refillThreads"). All of it is measured.
@@ -105,7 +116,7 @@ if [ "${ISOLATION_DIRECT_BOOTSTRAP:-}" = 1 ]; then printf '1\n' > "$t/rt/direct-
 if [ "${ISOLATION_BOOTSTRAP_PORT_LAB:-}" = 1 ]; then printf '19443 19445 19446\n' > "$t/rt/bootstrap-lab-ports"; fi
 # The guest kernel's module tree is named after the GUEST kernel, not the host's: see ../m1/domain.env.
 . "$here/../m1/domain.env"
-M=/lib/modules/$GUEST_KREL/kernel
+M=${GUEST_MODULES:-/lib/modules/$GUEST_KREL}/kernel
 cp "$M/net/vmw_vsock/vsock.ko.zst" "$M/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.zst" \
    "$M/net/vmw_vsock/vmw_vsock_virtio_transport.ko.zst" \
    "$M/drivers/virt/coco/guest/tsm_report.ko.zst" "$M/drivers/virt/coco/sev-guest/sev-guest.ko.zst" "$t/"
