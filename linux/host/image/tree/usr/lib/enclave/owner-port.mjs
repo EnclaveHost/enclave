@@ -14,7 +14,7 @@ export const MAGIC = Buffer.from("ENO1"), IDLE_MS = 2000;
 export const MAX_HEADER = 64 * 1024, MAX_PAYLOAD = 4 * 1024 * 1024;
 export const OWNER_CID = 3;                      // the owner's system's vsock CID (owner-guest.sh)
 export const FILES = ["kernel", "initrd", "cmdline"];
-export const MAX_FILE = { kernel: 64 << 20, initrd: 4096 << 20, cmdline: 4096 };
+export const MAX_FILE = { kernel: 64 * 2 ** 20, initrd: 4096 * 2 ** 20, cmdline: 4096 };   // (not <<: 4096 << 20 is 0 in 32 bits)
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/, SERIAL = /^mv[0-9a-f]{18}$/;
 
 export function encodeFrame(header, payload = Buffer.alloc(0)) {
@@ -85,10 +85,10 @@ export const checkName = (name) => { if (!NAME.test(name || "")) throw new Error
 
 // the relays one owner launch needs (cmd/vsockrelay): the owner's system to the guest's front, the guest's routes to
 // the owner's system, and each volume's NBD socket (opened by the guest's QEMU) to the owner's export
-export function relayArgs(spec, { cid, dir }) {
-  const a = ["-relay", `vsock:${spec.frontPort}@${OWNER_CID}=vsock:${cid}:443`];
-  for (const p of spec.routes) a.push("-relay", `vsock:${p}@${cid}=vsock:${OWNER_CID}:${p}`);
-  for (const v of spec.volumes) a.push("-relay", `unix:${dir}/${v.serial}.nbd=vsock:${OWNER_CID}:${v.port}`);
+export function relayArgs(spec, { cid, dir, ownerCid = OWNER_CID }) {
+  const a = ["-relay", `vsock:${spec.frontPort}@${ownerCid}=vsock:${cid}:443`];
+  for (const p of spec.routes) a.push("-relay", `vsock:${p}@${cid}=vsock:${ownerCid}:${p}`);
+  for (const v of spec.volumes) a.push("-relay", `unix:${dir}/${v.serial}.nbd=vsock:${ownerCid}:${v.port}`);
   return a;
 }
 

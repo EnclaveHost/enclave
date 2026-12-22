@@ -47,8 +47,15 @@ func vsockPort(s string, min uint64) (uint32, error) {
 	return uint32(p), nil
 }
 
+// loopback (-loopback): CID 1, this machine itself, may be a peer or a destination. Only hostd's rehearsal on a
+// workstation uses it (test/linuxhost-owner-rehearsal.mjs), where the owner's side runs on the same machine.
+var loopback bool
+
 func cid(s string) (uint32, error) {
 	c, err := strconv.ParseUint(s, 10, 32)
+	if loopback && err == nil && c == 1 {
+		return 1, nil
+	}
 	if err != nil || c < 3 || c > 0xfffffffe {
 		return 0, fmt.Errorf("CID %q: a guest's (3 and up)", s)
 	}
@@ -151,6 +158,7 @@ func serve(r relay, ln net.Listener, logf func(string, ...any)) {
 func main() {
 	var rs relays
 	flag.Var(&rs, "relay", "vsock:PORT@CID=vsock:CID:PORT or unix:PATH=vsock:CID:PORT (repeatable)")
+	flag.BoolVar(&loopback, "loopback", false, "a rehearsal on one machine: CID 1 (this machine) may be a peer or a destination")
 	flag.Parse()
 	if len(rs) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: vsockrelay -relay LISTEN=vsock:CID:PORT [-relay ...]")

@@ -26,11 +26,12 @@ func (r *routes) String() string     { return strings.Join(*r, ",") }
 func (r *routes) Set(v string) error { *r = append(*r, v); return nil }
 
 func main() {
-	cid := flag.Uint("cid", 0, "the one guest (vsock CID) whose connections are accepted")
+	cid := flag.Uint("cid", 0, "the one peer (vsock CID) whose connections are accepted: the guest's, or the host's (2) on a "+
+		"Linux Shield host, which relays its guests' routes (docs/design/linux-shield-local-run.md)")
 	var rs routes
 	flag.Var(&rs, "route", "vsockPort=host:port (repeatable)")
 	flag.Parse()
-	if *cid < 3 || len(rs) == 0 {
+	if *cid < 1 || *cid > 0xfffffffe || len(rs) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: local-forward -cid N -route vsockPort=host:port [-route ...]")
 		os.Exit(2)
 	}
