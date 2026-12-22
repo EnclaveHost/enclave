@@ -256,14 +256,15 @@ static std::vector<char> read_file(const std::string &p) {
     FILE *f = fopen(p.c_str(), "rb"); if (!f) { fprintf(stderr, "[shielded-worker] vulkan: cannot open %s\n", p.c_str()); exit(75); }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); std::vector<char> v(n); if (fread(v.data(), 1, n, f) != (size_t)n) exit(75); fclose(f); return v;
 }
-static VkPipeline make_pipeline(const std::string &spv, VkPipelineLayout layout, bool subgroup32) {
+static uint32_t g_wave = 32;   /* the subgroup size the GEMM runs at: 32, or 64 where a device has no 32 (field_gemm.comp WAVE64) */
+static VkPipeline make_pipeline(const std::string &spv, VkPipelineLayout layout, bool fixed_subgroup) {
     std::vector<char> code = read_file(spv);
     VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; smi.codeSize = code.size(); smi.pCode = (const uint32_t *)code.data();
     VkShaderModule mod; if (vkCreateShaderModule(D.dev, &smi, nullptr, &mod) != VK_SUCCESS) fatal("shader module");
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO}; rs.requiredSubgroupSize = 32;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO}; rs.requiredSubgroupSize = g_wave;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = mod; ci.stage.pName = "main";
-    if (subgroup32) { ci.stage.pNext = &rs; ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT; }
+    if (fixed_subgroup) { ci.stage.pNext = &rs; ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT; }
     ci.layout = layout;
     VkPipeline p; if (vkCreateComputePipelines(D.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS) fatal("compute pipeline");
     vkDestroyShaderModule(D.dev, mod, nullptr); return p;
@@ -294,7 +295,9 @@ void vk_init(const char *argv0) {
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; p2.pNext = &ssp; vkGetPhysicalDeviceProperties2(D.phys, &p2);
     D.name = p2.properties.deviceName;
     if (p2.properties.apiVersion < VK_API_VERSION_1_3) fatal("Vulkan 1.3 required");
-    if (ssp.minSubgroupSize > 32 || ssp.maxSubgroupSize < 32) fatal("device cannot run subgroup size 32");
+    if (ssp.minSubgroupSize <= 32 && ssp.maxSubgroupSize >= 32) g_wave = 32;
+    else if (ssp.minSubgroupSize <= 64 && ssp.maxSubgroupSize >= 64) g_wave = 64;   /* e.g. Vega under RADV: 64 only */
+    else fatal("device runs neither subgroup size 32 nor 64");
     /* SM / CU count where a vendor extension says; the planner's threshold. */
     uint32_t next = 0; vkEnumerateDeviceExtensionProperties(D.phys, nullptr, &next, nullptr); std::vector<VkExtensionProperties> ext(next); vkEnumerateDeviceExtensionProperties(D.phys, nullptr, &next, ext.data());
     bool has_nv_sm = false, has_amd_core = false;
@@ -369,7 +372,7 @@ void vk_init(const char *argv0) {
     VkPushConstantRange pr2{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PCpack)}; li.pPushConstantRanges = &pr2;
     if (vkCreatePipelineLayout(D.dev, &li, nullptr, &g_layout_pack) != VK_SUCCESS) fatal("layout");
     for (int mr = 1; mr <= 8; mr++) for (int g = 1; g <= 8; g <<= 1)
-        g_gemm[mr][g] = make_pipeline(g_shader_dir + "/field_gemm_mr" + std::to_string(mr) + "_g" + std::to_string(g) + ".spv", g_layout, true);
+        g_gemm[mr][g] = make_pipeline(g_shader_dir + (g_wave == 64 ? "/field_gemm_w64_mr" : "/field_gemm_mr") + std::to_string(mr) + "_g" + std::to_string(g) + ".spv", g_layout, true);
     g_pack = make_pipeline(g_shader_dir + "/pack24.spv", g_layout_pack, false);
     VkPushConstantRange pr3{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PCchain)}; li.pPushConstantRanges = &pr3;
     if (vkCreatePipelineLayout(D.dev, &li, nullptr, &g_layout_chain) != VK_SUCCESS) fatal("layout");

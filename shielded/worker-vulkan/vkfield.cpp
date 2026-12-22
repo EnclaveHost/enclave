@@ -95,6 +95,7 @@ struct Dev {
     std::string name; uint32_t subgroup_min, subgroup_max; bool dot_accel;
     std::string prio_name = "default"; std::string prio_offered;
 } D;
+static uint32_t g_wave = 32;   /* the subgroup size the GEMM runs at: 32, or 64 where a device has no 32 */
 /* ---- queue global priority (VK_KHR_global_priority, else VK_EXT_global_priority [+ _query]) ---- */
 static const char *prio_str(VkQueueGlobalPriority p) { return p == VK_QUEUE_GLOBAL_PRIORITY_LOW ? "low" : p == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM ? "medium" : p == VK_QUEUE_GLOBAL_PRIORITY_HIGH ? "high" : p == VK_QUEUE_GLOBAL_PRIORITY_REALTIME ? "realtime" : "?"; }
 static VkQueueGlobalPriority prio_parse(const char *s) {
@@ -129,7 +130,9 @@ static void init_device(int want, VkQueueGlobalPriority prio, bool gfx_queue) {
     if (!f12.bufferDeviceAddress || !f12.storageBuffer8BitAccess || !f2.features.shaderInt64 || !f12.shaderInt8 ||
         !f13.shaderIntegerDotProduct || !f13.subgroupSizeControl || !f13.computeFullSubgroups)
         die("device lacks a required feature (bufferDeviceAddress, 8-bit storage, int64/int8, integer dot product, subgroup size control)", 75);
-    if (D.subgroup_min > 32 || D.subgroup_max < 32) die("device cannot run subgroup size 32", 75);
+    if (D.subgroup_min <= 32 && D.subgroup_max >= 32) g_wave = 32;
+    else if (D.subgroup_min <= 64 && D.subgroup_max >= 64) g_wave = 64;   /* e.g. Vega under RADV: 64 only (field_gemm.comp WAVE64) */
+    else die("device runs neither subgroup size 32 nor 64", 75);
     uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(D.phys, &nq, nullptr);
     std::vector<VkQueueFamilyProperties> qp(nq); vkGetPhysicalDeviceQueueFamilyProperties(D.phys, &nq, qp.data());
     D.qf = UINT32_MAX;
@@ -231,14 +234,14 @@ static std::vector<char> read_file(const std::string &p) {
     FILE *f = fopen(p.c_str(), "rb"); if (!f) { fprintf(stderr, "vkfield: cannot open %s\n", p.c_str()); exit(1); }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); std::vector<char> v(n); if (fread(v.data(), 1, n, f) != (size_t)n) exit(1); fclose(f); return v;
 }
-static VkPipeline make_pipeline(const std::string &spv, VkPipelineLayout layout, bool subgroup32) {
+static VkPipeline make_pipeline(const std::string &spv, VkPipelineLayout layout, bool fixed_subgroup) {
     std::vector<char> code = read_file(spv);
     VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; smi.codeSize = code.size(); smi.pCode = (const uint32_t *)code.data();
     VkShaderModule mod; ck(vkCreateShaderModule(D.dev, &smi, nullptr, &mod), spv.c_str());
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO}; rs.requiredSubgroupSize = 32;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO}; rs.requiredSubgroupSize = g_wave;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = mod; ci.stage.pName = "main";
-    if (subgroup32) { ci.stage.pNext = &rs; ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT; }
+    if (fixed_subgroup) { ci.stage.pNext = &rs; ci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT; }
     ci.layout = layout;
     VkPipeline p; ck(vkCreateComputePipelines(D.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p), spv.c_str());
     vkDestroyShaderModule(D.dev, mod, nullptr);
@@ -252,7 +255,7 @@ static void init_pipelines() {
     ck(vkCreatePipelineLayout(D.dev, &li, nullptr, &g_layout_pack), "layout");
     const auto t0 = std::chrono::steady_clock::now();
     for (int mr = 1; mr <= 8; mr++) for (int g = 1; g <= 8; g <<= 1)
-        g_gemm[mr][g] = make_pipeline(g_shader_dir + "/field_gemm_mr" + std::to_string(mr) + "_g" + std::to_string(g) + ".spv", g_layout, true);
+        g_gemm[mr][g] = make_pipeline(g_shader_dir + (g_wave == 64 ? "/field_gemm_w64_mr" : "/field_gemm_mr") + std::to_string(mr) + "_g" + std::to_string(g) + ".spv", g_layout, true);
     g_pack = make_pipeline(g_shader_dir + "/pack24.spv", g_layout_pack, false);
     printf("[vkfield] 33 pipelines built in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
@@ -502,8 +505,8 @@ int main(int argc, char **argv) {
         for (auto &x : held) { vkDestroyBuffer(D.dev, x.b, nullptr); vkFreeMemory(D.dev, x.m, nullptr); }
         return 0;
     }
-    printf("[vkfield] %s: subgroup %u..%u (using 32), packed int8 dot accelerated: %s, plan threshold %d blocks; queue family %u%s at global priority %s (family offers %s)\n",
-           D.name.c_str(), D.subgroup_min, D.subgroup_max, D.dot_accel ? "yes" : "NO", g_cus, D.qf, gfx ? " (graphics)" : "", D.prio_name.c_str(), D.prio_offered.c_str());
+    printf("[vkfield] %s: subgroup %u..%u (using %u), packed int8 dot accelerated: %s, plan threshold %d blocks; queue family %u%s at global priority %s (family offers %s)\n",
+           D.name.c_str(), D.subgroup_min, D.subgroup_max, g_wave, D.dot_accel ? "yes" : "NO", g_cus, D.qf, gfx ? " (graphics)" : "", D.prio_name.c_str(), D.prio_offered.c_str());
     init_pipelines();
     if (st && !selftest()) return 1;
     if (flood_s > 0) { flood(flood_s); vkDeviceWaitIdle(D.dev); return 0; }

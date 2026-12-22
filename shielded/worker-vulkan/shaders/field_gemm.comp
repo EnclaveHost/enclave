@@ -137,7 +137,16 @@ shared uint8_t pk[3 * 8 * 32];
 #endif
 
 void main() {
+#ifdef WAVE64
+    /* A device whose subgroups are 64 wide (AMD GCN/Vega under RADV has no 32): each subgroup carries two of the 8
+     * 32-lane warps the arithmetic is laid out for, one per half. Every shuffle below exchanges with lane ^ O for
+     * O <= 16, so it stays inside its half, and the loop above the reductions holds no subgroup operation, so the
+     * halves' different trip counts reconverge before any shuffle. Built as field_gemm_w64_*.spv. */
+    const int sid = int(gl_SubgroupInvocationID);
+    const int warp = 2 * int(gl_SubgroupID) + (sid >> 5), lane = sid & 31;
+#else
     const int warp = int(gl_SubgroupID), lane = int(gl_SubgroupInvocationID);
+#endif
     const int rg = warp / KS, ks = warp - rg * KS;
     const int blk = int(gl_WorkGroupID.x);
 

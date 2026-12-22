@@ -3,10 +3,14 @@
 VULKAN_INCLUDE ?= $(HOME)/.cache/Vulkan-Headers/include
 FIELD_DIR := ../../wasm/ggml-shielded
 CXX := clang++
-SHADERS := shaders/pack24.spv shaders/chain_reduce.spv $(foreach mr,1 2 3 4 5 6 7 8,$(foreach g,1 2 4 8,shaders/field_gemm_mr$(mr)_g$(g).spv))
+SHADERS := shaders/pack24.spv shaders/chain_reduce.spv $(foreach mr,1 2 3 4 5 6 7 8,$(foreach g,1 2 4 8,shaders/field_gemm_mr$(mr)_g$(g).spv shaders/field_gemm_w64_mr$(mr)_g$(g).spv))
 
 all: vkfield $(SHADERS)
 
+# the same GEMM for devices whose subgroups are 64 wide (two 32-lane warps per subgroup; field_gemm.comp WAVE64)
+shaders/field_gemm_w64_mr%.spv: shaders/field_gemm.comp
+	glslc --target-env=vulkan1.3 -O -DWAVE64 -DMR=$(word 1,$(subst _g, ,$*)) -DG=$(word 2,$(subst _g, ,$*)) -o $@ $<
+	spirv-val --target-env vulkan1.3 $@
 shaders/field_gemm_mr%.spv: shaders/field_gemm.comp
 	glslc --target-env=vulkan1.3 -O -DMR=$(word 1,$(subst _g, ,$*)) -DG=$(word 2,$(subst _g, ,$*)) -o $@ $<
 	spirv-val --target-env vulkan1.3 $@
