@@ -36,7 +36,9 @@ compose)
     [ -x "$src/wasmtime" ] && [ -r "$src/ld-linux-x86-64.so.2" ] && [ -r "$src/backends/libggml-cpu.so" ] || {
       echo "runtime-set.sh: NN_RUNTIME_DIR=$src holds no wasmtime, loader and backends/libggml-cpu.so" >&2; exit 2; }
     cp -L "$src/wasmtime" "$rt/wasmtime"
-    LD_LIBRARY_PATH="$src" ldd "$src/wasmtime" | awk '/=>/ {print $3}' | while read -r lib; do cp -L "$lib" "$rt/"; done
+    # resolved by the runtime's own loader, not the build machine's ldd: ldd is a shell script, and with a directory that
+    # holds its own libc on LD_LIBRARY_PATH the shell itself loads that libc (a build on another distribution failed so)
+    "$src/ld-linux-x86-64.so.2" --library-path "$src" --list "$src/wasmtime" | awk '/=>/ {print $3}' | while read -r lib; do cp -L "$lib" "$rt/"; done
     cp -L "$src/ld-linux-x86-64.so.2" "$rt/"
     mkdir "$rt/backends"
     cp -L "$src/backends/libggml-cpu.so" "$rt/backends/"
