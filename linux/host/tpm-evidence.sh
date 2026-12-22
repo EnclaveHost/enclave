@@ -31,6 +31,14 @@ case "$1" in
   activate)
     keys
     { printf '\272\334\300\336\000\000\000\001'; be16 $((${#2} / 2)); unhex "$2"; be16 $((${#3} / 2)); unhex "$3"; } > cred.in
+    # The policy session is a saved context the TPM keeps after this process ends, so it is flushed on every way out.
+    # Under set -e it was left behind whenever policysecret or activatecredential failed (each try fails while the TPM
+    # is in dictionary-attack lockout), and a host retrying every 30 s filled the TPM's session slots (0x905, out of
+    # session handles) until no attach could start a session at all, lockout over or not. A session an earlier run
+    # left in this directory is flushed before a new one starts.
+    [ -s s.ctx ] && { tpm2_flushcontext s.ctx >/dev/null 2>&1 || true; }
+    rm -f s.ctx
+    trap '[ -s s.ctx ] && tpm2_flushcontext s.ctx >/dev/null 2>&1; rm -f s.ctx cred.in cred.out' EXIT
     tpm2_startauthsession --policy-session -S s.ctx >/dev/null
     tpm2_policysecret -S s.ctx -c e >/dev/null
     tpm2_activatecredential -c ak.ctx -C ek.ctx -i cred.in -o cred.out -P session:s.ctx >/dev/null
