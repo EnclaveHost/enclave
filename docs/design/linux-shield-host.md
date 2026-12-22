@@ -567,6 +567,34 @@ price; the site's control that writes `linux-host-vm` for a buyer who chose this
 version in the catalog that lists a Linux host launch; and stage 4's independent review, including the test that
 the owner's guest cannot read a tenant guest. No GPU is offered: the cards are passed to the owner's guest.
 
+## The host's compute figure, in source (2026-12-07)
+
+The opened NucBox's row read "— gflops": `host-capacity.mjs` stated no compute figure because nothing measured one.
+The lease service now measures one at start (`leased.mjs` `measureHostCompute`), before it offers anything: the
+fleet's `flops-probe` (`metal/compute-measure.mjs`, the probe pinned by its digest) under wasmtime, one copy for every
+vCPU the host offers (slots x cpus) at once, or one per CPU of the machine when the offer is larger. The capacity
+record carries the result and `/availability` states `nodeGflops`, `cpuGflopsFree` (the unleased slots' share) and
+`computeMeasure`, the fields the host list already reads. A measurement that cannot run leaves the row as it was: no
+figure, never the 62.5-per-vCPU convention.
+
+What the figure is and is not: it is measured on the host, beside whatever the owner's guest and the apps are doing
+at that moment, and not inside a tenant guest; it is taken once a boot. The default price still uses the convention,
+on purpose: a re-price is the operator's own transaction, and a figure that moves with each boot must not move it.
+
+The image gains two files, so it is another image with another digest: the official wasmtime v51.0.0 for x86_64
+Linux, pinned by digest in `prebuild.sh`, as `/usr/bin/wasmtime`, and `flops-probe.wasm` beside the lease service.
+
+Checked before release: the unit tests; the bundled lease service (`image/bundle.mjs`) measuring on a development
+machine; and a lab build of the image (`ff712356…`) booted in the VM rehearsal on the NucBox, where the lease service
+logged "compute measured: 157.5 GFLOPS for 4 copies, 39.4 each" under the image's own wasmtime.
+
+**Live, 2026-12-08 05:33Z.** Image `2d58bec10320b815d7b8344931d169631ea867f121fce2d53e85c7432f7c3f76` (kernel
+`8d00b60b…`, unchanged) is signed under the authority, on the live relay's list and installed on the NucBox, with
+65c38fbe kept as the previous image. After the restart the row says `nodeGflops: 364.6`, `cpuGflopsFree: 364.6` and
+`computeMeasure: {source: "measured", gflops: 364.6, perVcpu: 30.4, copies: 12}`, and https://enclave.host/host reads
+"$0.04/hr for 48 GB / 365 gflops of CPU" with no site release. The record is `ops/linuxhost-gflops-image-20261207/`.
+Not looked at: the second measurement ten minutes after start, and the figure with the owner's system busy.
+
 ## Stages
 
 1. **Attach evidence and verifier.** Done as lab code (above).
