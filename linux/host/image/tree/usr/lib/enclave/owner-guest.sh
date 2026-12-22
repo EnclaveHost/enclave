@@ -120,8 +120,17 @@ start() {
     -nodefaults -display none -vga none -serial "file:$R/console.log" -qmp "unix:$R/qmp,server,nowait" -rtc base=utc \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive "if=pflash,format=raw,file=$R/vars.fd" \
     -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=262144 -device virtio-rng-pci
-  i=0; while read -r a c; do
-    i=$((i + 1)); set -- "$@" -device "pcie-root-port,id=rp$i,chassis=$i,slot=$i,bus=pcie.0" -device "vfio-pci,host=$a,bus=rp$i$([ "$a" = "$BOOT" ] && echo ,bootindex=1)$(case "$c" in 0x03*) echo ,rombar=0;; esac)"
+  # Graphics cards share root ports, up to four per port as functions of one slot. Every root port with a card that has
+  # an I/O BAR takes a 4 KB I/O window, and the guest firmware (OVMF on q35) has 40 KB in all: from ten cards on, one
+  # per port, it stalls while placing resources and prints nothing (NucBox, 2026-12-21: nine boot, ten do not). Sharing
+  # a port, four cards need one window. Disks, USB and wireless keep a port each.
+  i=0; g=0; gp=0; while read -r a c; do
+    case "$c" in
+      0x03*)
+        [ $((g % 4)) = 0 ] && { i=$((i + 1)); gp=$i; set -- "$@" -device "pcie-root-port,id=rp$i,chassis=$i,slot=$i,bus=pcie.0"; }
+        set -- "$@" -device "vfio-pci,host=$a,bus=rp$gp,addr=0.$((g % 4)),multifunction=on,rombar=0"; g=$((g + 1));;
+      *) i=$((i + 1)); set -- "$@" -device "pcie-root-port,id=rp$i,chassis=$i,slot=$i,bus=pcie.0" -device "vfio-pci,host=$a,bus=rp$i$([ "$a" = "$BOOT" ] && echo ,bootindex=1)";;
+    esac
   done < "$R/devices"
   # the guest's way out when it has no card of its own: QEMU's built-in address translation over the host's uplink.
   # Nothing reaches the guest from outside through it, and the host forwards nothing.
