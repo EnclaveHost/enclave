@@ -287,7 +287,7 @@ export function parseVolumes(spec, store = volumeStore()) {
 // One measured table line per volume: the verity root plus the distribution pin, which covers the image bytes. The
 // same manifest sdk/storage/model-volumes.mjs buildDistribution produces, hashed in place (it also writes a copy of
 // every chunk, which a 35 GB model does not need here). Cached by path, size and mtime.
-async function volumeRow(root, vol, log) {
+export async function volumeRow(root, vol, log) {
   const MV = await import(path.join(root, 'sdk', 'storage', 'model-volumes.mjs'));
   let meta;
   try { meta = JSON.parse(fs.readFileSync(path.join(vol.dir, 'volume.json'), 'utf8')); }
