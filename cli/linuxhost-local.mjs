@@ -19,22 +19,51 @@ export const onLinuxShieldHost = (exists = fs.existsSync) => exists(OWNER_PORT);
 // than hostd's idle limit, so a frame a previous program left half-sent is dropped there, and whatever arrives in
 // that time (answers to a program that died) is discarded here. Then requests are answered in order, by id.
 export class OwnerPort {
+  // The device is read without blocking, polled while open: a blocking read left in node's thread pool would keep the
+  // device open after close() (the next program, or this one's next open, would find it held), since nothing answers
+  // it until hostd next writes. Frames are written whole, one after another, through a queue.
   constructor(fd) {
     this.fd = fd; this.rd = new FrameReader(); this.next = 1; this.waiting = new Map(); this.draining = true; this.closed = false;
-    this.stream = fs.createReadStream(null, { fd, autoClose: false, highWaterMark: 1 << 20 });
-    this.stream.on('data', (b) => {
-      for (const f of this.rd.push(b)) {
-        if (this.draining) continue;
-        const w = this.waiting.get(f.header.id); if (!w) continue;
-        this.waiting.delete(f.header.id); clearTimeout(w.timer);
-        if (f.header.ok) w.ok(f); else w.no(new Error(`host: ${f.header.error || 'refused'}`));
-      }
+    this.buf = Buffer.alloc(1 << 20); this.writes = []; this.writing = false;
+    this.poll();
+  }
+  frames(b) {
+    for (const f of this.rd.push(b)) {
+      if (this.draining) continue;
+      const w = this.waiting.get(f.header.id); if (!w) continue;
+      this.waiting.delete(f.header.id); clearTimeout(w.timer);
+      if (f.header.ok) w.ok(f); else w.no(new Error(`host: ${f.header.error || 'refused'}`));
+    }
+  }
+  fail(e) { for (const w of this.waiting.values()) { clearTimeout(w.timer); w.no(e); } this.waiting.clear(); }
+  poll() {
+    if (this.closed) return;
+    fs.read(this.fd, this.buf, 0, this.buf.length, null, (e, n) => {
+      if (this.closed) return;
+      if (e && e.code !== 'EAGAIN' && e.code !== 'EWOULDBLOCK') { this.fail(e); return; }
+      if (!e && n > 0) { this.frames(Buffer.from(this.buf.subarray(0, n))); setImmediate(() => this.poll()); return; }
+      setTimeout(() => this.poll(), 10).unref();
     });
-    this.stream.on('error', (e) => { for (const w of this.waiting.values()) w.no(e); this.waiting.clear(); });
+  }
+  send(frame) {
+    return new Promise((ok, no) => { this.writes.push({ frame, at: 0, ok, no }); this.pump(); });
+  }
+  pump() {
+    if (this.writing) return;
+    const w = this.writes[0]; if (!w) return;
+    if (this.closed) { this.writes.shift(); w.no(new Error('the owner port is closed')); return this.pump(); }
+    this.writing = true;
+    fs.write(this.fd, w.frame, w.at, w.frame.length - w.at, null, (e, n) => {
+      this.writing = false;
+      if (e && e.code !== 'EAGAIN' && e.code !== 'EWOULDBLOCK') { this.writes.shift(); w.no(e); return this.pump(); }
+      if (!e) w.at += n;
+      if (w.at >= w.frame.length) { this.writes.shift(); w.ok(); return this.pump(); }
+      setTimeout(() => this.pump(), e ? 5 : 0);
+    });
   }
   static async open(dev = OWNER_PORT, { drainMs = IDLE_MS + 600 } = {}) {
     let fd;
-    try { fd = fs.openSync(dev, 'r+'); }
+    try { fd = fs.openSync(dev, fs.constants.O_RDWR | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY); }
     catch (e) { throw new Error(e.code === 'EBUSY' ? `${dev} is held by another program (one enclave command at a time)` : `${dev}: ${e.message}`); }
     const p = new OwnerPort(fd);
     await new Promise((r) => setTimeout(r, drainMs));
@@ -48,7 +77,7 @@ export class OwnerPort {
       const timer = setTimeout(() => { this.waiting.delete(id); no(new Error(`host: no answer to ${header.op} in ${timeoutMs / 1000} s`)); }, timeoutMs);
       this.waiting.set(id, { ok, no, timer });
       const frame = encodeFrame({ ...header, id }, payload);
-      fs.write(this.fd, frame, 0, frame.length, null, (e) => { if (e) { clearTimeout(timer); this.waiting.delete(id); no(e); } });
+      this.send(frame).catch((e) => { clearTimeout(timer); this.waiting.delete(id); no(e); });
     });
   }
   async op(header, payload, opts) { return (await this.request(header, payload, opts)).header; }
@@ -66,7 +95,7 @@ export class OwnerPort {
     if (r?.sha256 !== want) throw new Error(`the host holds another ${file} than was sent (${r?.sha256?.slice(0, 12)}…, not ${want.slice(0, 12)}…)`);
     return want;
   }
-  close() { this.closed = true; try { this.stream.destroy(); } catch {} try { fs.closeSync(this.fd); } catch {} }
+  close() { if (this.closed) return; this.closed = true; this.fail(new Error('the owner port is closed')); try { fs.closeSync(this.fd); } catch {} }
 }
 
 // The host's own attach, judged here for a nonce of this program's (relay/linuxhost-verify.mjs, the same checks a relay

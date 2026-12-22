@@ -91,3 +91,28 @@ test('plain copies with no Shield: Vulkan device groups, one copy each, routed a
     assert.throws(() => plainOnly({ root: t, W, name: 'x', plain: { gpu: '0', runtime: rt, dir: model }, volumes: [{ name: 'v', dir: '/x' }] }), /no backends/);
   } finally { fs.rmSync(t, { recursive: true, force: true }); }
 });
+
+// The owner port is read without blocking: a blocking read left in node's thread pool kept the device open after
+// close(), so the run's next open (its host check) found the port "held by another program" (NucBox, 2026-12-22).
+// A FIFO opened read-write stands in for the device: what is written comes back, so a request meets its own frame.
+test('the owner port holds nothing after close, and a frame larger than the device buffer goes through whole', async () => {
+  const { OwnerPort } = await import('../cli/linuxhost-local.mjs');
+  const { spawnSync } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-port-')), fifo = path.join(dir, 'port');
+  assert.equal(spawnSync('mkfifo', [fifo]).status, 0);
+  const port = await OwnerPort.open(fifo, { drainMs: 0 });
+  const t0 = Date.now();
+  // 512 KiB is eight times the pipe's buffer: written in parts while the poll drains them
+  await assert.rejects(port.request({ op: 'hello' }, randomBytes(512 * 1024), { timeoutMs: 10000 }), /host: refused/);
+  assert.ok(Date.now() - t0 < 5000);
+  port.close();
+  await assert.rejects(port.request({ op: 'hello' }), /closed/);
+  // a program that opened and closed the port exits at once (a pending read would hold its event loop)
+  const mod = new URL('../cli/linuxhost-local.mjs', import.meta.url).href;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `const { OwnerPort } = await import(${JSON.stringify(mod)}); const p = await OwnerPort.open(${JSON.stringify(fifo)}, { drainMs: 0 }); p.close(); console.log('closed');`],
+  { timeout: 5000, encoding: 'utf8' });
+  assert.equal(r.signal, null, 'the program did not exit after close');
+  assert.equal(r.stdout.trim(), 'closed');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
