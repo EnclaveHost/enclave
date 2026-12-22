@@ -109,6 +109,8 @@ type front struct {
 	// into every self-test this front measures (localSelfTest). "" = none (M3: the monitor states it instead).
 	seccompStatement string
 	snp              bool
+	linuxHost        string      // the Linux host's report port (linuxhost.go), "" elsewhere
+	linuxHostMu      sync.Mutex  // the port is one stream: one request at a time
 	monitor          string      // M3: the monitor's socket, and then this process never opens configfs at all
 	plane            *appidPlane // M4b: the measured SVSM names this plane and computes the binding itself
 	boundary         string      // the self-test init produced; relayed verbatim, never composed here
@@ -151,6 +153,8 @@ func main() {
 	appWasmPath := flag.String("app-wasm", "/app.wasm", "the component init runs: when present, the AppID is derived from it (appidentity.go)")
 	appBundlePath := flag.String("app-bundle", "/app.bundle", "the contract bundle /app.wasm was extracted from, when the image carries one")
 	snp := flag.Bool("snp", false, "this domain is an SEV-SNP guest: serve hardware reports")
+	linuxHostPort := flag.String("linux-host-port", "", "this domain runs on a Linux Shield host: ask the host's report port (the virtio port "+
+		"it names enclave.report, found by init) for reports (linuxhost.go)")
 	boundaryPath := flag.String("boundary", "", "a file holding the boundary self-test this domain relays (M4b); "+
 		"written by init after it probes for VMPCK absence, because the front cannot probe for it itself")
 	appid := flag.String("appid", "", "ask the measured SVSM for reports through this plane sysfs dir (M4b): "+
@@ -229,7 +233,7 @@ func main() {
 	if *appMode != "serve" && *appMode != "run" {
 		die("-app-mode must be serve or run, not %q", *appMode)
 	}
-	f := &front{rpcDeployment: rpcDeployment, spki: spki, appSha: appSha, rt: rt, snp: *snp, monitor: *reportUnix, app: appProxy(*upstream), seccompStatement: *seccompStatement,
+	f := &front{rpcDeployment: rpcDeployment, spki: spki, appSha: appSha, rt: rt, snp: *snp, linuxHost: *linuxHostPort, monitor: *reportUnix, app: appProxy(*upstream), seccompStatement: *seccompStatement,
 		ready: &readiness{upstream: *upstream, mode: *appMode, appID: hex.EncodeToString(appSha), dial: 2 * time.Second}}
 	if *appid != "" {
 		// ABI/2 or nothing on this path. The SVSM computes Bind2, which folds in a RuntimeID; a domain with no
@@ -559,6 +563,14 @@ func (f *front) attestDoc(nonce []byte) (*doc, error) {
 		copy(rd, bind[:])
 		copy(rd[32:], f.appSha)
 		rep, certs, err = f.report(rd)
+	case f.linuxHost != "":
+		// the host's report carries the same 64 bytes an SNP report's report_data does; the launch digest and the
+		// deployment are the host's to state (it hashed what it booted), so nothing here asks for them
+		rd := make([]byte, 64)
+		copy(rd, bind[:])
+		copy(rd[32:], f.appSha)
+		rep, err = f.linuxHostReport(rd)
+		tier, format = "T1", formatLinuxHostDomain
 	}
 	if err != nil {
 		return nil, errors.New("report: " + err.Error())
@@ -605,6 +617,12 @@ func (f *front) hostData() ([]byte, error) {
 		}
 	case f.snp:
 		rep, _, err = f.report(make([]byte, 64))
+	case f.linuxHost != "":
+		// the host's report names the deployment it launched this guest for at bytes 40..72 (relay/linuxhost-report.mjs)
+		if rep, err = f.linuxHostReport(make([]byte, 64)); err != nil {
+			return nil, err
+		}
+		return rep[40:72], nil
 	default:
 		return nil, errors.New("no hardware report on this tier")
 	}
@@ -724,7 +742,7 @@ func monoMs() float64 {
 // the measurement and HOST_DATA a verifier reads later look right (enclave-e3's review of 7de792bc). Nothing is written
 // to init on an error, so init powers the guest off rather than start the app.
 func (f *front) releaseForInit(initPipe *os.File, hd []byte, hdErr error, provision func() (string, error)) error {
-	if !(f.snp && f.plane == nil && f.monitor == "") {
+	if !((f.snp || f.linuxHost != "") && f.plane == nil && f.monitor == "") {
 		fmt.Printf("DOM release: none (not the M2 SNP path)\n")
 		return handToInit(initPipe, "")
 	}
@@ -749,6 +767,12 @@ func (f *front) releaseForInit(initPipe *os.File, hd []byte, hdErr error, provis
 		}
 		fmt.Printf("DOM release: none (this guest's HOST_DATA names no deployment)\n")
 		return handToInit(initPipe, "")
+	}
+	if f.linuxHost != "" {
+		// a Linux host names a deployment only for a lease, and a lease's release to a per-app guest on this tier is
+		// not built: fail closed rather than start the app without the owner's config and secrets
+		initPipe.Close()
+		return fmt.Errorf("the Linux host launched this guest for deployment %x, and this tier serves only the owner's local runs", hd[:8])
 	}
 	config, err := provision()
 	if err != nil {

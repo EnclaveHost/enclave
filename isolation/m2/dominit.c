@@ -24,6 +24,7 @@
  * The host ends a serving domain by stopping its VMM (lease end). */
 #define _GNU_SOURCE
 #include <cpuid.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -212,8 +213,32 @@ static const char *const reach_rw_default[] = {"/dev/sev-guest", "/dev/mem", NUL
 static const char *const *reach_write = reach_write_default;
 static const char *const *reach_rw = reach_rw_default;
 static const char *reach_tsm = "/sys/kernel/config/tsm/report";
+/* A Linux Shield host's report port (docs/design/linux-shield-local-run.md): the virtio serial port the host names
+ * "enclave.report", found at boot when this is not an SNP guest. The front asks it for reports; the app must not, or it
+ * could have the host sign a report over bytes of its choosing, as /dev/sev-guest would on SNP. "" = none. */
+static char linux_host_port[64];
+static void find_linux_host_port(void) {
+    DIR *d = opendir("/sys/class/virtio-ports");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "vport", 5) != 0 || strlen(e->d_name) > 40) continue;
+        char p[128], name[64] = {0};
+        snprintf(p, sizeof p, "/sys/class/virtio-ports/%s/name", e->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        if (fgets(name, sizeof name, f)) name[strcspn(name, "\n")] = 0;
+        fclose(f);
+        if (strcmp(name, "enclave.report") == 0) { snprintf(linux_host_port, sizeof linux_host_port, "/dev/%s", e->d_name); break; }
+    }
+    closedir(d);
+}
 static const char *app_reaches(void) {
     static char p[600];
+    if (linux_host_port[0]) {
+        int fd = open(linux_host_port, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) { close(fd); return linux_host_port; }
+    }
     for (int i = 0; reach_write[i]; i++) {
         int fd = open(reach_write[i], O_WRONLY | O_NOCTTY | O_CLOEXEC);
         if (fd >= 0) { close(fd); return reach_write[i]; }
@@ -1279,6 +1304,9 @@ int main(void) {
     if (snp) {
         insmod("/tsm_report.ko.zst");
         insmod("/sev-guest.ko.zst");
+    } else {
+        find_linux_host_port();
+        if (linux_host_port[0]) printf("DOM Linux Shield host: reports from the host's port %s\n", linux_host_port);
     }
     lo_up();
     shield_profile();
@@ -1417,7 +1445,8 @@ int main(void) {
         reboot(RB_POWER_OFF);
     }
     char *front[] = {"/front", "-port", "443", "-upstream", upstream, snp ? "-snp=true" : "-snp=false",
-                     "-init-fd", "3", "-seccomp-statement", SECCOMP_STATEMENT, NULL};
+                     "-init-fd", "3", "-seccomp-statement", SECCOMP_STATEMENT,
+                     linux_host_port[0] ? "-linux-host-port" : NULL, linux_host_port, NULL};
     pid_t front_pid = spawn(front, NULL, pfd[1], 0);         /* the front stays root and unfiltered: it holds the key, the release and the vsock */
     front_pid_g = front_pid;                                   /* what the app's child checks it cannot open */
     close(pfd[1]);
