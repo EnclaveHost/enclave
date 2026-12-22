@@ -320,6 +320,19 @@ async function volumeRow(root, vol, log) {
   return { row: { pin, manifest }, img, root: v.root, bytes: meta.bytes || st.size, MV };
 }
 
+// Which cards a process sees, by the build it runs: an engine runtime with backends/libggml-vulkan.so takes Vulkan
+// device indices (GGML_VK_VISIBLE_DEVICES), a CUDA one CUDA_VISIBLE_DEVICES entries; a Vulkan Shield worker (a
+// shaders/ directory beside it, shielded/worker-vulkan) one Vulkan device index (SHIELDED_VK_DEVICE).
+export function runtimeGpuEnv(rt, gpu) {
+  return fs.existsSync(path.join(rt, 'backends', 'libggml-vulkan.so')) ? ['-E', `GGML_VK_VISIBLE_DEVICES=${gpu}`, '-E', `LD_LIBRARY_PATH=${rt}`]
+    : ['-E', `CUDA_VISIBLE_DEVICES=${gpu}`, '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`];
+}
+export function workerGpuEnv(worker, gpu) {
+  if (!fs.existsSync(path.join(path.dirname(path.resolve(worker)), 'shaders'))) return ['-E', `CUDA_VISIBLE_DEVICES=${gpu}`];
+  if (!/^\d+$/.test(String(gpu))) throw new Error(`--shield-gpu ${gpu}: a Vulkan worker takes one Vulkan device index`);
+  return ['-E', `SHIELDED_VK_DEVICE=${gpu}`];
+}
+
 // --plain-gpu: the model's plain engine copies on this machine's cards, every session of the model on them (no Shield).
 // plain = { gpu: "A,B,C;D,E,F" (';' = one copy per group, ',' = a copy split over those cards), runtime, dir, port,
 // sessions, memGb }. A runtime is an engine build (cli/engine-paths.mjs): backends/libggml-vulkan.so takes the cards as
@@ -370,7 +383,7 @@ export function plainOnly({ root, W, name, plain, volumes, log = () => {} }) {
 // of the host image. The image already built here goes to hostd over the owner port with a spec of its ports and
 // volumes; hostd boots it and relays vsock between it and this machine. Here: the volumes' NBD exports, the route
 // forwarder (the guest's routes arrive from the host, CID 2) and the front forwarder (loopback TCP -> the host's relay).
-async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, routeArgs, plains, lhBoot, mem, vcpus, appId, measurement, input, volumes, cfg, hostImages, log }) {
+async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, routeArgs, plains, lhBoot, mem, vcpus, appId, measurement, input, volumes, cfg, hostImages, shield = null, log }) {
   const LH = await import('./linuxhost-local.mjs');
   const busyV = sh(root, ['ss', '-lH', '--vsock']).stdout || '', busyT = sh(root, ['ss', '-ltnH']).stdout || '';
   const free = (start, busy) => { let p = start; while (new RegExp(`:${p}\\b`).test(busy)) p++; return p; };
@@ -383,6 +396,9 @@ async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, rout
     vport = free(vport + 1, busyV); tport = free(tport + 1, busyT);
   }
   const routes = []; for (let i = 0; i < (routeArgs || []).length; i += 2) routes.push(Number(routeArgs[i + 1].split('=')[0]));
+  // Shield: the guest's broker dials the host's vsock port of the worker (CID 2); the host relays it here, where the
+  // worker listens on the same port
+  if (shield) routes.push(shield.port);
   const frontPort = free(20443, busyV);
   const spec = { memoryMiB: mem, cpus: vcpus, frontPort, routes, volumes: vols.map((v) => ({ serial: v.serial, port: v.port })) };
   const units = [];
@@ -397,7 +413,7 @@ async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, rout
   unit(fwdUnit, [tools.fwd, '-cid', String(LH.HOST_CID), '-port', String(frontPort)], fwdLog);
   const m = await waitFor(fwdLog, /FWD listening 127\.0\.0\.1:(\d+)/, 10000);
   const port = await LH.OwnerPort.open();
-  const cleanup = async () => { try { await port.op({ op: 'stop', name }); } catch {} port.close(); for (const u of units) spawnSync('systemctl', ['--user', 'stop', u]); for (const p of plains) spawnSync('systemctl', ['--user', 'stop', p.unit]); };
+  const cleanup = async () => { try { await port.op({ op: 'stop', name }); } catch {} port.close(); for (const u of [...units, ...(shield ? [shield.unit] : [])]) spawnSync('systemctl', ['--user', 'stop', u]); for (const p of plains) spawnSync('systemctl', ['--user', 'stop', p.unit]); };
   try {
     if (!m) throw new Error('the forwarder did not start');
     const hello = await port.op({ op: 'hello' });
@@ -412,7 +428,8 @@ async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, rout
     if (l.launch !== measurement) throw new Error(`the host hashed launch ${l.launch.slice(0, 16)}…, not the ${measurement.slice(0, 16)}… built here`);
     const meta = { name, backend: 'linux-host', tag, unit: fwdUnit, cid: l.cid, appId, measurement, mem, vcpus, input: path.resolve(input), repo: root, startedAt: new Date().toISOString(),
       volumes: volumes.map((v) => v.name), config: !!cfg, hostImages, frontPort, fwdUnit, routeUnit: fwdRoutes.length ? routeUnit : null, ownerUnits: units,
-      plain: plains.length ? { gpu: plains.map((p) => p.gpu).join(';') } : null, plainUnits: plains.map((p) => p.unit), port: Number(m[1]), origin: `https://127.0.0.1:${m[1]}` };
+      plain: plains.length ? { gpu: plains.map((p) => p.gpu).join(';') } : null, plainUnits: plains.map((p) => p.unit), port: Number(m[1]), origin: `https://127.0.0.1:${m[1]}`,
+      shieldUnit: shield?.unit || null, shieldPort: shield?.port ?? null, shield: shield ? { gpu: shield.gpu, vramGb: shield.vramGb, plain: shield.plain } : null };
     fs.writeFileSync(path.join(W, 'meta.json'), JSON.stringify(meta, null, 2) + '\n');
     // the guest's console, as hostd has it, copied here as it grows (enclave local logs reads it)
     const serial = path.join(W, `${tag}.serial`); let at = 0; fs.writeFileSync(serial, '');
@@ -427,6 +444,7 @@ async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, rout
     }
     const short = /DOM model volume (\S+): [^\n]*mounted only/.exec(fs.readFileSync(serial, 'latin1'));
     if (short) throw new Error(`the guest mounted ${short[1].replace(/:$/, '')} but did not load it (too little memory): give more --mem`);
+    if (shield && !/DOM Shield \(local run\)/.test(fs.readFileSync(serial, 'latin1'))) throw new Error('the guest came up without Shield: see enclave local logs ' + name);
     for (const p of plains) if (!await waitFor(p.log, /wasi-nn: serving /, 900000, () => unitActive(p.unit)))
       throw new Error(`the plain engine on ${p.gpu} did not come up:\n${(() => { try { return fs.readFileSync(p.log, 'utf8').trim().split('\n').slice(-8).join('\n'); } catch { return ''; } })()}`);
     port.close();
@@ -494,7 +512,6 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const be = detectBackend();
   if (!be.backend) throw new Error(`cannot run a confidential guest here: ${be.why}`);
   needTools(root, be.backend);
-  if (be.backend === 'linux-host' && shield) throw new Error('--shield on a Linux Shield host is stage 2 (docs/design/linux-shield-local-run.md): use --plain-gpu');
   if (plain && shield) throw new Error('--plain-gpu runs the model on host cards with Shield off for good; --shield-plain-gpu is the switchable form: not both');
   const prior = readMeta(name);
   if (prior && unitActive(prior.unit)) throw new Error(`"${name}" is already running: enclave local stop ${name}`);
@@ -535,11 +552,16 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   // the cached ring (dominit.c shield_cring_setup): the guest's rings in shared write-back pages instead of the
   // uncached BAR. In an SNP guest an exchange fell from 132-149 us to 31 us (host client on the same worker: 33 us)
   // and Qwen4-35B decode from 13.3 to 20.5 tok/s, 2026-12-18. ENCLAVE_SHIELD_CACHED_RING=0 keeps the BAR rings.
-  const cachedRing = process.env.ENCLAVE_SHIELD_CACHED_RING !== '0';
+  // On a Linux Shield host the guest runs under the host image and the worker in this machine, a guest of that image
+  // too: no memory is shared between them, so there is no ring (cached or not) and the exchanges go over the broker's
+  // socket route, relayed by the host (vsock); nor a pad bank disk (the engine mints its pads as it goes).
+  const lhost = be.backend === 'linux-host';
+  const cachedRing = !lhost && process.env.ENCLAVE_SHIELD_CACHED_RING !== '0';
   let plainUnit = null, plainArgs = null, plainLog = null, plainRouter = null;
   const plains = [];   // one { unit, args, log, gpu, port } per replica of the plain engine
   if (shield) {
     if (volumes.length < 1) throw new Error('--shield masks a model: give its --volume first (further volumes run unmasked on the guest CPUs)');
+    if (lhost && shield.bankGb > 0) { log('Linux Shield host: no pad bank disk (the engine mints its pads as it goes)'); shield.bankGb = 0; }
     for (const [k, f] of [['backend', shield.backend], ['calibration', shield.calib], ['worker', shield.worker]])
       if (!f || !fs.existsSync(f)) throw new Error(`--shield: no ${k} at ${f || '(unset)'}`);
     const port = shield.port;
@@ -580,7 +602,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     // guest's CPUs.
     if (shield.plain) {
       const pl = shield.plain, rt = path.resolve(pl.runtime);
-      for (const f of ['wasmtime', 'backends/libggml-cuda.so']) if (!fs.existsSync(path.join(rt, f))) throw new Error(`--shield-plain-runtime ${rt}: no ${f}`);
+      if (!fs.existsSync(path.join(rt, 'wasmtime')) || !['cuda', 'vulkan'].some((b) => fs.existsSync(path.join(rt, 'backends', `libggml-${b}.so`))))
+        throw new Error(`--shield-plain-runtime ${rt}: no wasmtime with backends/libggml-cuda.so or backends/libggml-vulkan.so`);
       if (pl.draft && !fs.existsSync(pl.draft)) throw new Error(`--shield-plain-draft: no file at ${pl.draft}`);
       // <runtime>/engine.env: the settings that runtime's engine is meant to run with (kernel switches of the build it
       // carries), one NAME=value a line, # for comments; --shield-plain-env adds to them
@@ -631,8 +654,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // read from the disk again while generating.
       const args = ['systemd-run', '--user', `--unit=${unitName}`, '--collect', '-q', '-p', `MemoryMax=${pl.memGb}G`, '-p', 'MemorySwapMax=0', '-p', 'MemoryLow=16G',
         '-p', 'CPUWeight=1000', '-E', 'ENCLAVE_GGML_N_THREADS=4', '-E', 'ENCLAVE_GGML_N_THREADS_BATCH=8',
-        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, '-E', `CUDA_VISIBLE_DEVICES=${gpu}`, ...plainExtraEnv(),
-        '-E', `LD_LIBRARY_PATH=${rt}:${path.join(rt, 'cuda')}`, '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
+        '-p', `StandardOutput=file:${plog}`, '-p', `StandardError=file:${plog}`, ...runtimeGpuEnv(rt, gpu), ...plainExtraEnv(),
+        '-E', `ENCLAVE_GGML_BACKEND_DIR=${path.join(rt, 'backends')}`, '-E', 'ENCLAVE_GGML_N_GPU_LAYERS=-1',
         // SESSIONS: concurrent sequences per copy (--shield-sessions, 8 by default) out of one KV pool of 4096 tokens a
         // session; the hybrid model keeps attention for few layers, so 64k tokens cost about 1.3 GB on the card
         '-E', `ENCLAVE_GGML_N_CTX=${ctx}`, '-E', `ENCLAVE_GGML_MAX_SESSIONS=${sessions}`, '-E', `ENCLAVE_GGML_PARK_SLOTS=${parks}`, '-E', 'ENCLAVE_GGML_POOLED=1', '-E', 'ENCLAVE_GGML_LAZY_MODE=off', '-E', 'ENCLAVE_GGML_LOAD_MODE=none',
@@ -790,12 +813,12 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
     buildEnv.SHIELD_LOCAL_ENV_FILE = path.join(W, 'shield-local-env');
     shieldUnit = `enclave-run-${name}-shield`;
     shieldArgs = ['systemd-run', '--user', `--unit=${shieldUnit}`, '--collect', '-q', '-p', `MemoryMax=${Math.ceil(shield.vramGb + 8)}G`, '-p', 'MemorySwapMax=0', '-p', `StandardOutput=file:${path.join(W, 'shield-worker.log')}`,
-      '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? ['-E', `CUDA_VISIBLE_DEVICES=${shield.gpu}`] : []), ...shieldWorkerEnv(),
+      '-p', `StandardError=file:${path.join(W, 'shield-worker.log')}`, ...(shield.gpu ? workerGpuEnv(shield.worker, shield.gpu) : []), ...shieldWorkerEnv(),
       // the worker's captured exchange graphs: one per (group, row count), cleared when full. The 35B has ~243 groups and
       // every prefill tail adds a row count, so the default 1024 thrashed (~100 us an exchange re-captured, 2026-12-18)
       '-E', 'SHIELDED_GRAPH_CACHE_ENTRIES=4096',
       path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), '--vsock-port', String(port), '--vram-gb', String(shield.vramGb),
-      '--shm', shieldRing(name), ...(cachedRing ? ['--guest-ram', guestRam(name)] : [])];
+      ...(lhost ? [] : ['--shm', shieldRing(name)]), ...(cachedRing ? ['--guest-ram', guestRam(name)] : [])];
     // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
     fs.rmSync(shieldRing(name), { force: true }); fs.writeFileSync(shieldRing(name), '', { mode: 0o600 }); fs.truncateSync(shieldRing(name), 64 << 20);
   }
@@ -849,7 +872,7 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
   const img = path.join(W, 'app.cpio.gz');
   const built = must(root, ['sh', 'isolation/m4/build-app-guest.sh', bundle, img, String(vcpus)], 'building the guest image', { env: buildEnv });
   if (volLines) fs.writeFileSync(`${img}.volumes`, volLines);
-  if (shield) fs.writeFileSync(`${img}.shield-ring`, shieldRing(name) + '\n');
+  if (shield && !lhost) fs.writeFileSync(`${img}.shield-ring`, shieldRing(name) + '\n');
   // the cached ring (dominit.c shield_cring_setup): guest RAM on a private /dev/shm file the worker maps the shared
   // ring pages from. Created empty and 0600 here; QEMU sizes it. Removed again when the guest stops.
   if (shield && cachedRing) {
@@ -896,7 +919,8 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       throw new Error(`the plain-copy router did not start:\n${(() => { try { return fs.readFileSync(plainRouter.log, 'utf8').trim(); } catch { return ''; } })()}`);
   }
   if (be.backend === 'linux-host')
-    return await startOnLinuxHost({ root, W, name, tag, tools, img, volLines, routeArgs, forwards, plains, lhBoot, mem, vcpus, appId, measurement, input, volumes, cfg, hostImages, log });
+    return await startOnLinuxHost({ root, W, name, tag, tools, img, volLines, routeArgs, forwards, plains, lhBoot, mem, vcpus, appId, measurement, input, volumes, cfg, hostImages,
+      shield: shield ? { port: shield.port, unit: shieldUnit, gpu: shield.gpu || null, vramGb: shield.vramGb, plain: shield.plain ? { gpu: shield.plain.gpu } : null } : null, log });
   log(`starting the ${be.backend.toUpperCase()} guest (${vcpus} vCPU, ${mem} MiB)`);
   const host = must(root, ['sh', 'isolation/m2/run-domain.sh', 'start', img, 'snp', tag, W, String(vcpus), String(mem), String(100 * vcpus)], 'starting the guest');
   fs.writeFileSync(path.join(W, `${tag}.host`), host);
@@ -1227,7 +1251,7 @@ async function stopOnLinuxHost(meta) {
   let stopped = false;
   try { const port = await LH.OwnerPort.open(); try { stopped = (await port.op({ op: 'stop', name: meta.name })).stopped; } finally { port.close(); } }
   catch (e) { process.stderr.write(`could not ask the host to stop ${meta.name}: ${e.message}\n`); }
-  for (const u of [...(meta.ownerUnits || []), ...(meta.plainUnits || [])]) spawnSync('systemctl', ['--user', 'stop', u]);
+  for (const u of [...(meta.ownerUnits || []), ...(meta.plainUnits || []), ...(meta.shieldUnit ? [meta.shieldUnit] : [])]) spawnSync('systemctl', ['--user', 'stop', u]);
   return { name: meta.name, stopped };
 }
 
