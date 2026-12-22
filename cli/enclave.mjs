@@ -5567,7 +5567,13 @@ async function cmdLocal(rest) {
   if (sub === "logs") {
     if (!f._[0]) throw new Error(usage);
     const file = L.consolePath(f._[0]);
-    if (f.follow || f.f) { await new Promise((resolve) => L.follow(file).on("exit", resolve)); return; }
+    await L.refreshConsole(f._[0]);
+    if (f.follow || f.f) {
+      // a Linux Shield host's guest: keep pulling the rest from hostd while tail shows it (the port is held only briefly,
+      // so `enclave local stop` still gets it; a pull that finds it held tries again next time)
+      const t = setInterval(() => { L.refreshConsole(f._[0]).catch(() => {}); }, 2000);
+      await new Promise((resolve) => L.follow(file).on("exit", resolve)); clearInterval(t); return;
+    }
     stdout.write(fs.readFileSync(file, "latin1"));
     return;
   }

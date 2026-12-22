@@ -1266,4 +1266,24 @@ export function consolePath(name) {
   return path.join(stateRoot(), name, `${meta.tag}.serial`);
 }
 
+// A guest on a Linux Shield host writes its console to hostd, not to a file here: the copy beside the run's record grows
+// only while something asks hostd for the rest. Pulls what was added since the copy's end (one short hold of the owner
+// port); a no-op for the other backends, whose QEMU writes the file itself.
+export async function refreshConsole(name) {
+  const meta = readMeta(name);
+  if (!meta) throw new Error(`no local guest named "${name}"`);
+  if (meta.backend !== 'linux-host') return false;
+  const file = path.join(stateRoot(), name, `${meta.tag}.serial`);
+  const LH = await import('./linuxhost-local.mjs');
+  const port = await LH.OwnerPort.open();
+  try {
+    for (;;) {
+      const at = fs.existsSync(file) ? fs.statSync(file).size : 0;
+      const r = await port.request({ op: 'console', name, from: at });
+      if (!r.payload.length) return r.header.running !== false;
+      fs.appendFileSync(file, r.payload);
+    }
+  } finally { port.close(); }
+}
+
 export function follow(file) { return spawn('tail', ['-n', '+1', '-F', file], { stdio: 'inherit' }); }
