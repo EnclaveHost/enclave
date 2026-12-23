@@ -162,3 +162,11 @@ inside it for the paravisor's loader, and it booted the same app image on both.
 ## Tests
 
 `go test ./front` here; `python3 -I test/vmboot/test_vmboot.py`; `node --test test/shield-vm-app.test.mjs test/snp-vm-app.test.mjs`.
+
+## The guest's writes, readable at /vm-rw (2026-12-23)
+
+vm-init binds the overlay's tmpfs (its `upper` and `work`) read-only at `/vm-rw` in the root, so an app that keeps its
+writes elsewhere can read exactly what it wrote, deleted or replaced without walking the root. KVM Box keeps them,
+sealed, in an S3 object its Secrets name (enclave-apps `kvm-box/guest/drivestate.go`). The bind is part of the launch
+identity like the rest of vm-init: an app takes it only by rebuilding its version.
+

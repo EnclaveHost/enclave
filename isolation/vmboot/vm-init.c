@@ -16,9 +16,11 @@
 // only says which disk to try. It is the host's word and is trusted for nothing: a disk that is not the pinned bytes
 // fails verification. Two disks with one label, or none, is a refusal.
 //
-// The root is mounted read-only under a tmpfs overlay: every write is guest memory and is gone at power-off. Any
-// failure powers the guest off; there is no shell and no fallback path. Then /vm/start of the verified root runs as
-// this process's child.
+// The root is mounted read-only under a tmpfs overlay: every write is guest memory and is gone at power-off. The
+// overlay's own directory (its upper layer: exactly what the guest wrote, deleted or replaced, as overlayfs records it)
+// is bound read-only at /vm-rw, so an app that keeps its writes elsewhere (KVM Box, in a sealed S3 object) can read
+// them without walking the whole root. Any failure powers the guest off; there is no shell and no fallback path. Then
+// /vm/start of the verified root runs as this process's child.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -256,6 +258,10 @@ int main(void) {
   must_mount("tmpfs", "/rw", "tmpfs", MS_NODEV, "mode=0755,size=50%");
   mkdir("/rw/upper", 0755); mkdir("/rw/work", 0755);
   must_mount("overlay", "/newroot", "overlay", MS_NODEV, "lowerdir=/lower,upperdir=/rw/upper,workdir=/rw/work");
+  // the writes, read-only, where the root can see them (the mount point is itself the upper layer's first entry)
+  if (mkdir("/newroot/vm-rw", 0700) < 0 && errno != EEXIST) die("mkdir /vm-rw");
+  must_mount("/rw", "/newroot/vm-rw", NULL, MS_BIND, NULL);
+  must_mount("/rw", "/newroot/vm-rw", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL);
 
   char *models = cmdline_value("enclave.models");
   if (models) {
