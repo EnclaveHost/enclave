@@ -54,6 +54,12 @@ e2e/playwright-report/
 # ...and AMD's PUBLIC fTPM EK root chain is the relay's pinned trust anchor for
 # Windows VBS nodes (vbs-policy.mjs default METAL_VBS_EK_ROOTS): a runtime fixture.
 !relay/fixtures/tpm-roots.pem
+# ...and the PUBLIC vendor roots the CLI carries (cli/roots/README.md says where each came from): each
+# is refused unless it matches its sha256 pin, and the CLI tests load them, so a runner without them fails.
+!cli/roots/amd/*-cert_chain.pem
+!cli/roots/intel/Intel_SGX_Provisioning_Certification_RootCA.pem
+!cli/roots/nvidia/NVIDIA_Device_Identity_CA.pem
+!cli/roots/nvidia/NVIDIA_CoRIM_signing_Root_CA.pem
 *.pfx
 
 # playwright-cli session artifacts (snapshots, traces); .playwright/ config IS committed
