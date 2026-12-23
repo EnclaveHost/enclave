@@ -52,7 +52,7 @@ export function launchOfImage(dir) {
  *   hostd(op, name) -> the host service's answer   hostProof.get() -> this boot's attach session   policy -> {ekRoots, images}
  */
 export async function runLinuxHostApp({ deploymentId, versionConfig, frontPort, imageDir, guestsDir = '/run/enclave/guests', gateways, maxBytes,
-  hostd, hostProof, policy, hostname, memoryMiB, cpus, fetch = globalThis.fetch, probe = probeGuest, fetchImageImpl = fetchImage,
+  hostd, hostProof, policy, hostname, memoryMiB, cpus, gpu = null, fetch = globalThis.fetch, probe = probeGuest, fetchImageImpl = fetchImage,
   open = (port) => new Promise((res, rej) => { const s = net.connect(port, '127.0.0.1', () => res(s)); s.once('error', rej); }),
   waitMs = 180_000, everyMs = 2000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now, log = () => {} }) {
   if (!DEPLOYMENT.test(deploymentId || '') || /^0x0{64}$/.test(deploymentId)) throw new Error('a deployment id is required');
@@ -72,6 +72,12 @@ export async function runLinuxHostApp({ deploymentId, versionConfig, frontPort, 
   const put = (n, v) => fs.writeFileSync(path.join(g, n), String(v) + '\n', { mode: 0o600 });
   put('cmdline', cmdline); put('deployment', deploymentId); put('svn', listed.guestSvn); put('front-port', frontPort);
   if (memoryMiB) put('memory-mib', memoryMiB); if (cpus) put('cpus', cpus);
+  // a share of a card: hostd gives the guest a vsock route to that card's Shield worker (hostd.mjs gpuShareArgs)
+  if (gpu) {
+    if (!Number.isInteger(gpu.card) || gpu.card < 0 || gpu.card > 15 || !Number.isInteger(gpu.milli) || gpu.milli < 1 || gpu.milli > 1000 || !Number.isInteger(gpu.vramMiB) || gpu.vramMiB < 1)
+      throw new Error('a GPU share is a card 0-15, 1-1000 thousandths and its VRAM in MiB');
+    put('gpu-share', `${gpu.card} ${gpu.milli} ${gpu.vramMiB}`);
+  }
   const started = await hostd('launch', name);
   if (!started?.ok) throw new Error('the host service refused the launch: ' + (started?.error || 'no answer'));
   const stop = async (why) => { try { await hostd('stop', name); } catch { /* it is gone or going */ } fs.rmSync(g, { recursive: true, force: true }); throw new Error(why); };

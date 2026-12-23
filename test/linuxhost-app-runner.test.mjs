@@ -44,6 +44,16 @@ test("a listed launch is fetched, started through the host service and admitted 
   assert.equal(launchOfImage(path.join(w.dir, "images", JSON.parse(w.versionConfig).image.rootHash)).launchDigest, w.launchDigest);
 });
 
+test("a share of a card reaches the host service as the guest's gpu-share file, and a malformed share starts nothing", async () => {
+  const w = world(), name = guestNameFor(DEP);
+  await runLinuxHostApp({ ...w.opts(), gpu: { card: 7, milli: 500, vramMiB: 8184 } });
+  assert.equal(fs.readFileSync(path.join(w.dir, "guests", name, "gpu-share"), "utf8"), "7 500 8184\n");
+  const w2 = world();
+  for (const bad of [{ card: 16, milli: 500, vramMiB: 1 }, { card: 0, milli: 0, vramMiB: 1 }, { card: 0, milli: 500, vramMiB: 0 }, { card: "0", milli: 500, vramMiB: 1 }])
+    await assert.rejects(runLinuxHostApp({ ...w2.opts(), gpu: bad }), /GPU share/, JSON.stringify(bad));
+  assert.equal(w2.calls.some((c) => c[0] === "launch"), false);
+});
+
 test("nothing starts for a launch the version does not list, or a version with no Linux host launch", async () => {
   const w = world({ listOther: true });
   await assert.rejects(runLinuxHostApp(w.opts()), /is not one the version lists/);

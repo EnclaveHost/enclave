@@ -3,6 +3,13 @@
 //
 //	-relay vsock:PORT@CID=vsock:CID:PORT   accept on the host's vsock PORT from that one CID only, dial the other side
 //	-relay unix:PATH=vsock:CID:PORT        accept on a unix socket (a guest's QEMU opening a model volume over NBD)
+//	-share vsock:PORT=FILE                 GPU SHARES: accept on the host's vsock PORT from any guest FILE lists, and dial
+//	                                       the owner's system (CID 3) on the port FILE gives that guest
+//
+// A share switch exists because every leased guest dials the same fixed port (its measured image says which), so one
+// listener serves them all. FILE is hostd's table, one "CID PORT" line per guest that booked a share of a card, PORT
+// being its card's Shield worker in the owner's system; it is read again for every connection, so a guest that ended
+// (or was never listed) is refused at once. A CID it does not list, or lists twice, gets nothing.
 //
 // Every connection is checked against the CID its relay names, so a guest reaches only the owner ports it was given,
 // and only the owner's system reaches the guest's front. It holds no key and reads nothing: what it carries is TLS,
@@ -155,14 +162,100 @@ func serve(r relay, ln net.Listener, logf func(string, ...any)) {
 	}
 }
 
+// shareDest is where FILE sends a connection from cid: its one line's port, or false
+func shareDest(table []byte, cid uint32) (uint32, bool) {
+	var port uint32
+	found := 0
+	for _, line := range strings.Split(string(table), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		c, err := strconv.ParseUint(f[0], 10, 32)
+		if err != nil || uint32(c) != cid {
+			continue
+		}
+		p, err := vsockPort(f[1], 1024)
+		if err != nil {
+			return 0, false
+		}
+		port, found = p, found+1
+	}
+	return port, found == 1
+}
+
+// parseShare reads -share vsock:PORT=FILE
+func parseShare(spec string) (uint32, string, error) {
+	l, file, ok := strings.Cut(spec, "=")
+	if !ok || !strings.HasPrefix(l, "vsock:") || !strings.HasPrefix(file, "/") {
+		return 0, "", fmt.Errorf("%q: vsock:PORT=/ABSOLUTE/FILE", spec)
+	}
+	port, err := vsockPort(strings.TrimPrefix(l, "vsock:"), 1024)
+	return port, file, err
+}
+
+func serveShare(file string, ln net.Listener, logf func(string, ...any)) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			logf("listener ended: %v", err)
+			return
+		}
+		a, ok := c.RemoteAddr().(vsock.Addr)
+		table, rerr := os.ReadFile(file)
+		var port uint32
+		if ok && rerr == nil && a.CID >= 3 && a.CID != OwnerCID {
+			port, ok = shareDest(table, a.CID)
+		} else {
+			ok = false
+		}
+		if !ok {
+			logf("refused %v: no share of a card", c.RemoteAddr())
+			c.Close()
+			continue
+		}
+		go func(c net.Conn, cid, port uint32) {
+			defer c.Close()
+			up, err := vsock.Dial(OwnerCID, port)
+			if err != nil {
+				logf("dial %d:%d for CID %d: %v", OwnerCID, port, cid, err)
+				return
+			}
+			defer up.Close()
+			splice(c, up)
+		}(c, a.CID, port)
+	}
+}
+
+// OwnerCID is the owner's system (owner-guest.sh), where the cards and their Shield workers are
+const OwnerCID = 3
+
 func main() {
 	var rs relays
+	var share string
+	flag.StringVar(&share, "share", "", "vsock:PORT=FILE: the GPU share switch (one per host)")
 	flag.Var(&rs, "relay", "vsock:PORT@CID=vsock:CID:PORT or unix:PATH=vsock:CID:PORT (repeatable)")
 	flag.BoolVar(&loopback, "loopback", false, "a rehearsal on one machine: CID 1 (this machine) may be a peer or a destination")
 	flag.Parse()
-	if len(rs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: vsockrelay -relay LISTEN=vsock:CID:PORT [-relay ...]")
+	if len(rs) == 0 && share == "" {
+		fmt.Fprintln(os.Stderr, "usage: vsockrelay -relay LISTEN=vsock:CID:PORT [-relay ...] | -share vsock:PORT=FILE")
 		os.Exit(2)
+	}
+	if share != "" {
+		port, file, err := parseShare(share)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "vsockrelay:", err)
+			os.Exit(2)
+		}
+		ln, err := vsock.Listen(port)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vsockrelay: share %s: %v\n", share, err)
+			os.Exit(1)
+		}
+		fmt.Printf("vsockrelay: share %s\n", share)
+		go serveShare(file, ln, func(f string, a ...any) {
+			fmt.Printf("vsockrelay %s share: %s\n", time.Now().UTC().Format("15:04:05"), fmt.Sprintf(f, a...))
+		})
 	}
 	for _, s := range rs {
 		r, err := parse(s)

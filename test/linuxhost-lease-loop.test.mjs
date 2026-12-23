@@ -124,7 +124,13 @@ test("one slot holds one guest", async () => {
 
 test("the owner's hosting settings: only https gateways, owner-only unless the market is named, bounded numbers", async () => {
   const { parseAppsConf } = await import("../linux/host/leased.mjs");
-  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 1, gateways: [], directories: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
+  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 1, gpuCards: [], gpuPricePerSec6: 0, gateways: [], directories: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
+  // the cards whose shares are sold: by VRAM, a list or N x size; $0.10 a card-hour unless the owner names a price
+  assert.deepEqual([parseAppsConf("gpu-cards=10x16368\n").gpuCards.length, parseAppsConf("gpu-cards=10x16368\n").gpuPricePerSec6], [10, 28]);
+  assert.deepEqual(parseAppsConf("gpu-cards=16368,8192\ngpu-price-per-sec6=40\n").gpuCards, [16368, 8192]);
+  assert.equal(parseAppsConf("gpu-cards=16368,8192\ngpu-price-per-sec6=40\n").gpuPricePerSec6, 40);
+  for (const bad of ["gpu-cards=17x16368", "gpu-cards=0x16368", "gpu-cards=16368,", "gpu-cards=100", "gpu-cards=abc", "gpu-cards=2x99999999"])
+    assert.deepEqual([parseAppsConf(bad + "\n").gpuCards, parseAppsConf(bad + "\n").gpuPricePerSec6], [[], 0], bad);
   const c = parseAppsConf("gateways=https://gw.example/ipfs/,http://plain.example/ipfs/,https://other.example:8443/\nscope=market\nslots=99\nmemory-mib=4096\n");
   assert.deepEqual(c.gateways, ["https://gw.example/ipfs/", "https://other.example:8443/"]);
   assert.equal(c.scope, "market"); assert.equal(c.slots, 16); assert.equal(c.memoryMiB, 4096);

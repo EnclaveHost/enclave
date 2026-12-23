@@ -66,8 +66,11 @@ test("the options: public, active, CPU only, the backend named in so many words,
   for (const [o, re] of [[{ configCid: "" }, /does not name/], [{ configCid: "{}" }, /does not name/], [{ configCid: '{"isolation":{}}' }, /does not name/],
     [{ configCid: '{"isolation":{"require":"hyperv-partition-per-app"}}' }, /does not name/], [{ configCid: '{"isolation":{"require":"snp-guest-per-app"}}' }, /does not name/],
     [{ configCid: '{"isolation":{"require":"linux-host-vm","cpuTee":true}}' }, /TEE/], [{ configCid: '{"isolation":{"require":"linux-host-vm","other":1}}' }, /does not name/],
-    [{ configCid: "not json" }, /not JSON/], [{ isPublic: false }, /public/], [{ active: false }, /not active/], [{ gpuMilli: 250 }, /no GPU/]])
+    [{ configCid: "not json" }, /not JSON/], [{ isPublic: false }, /public/], [{ active: false }, /not active/], [{ gpuMilli: 1001 }, /at most one whole card/],
+    [{ gpuMilli: 2.5 }, /at most one whole card/], [{ gpuMilli: -1 }, /at most one whole card/]])
     assert.match(linuxHostMarketRefusal({ ...ok, ...o }), re, JSON.stringify(o));
+  // a share of a card, up to one whole card: the host claims it only when one of its cards has the share left
+  for (const g of [1, 250, 1000]) assert.equal(linuxHostMarketRefusal({ ...ok, gpuMilli: g }), null, String(g));
 });
 
 test("an app is served on its own fresh report, for its lease and no longer than the verdict", async () => {

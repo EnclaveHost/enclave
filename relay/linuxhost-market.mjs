@@ -37,7 +37,10 @@ const fingerprint = (d) => JSON.stringify([String(d.id).toLowerCase(), String(d.
 export function linuxHostMarketRefusal(d) {
   if (!d || d.active !== true) return "the deployment is not active";
   if (d.isPublic !== true) return "only public deployments are served by a Linux Shield host";
-  if (Number(d.gpuMilli) !== 0) return "a Linux Shield host offers no GPU";
+  // a share of a card (thousandths of one card): the host claims it only when one of its cards has that share left and
+  // routes the guest to that card's Shield worker (network/linuxhost-lease-loop.mjs); more than one card is no share
+  const g = Number(d.gpuMilli);
+  if (!Number.isInteger(g) || g < 0 || g > 1000) return "a Linux Shield host sells at most one whole card to a deployment";
   let env; try { env = JSON.parse(String(d.configCid || "").trim() || "null"); } catch { return "the options envelope is not JSON"; }
   if (!env || typeof env !== "object" || Array.isArray(env)) return `the deployment does not name ${LINUXHOST_MARKET_BACKEND}`;
   const iso = env.isolation;

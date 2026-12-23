@@ -566,6 +566,37 @@ offers one slot of 2 vCPUs and 1 GB, taken by its own test app); gas on its oper
 price; the site's control that writes `linux-host-vm` for a buyer who chose this host, and a site release; an app
 version in the catalog that lists a Linux host launch; and stage 4's independent review, including the test that
 the owner's guest cannot read a tenant guest. No GPU is offered: the cards are passed to the owner's guest.
+(Superseded by the next section: the cards' shares are sold, and the cards stay with the owner's guest.)
+
+## GPU shares, in source (2026-12-23; host side only, not deployed)
+
+The owner's direction: rented apps use the host's cards the way every Enclave host sells them, as shares of a card,
+through Shield's workers. "The GPU is never passed through to the VM, the entire design is based on shares of the
+GPUs", and masking is the app's option. The cards stay with the owner's guest, which runs the workers.
+
+- **The offer.** `apps.conf` `gpu-cards=10x16368` (each card's VRAM in MiB, a list or N x size, up to 16) and
+  `gpu-price-per-sec6` (one whole card; default 28 micro-USDC a second, $0.10 an hour). The host registers that
+  price (or re-prices, its operator's own transaction) and its availability says `gpu: true`, `cards`, `cardVramGb`,
+  `gpuShareFree` (the largest share one card has left), `usedGpuShare`, `vramFreeGb`, `gpuPool: "shares"` and
+  `askGpuPricePerSec6` (`host-capacity.mjs`).
+- **Booking.** A deployment's `gpuMilli` is thousandths of ONE card. The lease loop puts it on the fullest card it
+  still fits on, so whole cards stay free for whole-card asks; the claim policy reads the same figures before any
+  gas; a start that fails holds no share; `{"gpu":{"optional":true}}` runs on cores when none is free
+  (`network/linuxhost-lease-loop.mjs`). The relay's tenant lane now routes deployments of up to one card.
+- **The route.** The runner leaves `gpu-share` ("CARD MILLI VRAM_MIB") beside the guest's files; hostd gives that
+  guest a vsock device of its own and a line in the share switch's table. The switch (`vsockrelay -share
+  vsock:9720=/run/enclave/gpu-shares`, one per host, its own user id) accepts on port 9720 only from a CID the table
+  lists once, re-reading the table for every connection, and dials the owner's system (CID 3) on 9730+CARD. Owner
+  launches may not use 9720 or 9730-9745, and nothing uses 9501/9502.
+- **The workers.** `linux/host/owner-gpu-workers.sh start` in the owner's system: one Shield worker per card on
+  127.0.0.1:19730+N and a forwarder (local-forward, `-cid 2`: only the host) from vsock 9730+N.
+
+**Not done, and needed before any rented app uses a share.** No leased guest image reaches a worker yet: the per-app
+guest's Shield broker that dials a host port is built only for local runs (`shieldbroker-local`, `-tags=localrun`),
+and the front on a Linux host refuses every non-zero deployment. A lease build of that broker (dialing CID 2 port
+9720, its budget from the measured image) and a release path for leased guests on this tier are the guest side. The
+VRAM a guest may hold is bounded by its own measured budget and by each worker's card budget, not per guest by the
+worker. Masking off for rented apps exists nowhere yet (it is a local-run feature on every tier).
 
 ## The host's compute figure, in source (2026-12-07)
 

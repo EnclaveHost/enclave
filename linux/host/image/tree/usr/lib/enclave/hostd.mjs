@@ -10,7 +10,9 @@
 //                Optional beside them: root.img and root.verity (the app image's disks, given to the guest read-only
 //                as virtio disks with the serials its init looks for, ROOT-DATA and ROOT-HASH), front-port (a
 //                loopback port of the HOST forwarded to the guest's front on 8443, with a network for the guest
-//                through QEMU's address translation), memory-mib and cpus.
+//                through QEMU's address translation), memory-mib and cpus, and gpu-share ("CARD MILLI VRAM_MIB": the
+//                share of a card the lease bought; the guest gets a vsock device and the share switch sends its
+//                connections on port 9720 to that card's Shield worker in the owner's system, and nowhere else).
 //   a guest      /run/enclave/guests/NAME/{kernel,initrd,cmdline,deployment[,svn]} put there by whoever asks for the
 //                launch. hostd hashes the three files itself, starts QEMU with exactly those files, and remembers the
 //                launch digest and deployment for that process. The guest reaches hostd through a virtio serial port
@@ -34,7 +36,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import { signLinuxHostReport, linuxHostLaunchDigest } from "./linuxhost-report.mjs";
-import { FrameReader, encodeFrame, IDLE_MS, MAX_PAYLOAD, FILES, MAX_FILE, OWNER_CID, validateSpec, checkName, relayArgs, ownerQemuArgs } from "./owner-port.mjs";
+import { FrameReader, encodeFrame, IDLE_MS, MAX_PAYLOAD, FILES, MAX_FILE, OWNER_CID, validateSpec, checkName, relayArgs, ownerQemuArgs, GPU_SHARE_PORT, parseGpuShare, gpuShareTable } from "./owner-port.mjs";
 
 // REHEARSAL: started by a user other than root, this is a test of the owner path on a workstation (test/
 // linuxhost-owner-rehearsal.mjs), never a host: its state is under ENCLAVE_HOSTD_RUN, guests are not confined under
@@ -109,6 +111,15 @@ function launch(name) {
   if (fs.existsSync(f("root.img")) && fs.existsSync(f("root.verity")))
     extra.push("-drive", `file=${f("root.img")},if=none,id=rootd,format=raw,readonly=on`, "-device", "virtio-blk-pci,drive=rootd,serial=ROOT-DATA",
                "-drive", `file=${f("root.verity")},if=none,id=rooth,format=raw,readonly=on`, "-device", "virtio-blk-pci,drive=rooth,serial=ROOT-HASH");
+  // a share of a card: a vsock device of its own, and a line in the share switch's table while it runs
+  let share = null;
+  if (fs.existsSync(f("gpu-share"))) {
+    share = parseGpuShare(fs.readFileSync(f("gpu-share"), "utf8"));
+    if (!share) { g.server.close(); throw new Error("the gpu-share file is not CARD MILLI VRAM_MIB"); }
+    if (!shareSwitch()) { g.server.close(); throw new Error("this host's GPU share switch is not running"); }
+    g.cid = nextCid++; g.share = share;
+    extra.push("-device", `vhost-vsock-pci,guest-cid=${g.cid}`);
+  }
   const frontPort = num("front-port", 1024, 65535, 0);
   if (frontPort) extra.push("-netdev", `user,id=n0,hostfwd=tcp:127.0.0.1:${frontPort}-:8443`, "-device", "virtio-net-pci,netdev=n0");
   // everything the guest's QEMU may touch becomes that user's, and nothing else is
@@ -119,8 +130,9 @@ function launch(name) {
     "-kernel", f("kernel.boot"), "-initrd", f("initrd.boot"), "-append", cmdline, "-serial", `file:${f("console.log")}`,
     "-device", "virtio-serial-pci", "-chardev", `socket,id=rep,path=${f("report.sock")}`, "-device", "virtserialport,chardev=rep,name=enclave.report", "-device", "virtio-rng-pci", ...extra],
     { stdio: ["ignore", "inherit", "inherit"], uid, gid: KVM_GID, cwd: "/", env: { PATH: "/usr/bin:/bin" } });
-  g.child.on("exit", (code) => { log(`guest ${name} ended (${code}) after ${g.reports} report(s)`); g.server.close(); guests.delete(name); });
+  g.child.on("exit", (code) => { log(`guest ${name} ended (${code}) after ${g.reports} report(s)`); g.server.close(); guests.delete(name); if (g.share) writeShareTable(); });
   guests.set(name, g);
+  if (g.share) { writeShareTable(); log(`guest ${name}: ${g.share.milli / 10}% of card ${g.share.card} (${g.share.vramMiB} MiB), vsock CID ${g.cid}`); }
   g.uid = uid;
   log(`guest ${name} started as user ${uid}, sandboxed: launch ${g.launch.toString("hex")}, deployment ${dep}`);
   return { launch: g.launch.toString("hex"), deployment: dep };
@@ -129,6 +141,24 @@ function launch(name) {
 // ---- owner launches (docs/design/linux-shield-local-run.md): the machine owner's own app guests, asked for through
 // the owner port. Never a lease: the report names a zero deployment, and the guest is reached only over vsock through
 // relays that check the peer. Its files are kept apart from the tenant guests', under OWNER.
+// ---- the GPU share switch: one vsockrelay -share for the host, started at the first share, as a user of its own. It
+// reads SHARES for every connection, so a guest's line goes the moment the guest does.
+const SHARES = `${RUN}/gpu-shares`;
+let switchProc = null;
+function writeShareTable() {
+  const rows = [...guests.values()].filter((x) => x.share && !x.owner).map((x) => ({ cid: x.cid, card: x.share.card }));
+  fs.writeFileSync(`${SHARES}.new`, gpuShareTable(rows), { mode: 0o644 }); fs.renameSync(`${SHARES}.new`, SHARES);
+}
+function shareSwitch() {
+  if (switchProc && switchProc.exitCode === null) return true;
+  if (!fs.existsSync(SHARES)) fs.writeFileSync(SHARES, "", { mode: 0o644 });
+  const uid = nextUid++;
+  switchProc = spawn(REHEARSAL ? process.env.ENCLAVE_VSOCKRELAY : "/usr/lib/enclave/vsockrelay", ["-share", `vsock:${GPU_SHARE_PORT}=${SHARES}`],
+    { stdio: ["ignore", "inherit", "inherit"], ...(REHEARSAL ? {} : { uid, gid: uid }), cwd: "/", env: { PATH: "/usr/bin:/bin" } });
+  switchProc.on("exit", (code) => log(`the GPU share switch ended (${code})`));
+  log(`the GPU share switch listens on vsock ${GPU_SHARE_PORT} as user ${uid}`);
+  return true;
+}
 const OWNER = `${RUN}/owner`, ZERO_DEPLOYMENT = Buffer.alloc(32);
 fs.mkdirSync(OWNER, { recursive: true, mode: 0o700 }); fs.chmodSync(OWNER, 0o711);
 let nextCid = 100;           // owner guests' vsock CIDs, never reused in a boot (the owner's system is CID 3)
@@ -264,4 +294,4 @@ net.createServer((c) => {
     c.end(JSON.stringify(out) + "\n"); });
   c.on("error", () => {});
 }).listen(`${RUN}/hostd.sock`, () => { fs.chmodSync(`${RUN}/hostd.sock`, 0o600); log("ready"); });
-process.on("SIGTERM", () => { for (const g of guests.values()) { g.child.kill("SIGTERM"); g.relay?.kill("SIGTERM"); } setTimeout(() => process.exit(0), 1500); });
+process.on("SIGTERM", () => { for (const g of guests.values()) { g.child.kill("SIGTERM"); g.relay?.kill("SIGTERM"); } switchProc?.kill("SIGTERM"); setTimeout(() => process.exit(0), 1500); });

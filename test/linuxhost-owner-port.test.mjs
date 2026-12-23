@@ -78,3 +78,15 @@ test("names", () => {
   assert.equal(checkName("eyesoff-ai"), "eyesoff-ai");
   for (const n of ["", "-x", "A", "a/b", "a".repeat(33), "../x"]) assert.throws(() => checkName(n));
 });
+
+test("GPU shares: a guest's share file is CARD MILLI VRAM_MIB, the switch's table sends each guest to its card's worker port, and owner launches never use those ports", async () => {
+  const { parseGpuShare, gpuShareTable, validateSpec, GPU_SHARE_PORT, GPU_CARD_PORT_BASE } = await import("../linux/host/image/tree/usr/lib/enclave/owner-port.mjs");
+  assert.deepEqual(parseGpuShare("3 500 8184\n"), { card: 3, milli: 500, vramMiB: 8184 });
+  for (const bad of ["", "3 500", "16 500 8184", "3 0 8184", "3 1001 8184", "3 500 0", "-1 500 8184", "3 500 8184 extra", "3  500 8184"]) assert.equal(parseGpuShare(bad), null, JSON.stringify(bad));
+  assert.equal(gpuShareTable([{ cid: 100, card: 0 }, { cid: 101, card: 9 }]), `100 ${GPU_CARD_PORT_BASE}\n101 ${GPU_CARD_PORT_BASE + 9}\n`);
+  const spec = { memoryMiB: 1024, cpus: 2, frontPort: 20443, routes: [], volumes: [] };
+  assert.doesNotThrow(() => validateSpec(spec));
+  for (const p of [GPU_SHARE_PORT, GPU_CARD_PORT_BASE, GPU_CARD_PORT_BASE + 15])
+    assert.throws(() => validateSpec({ ...spec, routes: [p] }), /GPU shares/, String(p));
+  assert.doesNotThrow(() => validateSpec({ ...spec, routes: [GPU_CARD_PORT_BASE + 16] }));
+});

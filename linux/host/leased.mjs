@@ -19,6 +19,10 @@
 // With checkers it also keeps the network agent (enclave-network-agent.service: network/privacy-agent.mjs, bundled)
 // told which apps run here, and gets each guest's own key a certificate for its name (network/linuxhost-app-serve.mjs).
 //   cpu-price-per-sec6=N                what this host asks per second for the whole machine (default 12)
+//   gpu-cards=MIB[,MIB...] | N x MIB    the cards whose shares this host sells, by VRAM in MiB (up to 16; "10x16368"):
+//                                       each guest that bought a share is routed to the Shield worker of its card,
+//                                       which the owner's system runs (linux/host/owner-gpu-workers.sh). None by default.
+//   gpu-price-per-sec6=N                what one WHOLE card costs per second, micro-USDC (default 28: $0.10 an hour)
 // The operator key and the proof key are this host's own (made at boot when apps.conf first appears); neither holds funds. A host the
 // registry does not know registers itself through the relay's paymaster route (windows/node/sponsor.mjs, as the
 // Shield host on Windows does): once per TPM, for the key its attach named. It never sends a registration it would
@@ -74,12 +78,23 @@ export async function measureHostCompute({ slots, cpus }, { measure = measureGfl
 const RUN = process.env.ENCLAVE_RUN || "/run/enclave", BOOT = `${RUN}/boot`, LIB = process.env.ENCLAVE_LIB || "/usr/lib/enclave";
 const log = (m) => console.log(`[enclave leases] ${m}`);
 const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return ""; } };
+// $0.10 per card-hour in micro-USDC per second, rounded up to a whole unit (the registry takes whole units)
+export const DEFAULT_GPU_PRICE_PER_SEC6 = 28;
+/** gpu-cards: "16368,16368" or "10x16368" (MiB each, 256 to 1 Mi); anything malformed offers no card. */
+export function parseGpuCards(v) {
+  const t = String(v || "").trim(); if (!t) return [];
+  const n = /^([0-9]{1,2})x([0-9]{3,7})$/.exec(t);
+  const cards = n ? new Array(Number(n[1])).fill(Number(n[2])) : t.split(",").map((x) => (/^[0-9]{3,7}$/.test(x) ? Number(x) : NaN));
+  return cards.length >= 1 && cards.length <= 16 && cards.every((c) => Number.isInteger(c) && c >= 256 && c <= 1 << 20) ? cards : [];
+}
 export function parseAppsConf(text) {
   const pick = (re, d) => { const m = re.exec(text); return m ? m[1] : d; }, int = (k, d, lo, hi) => Math.min(Math.max(Number(pick(new RegExp(`^${k}=([0-9]{1,6})$`, "m"), d)), lo), hi);
   const gateways = pick(/^gateways=(\S{1,2000})$/m, "").split(",").filter((g) => /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?\/(?:[A-Za-z0-9._-]+\/)*$/.test(g));
   const list = (k, re) => pick(new RegExp(`^${k}=(\\S{1,2000})$`, "m"), "").split(",").filter((x) => re.test(x));
   const slots = int("slots", 1, 1, 16), memoryMiB = int("memory-mib", 1024, 256, 65536), cpus = int("cpus", 2, 1, 64);
-  return { cpuPricePerSec6: int("cpu-price-per-sec6", defaultCpuPricePerSec6({ slots, cpus, memoryMiB }), 1, 1000000), gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots,
+  const gpuCards = parseGpuCards(pick(/^gpu-cards=(\S{1,200})$/m, ""));
+  return { cpuPricePerSec6: int("cpu-price-per-sec6", defaultCpuPricePerSec6({ slots, cpus, memoryMiB }), 1, 1000000), gpuCards,
+    gpuPricePerSec6: gpuCards.length ? int("gpu-price-per-sec6", DEFAULT_GPU_PRICE_PER_SEC6, 1, 1000000) : 0, gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots,
     maxBytes: int("max-image-mib", 2048, 16, 65536) * 1048576, memoryMiB, cpus };
 }
 
@@ -131,10 +146,11 @@ async function main() {
   // tunnel agent has attached with this key's signature (the relay sponsors only the key the attach named).
   const rpcs = conf.rpc.length ? conf.rpc : ["https://base-rpc.publicnode.com"], client = createPublicClient({ chain: base, transport: http(rpcs[0]) });
   let registryPrice = null;   // what the ledger charges for the whole offer: the registry's figure, never the setting's
+  let registryGpuPrice = null; // and for one whole card
   for (let wait = 60_000; ; wait = Math.min(wait * 2, 1800_000)) {
     try {
       const e = await chain.readEnclave(enclaveId), holder = String(e.operator || "").toLowerCase();
-      registryPrice = Number(e.cpuPricePerSec6) || null;
+      registryPrice = Number(e.cpuPricePerSec6) || null; registryGpuPrice = Number(e.gpuPricePerSec6) || null;
       // the ledger refuses every claim of a host that published no proof key ("no proof key"), so a registration
       // without this host's own is not one it can work under: register() by the same operator replaces it
       const proof = chain.proofAddress ? chain.proofAddress() : null, proofPublished = !proof || String(e.proofKey || "").toLowerCase() === String(proof).toLowerCase();
@@ -144,7 +160,7 @@ async function main() {
         if (holder === address) log(`${endpoint} is registered without this host's proof key ${proof}: registering again through the paymaster, which sponsors a machine once (its owner clears an earlier sponsorship with forgetHardware)`);
         const transportKey = createPrivateKey(fs.readFileSync(`${RUN}/transport.key`));
         const r = await sponsoredRegister({ relayBase: `https://${relay}`, name, transportKey, operator: chain.operatorAccount(), client, registry: chain.addresses.registry, log,
-          args: { endpoint, repo: "EnclaveHost/enclave", measurement: "0x" + String(hostProof.current.image).slice(0, 64), cpuPricePerSec6: conf.cpuPricePerSec6, gpuPricePerSec6: 0, proofKey: proof || "0x0000000000000000000000000000000000000000" } });
+          args: { endpoint, repo: "EnclaveHost/enclave", measurement: "0x" + String(hostProof.current.image).slice(0, 64), cpuPricePerSec6: conf.cpuPricePerSec6, gpuPricePerSec6: conf.gpuPricePerSec6, proofKey: proof || "0x0000000000000000000000000000000000000000" } });
         log(`registered ${endpoint} to ${address} through the paymaster (${String(r.tx || "").slice(0, 18)}…)`);
         // the relay learns a host's hosting delegations at attach, and this host attached before it was registered:
         // attach again, now as a registered operator, so the owners who delegated to it are served from the start
@@ -162,15 +178,18 @@ async function main() {
   // what this host offers and runs, for the tunnel agent's /availability (host-capacity.mjs)
   tellCapacity = () => {
     try {
-      fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice, compute)), { mode: 0o600 });
+      const gpu = conf.gpuCards.length ? { cards: conf.gpuCards, usedMilli: leases ? leases.gpuUsedMilli() : conf.gpuCards.map(() => 0), pricePerSec6: registryGpuPrice } : null;
+      fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice, compute, gpu)), { mode: 0o600 });
       fs.renameSync(`${RUN}/capacity.json.new`, `${RUN}/capacity.json`);
     } catch (e) { log(`the capacity record was not written: ${String(e.message).slice(0, 160)}`); }
   };
   // the registry holds another price than the owner's setting (or its default): re-price, which is this operator's own
   // transaction and so needs gas on its key. Tried once a boot; until it lands the host reports the registry's price.
-  if (registryPrice && registryPrice !== conf.cpuPricePerSec6) {
-    try { await chain.setPrices(enclaveId, conf.cpuPricePerSec6, 0); log(`re-priced from ${registryPrice} to ${conf.cpuPricePerSec6} micro-USDC per second for the whole offer`); registryPrice = conf.cpuPricePerSec6; }
-    catch (e) { log(`the registry prices this host at ${registryPrice} micro-USDC per second and its setting is ${conf.cpuPricePerSec6}; re-pricing did not go through (it is this operator's own transaction): ${String(e.shortMessage || e.message).slice(0, 160)}`); }
+  if ((registryPrice && registryPrice !== conf.cpuPricePerSec6) || (registryGpuPrice || 0) !== conf.gpuPricePerSec6) {
+    try { await chain.setPrices(enclaveId, conf.cpuPricePerSec6, conf.gpuPricePerSec6);
+      log(`re-priced from ${registryPrice} to ${conf.cpuPricePerSec6} micro-USDC per second for the whole offer, and from ${registryGpuPrice || 0} to ${conf.gpuPricePerSec6} for one card`);
+      registryPrice = conf.cpuPricePerSec6; registryGpuPrice = conf.gpuPricePerSec6 || null; }
+    catch (e) { log(`the registry prices this host at ${registryPrice} (and ${registryGpuPrice || 0} a card) micro-USDC per second and its settings are ${conf.cpuPricePerSec6} (and ${conf.gpuPricePerSec6}); re-pricing did not go through (it is this operator's own transaction): ${String(e.shortMessage || e.message).slice(0, 160)}`); }
   }
   const tellAgent = async () => {
     tellCapacity();
@@ -220,12 +239,12 @@ async function main() {
     return owners;
   };
   const owners = await servedOwners();
-  leases = new LinuxHostLeases({ chain, enclaveId, hostd, stateDir: `${RUN}/leases`, owners, scope: conf.scope, slots: conf.slots, log, onChange: tellAgent,
+  leases = new LinuxHostLeases({ chain, enclaveId, hostd, stateDir: `${RUN}/leases`, owners, scope: conf.scope, slots: conf.slots, log, onChange: tellAgent, cards: conf.gpuCards,
     run: (o) => runLinuxHostApp({ ...o, imageDir: `${RUN}/images`, gateways: conf.gateways, maxBytes: conf.maxBytes, memoryMiB: conf.memoryMiB, cpus: conf.cpus, hostd, hostProof, policy, log }) });
   setInterval(async () => { try { leases.owners = new Set((await servedOwners()).map((a) => a.toLowerCase())); } catch {} }, 600_000);
   tellCapacity();
   log(`serving ${owners.length} owner(s): ${owners.join(", ")}`);
-  log(`taking leases as ${endpoint} (${enclaveId.slice(0, 10)}…), operator ${address}, scope ${conf.scope}, ${conf.slots} slot(s)`);
+  log(`taking leases as ${endpoint} (${enclaveId.slice(0, 10)}…), operator ${address}, scope ${conf.scope}, ${conf.slots} slot(s)${conf.gpuCards.length ? `, shares of ${conf.gpuCards.length} card(s) at ${conf.gpuPricePerSec6} a card` : ""}`);
   const every = (ms, what, fn) => { let on = false; const go = async () => { if (on) return; on = true; try { await fn(); } catch (e) { log(`${what} failed: ${String(e.shortMessage || e.message).slice(0, 200)}`); } finally { on = false; } }; go(); setInterval(go, ms); };
   every(30_000, "the ledger pass", () => leases.tick());
   every(30_000, "the renewal pass", () => leases.renewDue());

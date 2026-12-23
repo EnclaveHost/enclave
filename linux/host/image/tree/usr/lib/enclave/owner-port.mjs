@@ -54,10 +54,26 @@ export class FrameReader {
   }
 }
 
+// GPU SHARES (hostd.mjs gpuShare): a leased guest that booked a share of card N dials the host's vsock GPU_SHARE_PORT,
+// and the host's share switch (vsockrelay -share) sends it to GPU_CARD_PORT_BASE + N on the owner's system, where that
+// card's Shield worker listens (linux/host/owner-gpu-workers.sh). An owner launch never uses these ports.
+export const GPU_SHARE_PORT = 9720, GPU_CARD_PORT_BASE = 9730, GPU_MAX_CARDS = 16;
+const gpuReserved = (v) => v === GPU_SHARE_PORT || (v >= GPU_CARD_PORT_BASE && v < GPU_CARD_PORT_BASE + GPU_MAX_CARDS);
 const port = (v, what, lo = 1024) => {
-  if (!Number.isInteger(v) || v < lo || v > 65535 || v === 9501 || v === 9502) throw new Error(`${what}: a vsock port ${lo} to 65535, never 9501/9502`);
+  if (!Number.isInteger(v) || v < lo || v > 65535 || v === 9501 || v === 9502 || gpuReserved(v))
+    throw new Error(`${what}: a vsock port ${lo} to 65535, never 9501/9502 (production Shield workers) or ${GPU_SHARE_PORT} and ${GPU_CARD_PORT_BASE}-${GPU_CARD_PORT_BASE + GPU_MAX_CARDS - 1} (GPU shares)`);
   return v;
 };
+
+/** A guest's gpu-share file: "CARD MILLI VRAM_MIB", or null for anything else. */
+export function parseGpuShare(text) {
+  const m = /^([0-9]{1,2}) ([0-9]{1,4}) ([0-9]{1,7})\n?$/.exec(String(text || ""));
+  if (!m) return null;
+  const card = Number(m[1]), milli = Number(m[2]), vramMiB = Number(m[3]);
+  return card < GPU_MAX_CARDS && milli >= 1 && milli <= 1000 && vramMiB >= 1 ? { card, milli, vramMiB } : null;
+}
+/** The share switch's table: one "CID PORT" line per running guest that holds a share. */
+export const gpuShareTable = (shares) => shares.map(({ cid, card }) => `${cid} ${GPU_CARD_PORT_BASE + card}\n`).join("");
 
 // validateSpec: what the owner asked for, checked and normalised. `nproc` caps the vCPUs, `maxMiB` the memory.
 export function validateSpec(spec, { nproc = 64, maxMiB = 65536 } = {}) {

@@ -71,3 +71,26 @@ func TestSpliceCarriesBothWays(t *testing.T) {
 		t.Fatalf("other way: %q %v", buf, err)
 	}
 }
+
+func TestShareTableSendsEachGuestToItsOwnCard(t *testing.T) {
+	table := []byte("100 9730\n101 9733\n\n102 9501\n103 9731\n103 9732\nnot a line\n")
+	if p, ok := shareDest(table, 100); !ok || p != 9730 {
+		t.Fatalf("guest 100: %d %v", p, ok)
+	}
+	if p, ok := shareDest(table, 101); !ok || p != 9733 {
+		t.Fatalf("guest 101: %d %v", p, ok)
+	}
+	for _, c := range []uint32{102, 103, 104, 3} { // a production worker port, listed twice, not listed, the owner itself
+		if p, ok := shareDest(table, c); ok {
+			t.Errorf("CID %d sent to %d", c, p)
+		}
+	}
+	if port, file, err := parseShare("vsock:9720=/run/enclave/gpu-shares"); err != nil || port != 9720 || file != "/run/enclave/gpu-shares" {
+		t.Fatalf("parseShare: %d %q %v", port, file, err)
+	}
+	for _, bad := range []string{"vsock:9501=/x", "vsock:80=/x", "vsock:9720=relative", "tcp:9720=/x", "vsock:9720"} {
+		if _, _, err := parseShare(bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
