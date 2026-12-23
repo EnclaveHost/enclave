@@ -46,11 +46,12 @@ case "$CMD" in
     echo "started: cards $(cards), vsock ports $PORT_BASE+N"
     ;;
   stop)
-    for u in $(systemctl --user list-units --plain --no-legend 'enclave-gpu-share-*' | awk '{ print $1 }'); do systemctl --user stop "$u"; done
+    # the card workers and the forwarder only: not a unit that runs this script (enclave-gpu-share-workers.service)
+    for u in $(systemctl --user list-units --plain --no-legend 'enclave-gpu-share-*' | awk '{ print $1 }' | grep -E '^enclave-gpu-share-([0-9]+|routes)\.service$'); do systemctl --user stop "$u"; done
     echo stopped
     ;;
   status)
-    systemctl --user list-units --plain --no-legend 'enclave-gpu-share-*' || true
+    systemctl --user list-units --plain --no-legend 'enclave-gpu-share-*' | grep -E '^enclave-gpu-share-([0-9]+|routes)\.service' || true
     ;;
   *) echo "usage: $0 start|stop|status" >&2; exit 2;;
 esac
