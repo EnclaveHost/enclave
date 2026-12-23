@@ -117,6 +117,21 @@ test("a share is given back with its guest", async () => {
   assert.ok(w.sent.some((x) => x[0] === "release"));
 });
 
+test("a renewal pass while a guest is still starting leaves its lease alone (the NucBox, 12-23: KVM Box released 30 s into its image fetch)", async () => {
+  let finish; const gate = new Promise((r) => { finish = r; });
+  const w = world([dep(1, { gpuMilli: 500 })], { opts: { cards: [16368] },
+    run: async ({ deploymentId, frontPort }) => { await gate; return { name: "a" + deploymentId.slice(2, 18), frontPort }; } });
+  const pass = w.leases.tick();
+  await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  assert.deepEqual(w.leases.gpuUsedMilli(), [500], "the share is booked while it starts");
+  w.tick(500_000); await w.leases.renewDue();
+  const released = w.sent.some((x) => x[0] === "release");
+  finish(); await pass;
+  assert.equal(released, false, "not released while starting");
+  assert.deepEqual(w.leases.gpuUsedMilli(), [500], "counted once when running");
+  assert.equal(w.leases.apps.size, 1);
+});
+
 test("one slot holds one guest", async () => {
   const w = world([dep(1), dep(2)]); await w.leases.tick();
   assert.deepEqual(w.sent, [["claim", dep(1).id]]);

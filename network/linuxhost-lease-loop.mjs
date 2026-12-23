@@ -64,6 +64,7 @@ export class LinuxHostLeases {
     if (!Array.isArray(cards) || cards.length > 16 || !cards.every((v) => Number.isInteger(v) && v >= 256)) throw new Error('cards: up to 16 VRAM sizes in MiB');
     this.cards = [...cards];
     this.apps = new Map();      // id -> { name, port, appRef, since, gpu: { card, milli, vramMiB } | null }
+    this.starting = new Map();  // id -> its share while its guest starts: booked, but not an app the passes renew or route
     this.refused = new Map();   // id -> { reason, until }: not asked again before `until`
     this.busy = false;
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -82,7 +83,7 @@ export class LinuxHostLeases {
   async #changed() { if (this.onChange) try { await this.#read(this.onChange(), 'telling the network agent'); } catch (e) { this.log('telling the network agent failed: ' + String(e.message).slice(0, 160)); } }
   #port() { const used = new Set([...this.apps.values()].map((a) => a.port)); for (let p = this.portBase; ; p++) if (!used.has(p)) return p; }
   /** Thousandths of each card booked by the guests running now. */
-  gpuUsedMilli() { const u = this.cards.map(() => 0); for (const a of this.apps.values()) if (a.gpu) u[a.gpu.card] += a.gpu.milli; return u; }
+  gpuUsedMilli() { const u = this.cards.map(() => 0); for (const g of [...[...this.apps.values()].map((a) => a.gpu), ...this.starting.values()]) if (g) u[g.card] += g.milli; return u; }
   /** What the claim policy reads: the smallest card's size and the largest share one card has left; none without cards. */
   gpuCapacity() {
     if (!this.cards.length) return undefined;
@@ -156,17 +157,19 @@ export class LinuxHostLeases {
       this.#refuse(id, `it asks for ${milli / 10}% of a card and no card has that much left`);
       await this.#release(id, 'no card has its share left'); return;
     }
-    const placeholder = { name: guestNameFor(id), port, gpu, starting: true };
-    this.apps.set(id, placeholder);
+    // booked while the guest starts, apart from the running apps: the renewal pass releases an app whose guest hostd
+    // does not list, and a guest that is still fetching its image is not listed yet (the NucBox, 12-23)
+    if (gpu) this.starting.set(id, gpu);
     try {
       const r = await this.#within(this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port, ...(gpu ? { gpu } : {}) }), this.startMs, 'the guest\'s start');
       this.apps.set(id, { name: r.name, port, appRef: d.appRef, configCid: String(d.configCid ?? ''), versionConfig: String(version.config), spkiSha256: r.spkiSha256, since: this.now(), gpu });
+      this.starting.delete(id);
       fs.writeFileSync(this.#routeFile(id), JSON.stringify({ deploymentId: id, appRef: d.appRef, port }) + '\n', { mode: 0o600 });
       this.log(`${id.slice(0, 10)}: running as ${r.name}, front on ${port}${gpu ? `, ${gpu.milli / 10}% of card ${gpu.card} (${gpu.vramMiB} MiB)` : ''}`);
       await this.#changed();
     } catch (e) {
       // a lease for a guest that is not running is given back at once: the tenant's money is not held for nothing
-      if (this.apps.get(id) === placeholder) this.apps.delete(id);
+      this.starting.delete(id);
       this.#refuse(id, 'it did not start: ' + String(e.message).slice(0, 200));
       await this.#release(id, 'the guest did not start');
     }
