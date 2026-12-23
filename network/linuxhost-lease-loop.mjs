@@ -15,6 +15,12 @@
 //   the ledger    claimableBy, asked last, before the one transaction that costs gas.
 // What it never does: start a guest it holds no lease for, or keep a lease for a guest that is not running.
 //
+// GPU shares: with `cards` (the VRAM of each card this host offers, in MiB) a deployment that bought gpuMilli (thousandths of
+// ONE card) is given that share of one card, the fullest card it still fits on, so whole cards stay free for whole-card
+// asks. The share goes to the runner ({card, milli, vramMiB}); hostd runs the guest's Shield worker on that card within
+// that VRAM. A deployment that marked its GPU optional and finds no share free runs without one. The ledger's claim
+// policy reads the same figures (cardGb, gpuShareFree), so nothing is claimed that has no share to run on.
+//
 // For the network agent a running app leaves <stateDir>/<id>.route.json {deploymentId, appRef, port}, the shape the
 // SNP whole-VM manager leaves; it is removed before the lease is given back.
 import fs from 'node:fs';
@@ -43,18 +49,21 @@ export class LinuxHostLeases {
    * chain: windows/node/chain.mjs (or a stand-in with the same functions)   enclaveId: this host's registry id
    * run({deploymentId, versionConfig, frontPort}) -> runLinuxHostApp's result   hostd(op, name) -> the host service
    * owners: addresses served in owner-only scope   slots: guests at once   portBase: first loopback front port
+   * cards: the VRAM (MiB) of each card offered as shares, or none
    */
   // stepMs: a read of the ledger, the catalog or the host service; sendMs: a lease transaction through its relays; startMs:
   // a guest's start, its image fetch included. Every awaited step is bounded, because a pass waits for its steps and the
   // next pass waits for the last one (linux/host/leased.mjs every): one call that never settles would stop every later
   // pass, which happened on the NucBox on 2026-12-09 (no claim from 20:12Z until a restart).
   constructor({ chain, enclaveId, run, hostd, stateDir, owners = [], scope = 'owner-only', slots = 1, portBase = 18443, retryMs = 15 * 60_000, renewFallbackMs = 120_000, now = Date.now, log = () => {}, onChange = null,
-    stepMs = 120_000, sendMs = 600_000, startMs = 45 * 60_000 }) {
+    stepMs = 120_000, sendMs = 600_000, startMs = 45 * 60_000, cards = [] }) {
     if (!chain || !/^0x[0-9a-f]{64}$/.test(enclaveId || '') || typeof run !== 'function' || typeof hostd !== 'function' || !stateDir) throw new Error('the chain, this host\'s id, the runner, the host service and a state directory are required');
     if (!['owner-only', 'market'].includes(scope)) throw new Error('scope is owner-only or market');
     Object.assign(this, { chain, enclaveId, run, hostd, stateDir, scope, slots, portBase, retryMs, renewFallbackMs, now, log, onChange, stepMs, sendMs, startMs });
     this.owners = new Set(owners.map((a) => String(a).toLowerCase()));
-    this.apps = new Map();      // id -> { name, port, appRef, since }
+    if (!Array.isArray(cards) || cards.length > 16 || !cards.every((v) => Number.isInteger(v) && v >= 256)) throw new Error('cards: up to 16 VRAM sizes in MiB');
+    this.cards = [...cards];
+    this.apps = new Map();      // id -> { name, port, appRef, since, gpu: { card, milli, vramMiB } | null }
     this.refused = new Map();   // id -> { reason, until }: not asked again before `until`
     this.busy = false;
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -72,6 +81,28 @@ export class LinuxHostLeases {
   // whoever serves the apps (the network agent's configuration) hears of every start and every end; its failure is its own
   async #changed() { if (this.onChange) try { await this.#read(this.onChange(), 'telling the network agent'); } catch (e) { this.log('telling the network agent failed: ' + String(e.message).slice(0, 160)); } }
   #port() { const used = new Set([...this.apps.values()].map((a) => a.port)); for (let p = this.portBase; ; p++) if (!used.has(p)) return p; }
+  /** Thousandths of each card booked by the guests running now. */
+  gpuUsedMilli() { const u = this.cards.map(() => 0); for (const a of this.apps.values()) if (a.gpu) u[a.gpu.card] += a.gpu.milli; return u; }
+  /** What the claim policy reads: the smallest card's size and the largest share one card has left; none without cards. */
+  gpuCapacity() {
+    if (!this.cards.length) return undefined;
+    const used = this.gpuUsedMilli();
+    // the CPU is this host's slots, each a VM of one size whatever the deployment's cpuMilli: the loop judges it, so the
+    // policy's CPU figure never refuses here (as when it is given no capacity at all)
+    return { cardGb: Math.min(...this.cards) / 1024, gpuShareFree: Math.max(...used.map((m) => 1000 - m)) / 1000, cpuShareFree: Number.POSITIVE_INFINITY };
+  }
+  // false when the deployment's options or its version let it run on cores when no share is free ({"gpu":{"optional":true}})
+  #gpuRequired(d, version) {
+    let o; try { o = JSON.parse(String(d.configCid || '').trim() || '{}'); } catch { o = {}; }
+    if (o && o.gpu && o.gpu.optional === true) return false;
+    return !(typeof this.chain.gpuOptionalOfConfig === 'function' && this.chain.gpuOptionalOfConfig(version && version.config));
+  }
+  // the fullest card a share of `milli` still fits on, or null
+  #book(milli) {
+    const used = this.gpuUsedMilli(); let best = null;
+    used.forEach((m, card) => { if (m + milli <= 1000 && (best === null || m > used[best])) best = card; });
+    return best === null ? null : { card: best, milli, vramMiB: Math.floor(this.cards[best] * milli / 1000) };
+  }
 
   /** Why this host does not take `d` now, or null. Reads the catalog; sends nothing. -> { refusal } | { version } */
   async consider(d) {
@@ -87,7 +118,7 @@ export class LinuxHostLeases {
     try { linuxHostPlan(String(version?.config ?? '')); } catch (e) { return { refusal: e.message }; }
     // the node's claim policy compares the required backend by name: this host answers to each of Shield's names
     let named; try { named = JSON.parse(String(d.configCid || '').trim() || '{}')?.isolation?.require; } catch { named = undefined; }
-    const policy = this.chain.claimPolicy(d, { ownerAllow: this.owners, enclaveId: this.enclaveId, scope: this.scope, version, isolationBackend: SHIELD_BACKENDS.includes(named) ? named : LINUXHOST_BACKEND, listedAt: 0, privateOk: false, features: null });
+    const policy = this.chain.claimPolicy(d, { ownerAllow: this.owners, enclaveId: this.enclaveId, scope: this.scope, version, isolationBackend: SHIELD_BACKENDS.includes(named) ? named : LINUXHOST_BACKEND, listedAt: 0, privateOk: false, features: null, capacity: this.gpuCapacity() });
     if (policy) return { refusal: policy };
     return { version };
   }
@@ -118,14 +149,24 @@ export class LinuxHostLeases {
   }
   async #start(id, d, version) {
     const port = this.#port();
+    // the share is booked before the start, so a second start in the same pass cannot take the same thousandths
+    const milli = Math.max(0, Math.min(1000, Math.trunc(Number(d.gpuMilli) || 0)));
+    const gpu = milli > 0 && this.cards.length ? this.#book(milli) : null;
+    if (milli > 0 && !gpu && this.#gpuRequired(d, version)) {
+      this.#refuse(id, `it asks for ${milli / 10}% of a card and no card has that much left`);
+      await this.#release(id, 'no card has its share left'); return;
+    }
+    const placeholder = { name: guestNameFor(id), port, gpu, starting: true };
+    this.apps.set(id, placeholder);
     try {
-      const r = await this.#within(this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port }), this.startMs, 'the guest\'s start');
-      this.apps.set(id, { name: r.name, port, appRef: d.appRef, configCid: String(d.configCid ?? ''), versionConfig: String(version.config), spkiSha256: r.spkiSha256, since: this.now() });
+      const r = await this.#within(this.run({ deploymentId: id, versionConfig: String(version.config), frontPort: port, ...(gpu ? { gpu } : {}) }), this.startMs, 'the guest\'s start');
+      this.apps.set(id, { name: r.name, port, appRef: d.appRef, configCid: String(d.configCid ?? ''), versionConfig: String(version.config), spkiSha256: r.spkiSha256, since: this.now(), gpu });
       fs.writeFileSync(this.#routeFile(id), JSON.stringify({ deploymentId: id, appRef: d.appRef, port }) + '\n', { mode: 0o600 });
-      this.log(`${id.slice(0, 10)}: running as ${r.name}, front on ${port}`);
+      this.log(`${id.slice(0, 10)}: running as ${r.name}, front on ${port}${gpu ? `, ${gpu.milli / 10}% of card ${gpu.card} (${gpu.vramMiB} MiB)` : ''}`);
       await this.#changed();
     } catch (e) {
       // a lease for a guest that is not running is given back at once: the tenant's money is not held for nothing
+      if (this.apps.get(id) === placeholder) this.apps.delete(id);
       this.#refuse(id, 'it did not start: ' + String(e.message).slice(0, 200));
       await this.#release(id, 'the guest did not start');
     }
