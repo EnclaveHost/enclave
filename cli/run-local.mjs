@@ -397,8 +397,8 @@ async function startOnLinuxHost({ root, W, name, tag, tools, img, volLines, rout
   }
   const routes = []; for (let i = 0; i < (routeArgs || []).length; i += 2) routes.push(Number(routeArgs[i + 1].split('=')[0]));
   // Shield: the guest's broker dials the host's vsock port of the worker (CID 2); the host relays it here, where the
-  // worker listens on the same port
-  if (shield) routes.push(shield.port);
+  // forwarder hands it to the worker's TCP port of the same number
+  if (shield) { routes.push(shield.port); fwdRoutes.push('-route', `${shield.port}=127.0.0.1:${shield.port}`); }
   const frontPort = free(20443, busyV);
   const spec = { memoryMiB: mem, cpus: vcpus, frontPort, routes, volumes: vols.map((v) => ({ serial: v.serial, port: v.port })) };
   const units = [];
@@ -817,7 +817,10 @@ export async function start({ root, input, name, mem = null, vcpus = 1, config =
       // the worker's captured exchange graphs: one per (group, row count), cleared when full. The 35B has ~243 groups and
       // every prefill tail adds a row count, so the default 1024 thrashed (~100 us an exchange re-captured, 2026-12-18)
       '-E', 'SHIELDED_GRAPH_CACHE_ENTRIES=4096',
-      path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), '--vsock-port', String(port), '--vram-gb', String(shield.vramGb),
+      // on a Linux Shield host the worker listens on TCP only, and the run's forwarder serves the vsock port the host relays
+      // the guest to (startOnLinuxHost): the worker's own blocking vsock writes from the owner's system crawled at ~250 KB/s
+      // (a 696 KB reply took over 3 s, no answer in 9 min), where the forwarder's carry the same replies at full speed
+      path.resolve(shield.worker), '--host', '127.0.0.1', '--port', String(port), ...(lhost ? [] : ['--vsock-port', String(port)]), '--vram-gb', String(shield.vramGb),
       ...(lhost ? [] : ['--shm', shieldRing(name)]), ...(cachedRing ? ['--guest-ram', guestRam(name)] : [])];
     // one 64 MiB masked-data ring shared by the worker and the guest (an ivshmem device, see run-domain.sh)
     fs.rmSync(shieldRing(name), { force: true }); fs.writeFileSync(shieldRing(name), '', { mode: 0o600 }); fs.truncateSync(shieldRing(name), 64 << 20);
