@@ -576,9 +576,12 @@ GPUs", and masking is the app's option. The cards stay with the owner's guest, w
 
 - **The offer.** `apps.conf` `gpu-cards=10x16368` (each card's VRAM in MiB, a list or N x size, up to 16) and
   `gpu-price-per-sec6` (one whole card; default 28 micro-USDC a second, $0.10 an hour). The host registers that
-  price (or re-prices, its operator's own transaction) and its availability says `gpu: true`, `cards`, `cardVramGb`,
-  `gpuShareFree` (the largest share one card has left), `usedGpuShare`, `vramFreeGb`, `gpuPool: "shares"` and
-  `askGpuPricePerSec6` (`host-capacity.mjs`).
+  price (or re-prices, its operator's own transaction). Its availability reports the cards the way the Shield host on
+  Windows reports its own: `gpu` stays false (it means a card inside a measured enclave), and a pooled `shielded`
+  block (card count, VRAM in all, free and booked, `gpu-name`) is what the host list draws, priced by
+  `askShieldedPricePerSec6`; beside it `cards`, `cardVramGb`, `gpuShareFree` (the largest share one card has left),
+  `usedGpuShare`, `vramFreeGb` and `gpuPool: "shares"` (`host-capacity.mjs`). The first lease pass after a boot waits
+  (up to 15 minutes) until the first gateway answers, since the host's own gateway comes up in the owner's system.
 - **Booking.** A deployment's `gpuMilli` is thousandths of ONE card. The lease loop puts it on the fullest card it
   still fits on, so whole cards stay free for whole-card asks; the claim policy reads the same figures before any
   gas; a start that fails holds no share; `{"gpu":{"optional":true}}` runs on cores when none is free

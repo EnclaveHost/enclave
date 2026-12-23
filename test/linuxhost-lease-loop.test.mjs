@@ -108,6 +108,19 @@ test("a share of a card: booked on the fullest card it fits, handed to the runne
   assert.deepEqual(started.at(-1), [dep(7).id, null]);
 });
 
+test("after a boot the first claim waits until the first gateway answers at all, and not forever", async () => {
+  const { gatewayAnswers, parseAppsConf } = await import("../linux/host/leased.mjs");
+  let clock = 0, asks = 0; const sleep = async (ms) => { clock += ms; };
+  const upAfter = (n) => async () => { asks++; if (asks <= n) throw new Error("fetch failed"); return { status: 404 }; };
+  assert.equal(await gatewayAnswers("https://get.example/", { fetchImpl: upAfter(3), now: () => clock, sleep }), true);
+  assert.equal(asks, 4, "asked until it answered; a 404 is an answer");
+  asks = 0; clock = 0;
+  assert.equal(await gatewayAnswers("https://get.example/", { fetchImpl: upAfter(1e9), now: () => clock, sleep, maxMs: 60_000, everyMs: 10_000 }), false);
+  assert.ok(asks >= 6 && asks <= 8, "gave up after maxMs");
+  assert.equal(parseAppsConf("gpu-cards=10x16368\ngpu-name=AMD Radeon Pro WX 9100\n").gpuName, "AMD Radeon Pro WX 9100");
+  assert.equal(parseAppsConf("gpu-name=<b>x</b>\n").gpuName, null);
+});
+
 test("a share is given back with its guest", async () => {
   let fail = true;
   const run = async ({ deploymentId, frontPort }) => { if (fail) throw new Error("the image did not boot"); return { name: "a" + deploymentId.slice(2, 18), frontPort }; };
@@ -139,7 +152,7 @@ test("one slot holds one guest", async () => {
 
 test("the owner's hosting settings: only https gateways, owner-only unless the market is named, bounded numbers", async () => {
   const { parseAppsConf } = await import("../linux/host/leased.mjs");
-  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 1, gpuCards: [], gpuPricePerSec6: 0, gateways: [], directories: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
+  assert.deepEqual(parseAppsConf(""), { cpuPricePerSec6: 1, gpuCards: [], gpuPricePerSec6: 0, gpuName: null, gateways: [], directories: [], checkers: [], rpc: [], scope: "owner-only", slots: 1, maxBytes: 2048 * 1048576, memoryMiB: 1024, cpus: 2 });
   // the cards whose shares are sold: by VRAM, a list or N x size; $0.10 a card-hour unless the owner names a price
   assert.deepEqual([parseAppsConf("gpu-cards=10x16368\n").gpuCards.length, parseAppsConf("gpu-cards=10x16368\n").gpuPricePerSec6], [10, 28]);
   assert.deepEqual(parseAppsConf("gpu-cards=16368,8192\ngpu-price-per-sec6=40\n").gpuCards, [16368, 8192]);
@@ -167,18 +180,22 @@ test("a host's default price follows what it offers, and the owner's own price w
 test("the host's cards as shares: the largest share one card has left, the VRAM left on all, the price of a whole card", async () => {
   const { capacityRecord, availabilityOf, availabilityFromText } = await import("../linux/host/host-capacity.mjs");
   const conf = { slots: 6, cpus: 2, memoryMiB: 8192 }, cards = [16368, 16368, 16368];
-  const idle = availabilityOf(capacityRecord(conf, 0, 12, null, { cards, usedMilli: [0, 0, 0], pricePerSec6: 28 }));
-  assert.deepEqual([idle.gpu, idle.cards, idle.cardVramGb, idle.gpuShareFree, idle.usedGpuShare, idle.vramFreeGb, idle.askGpuPricePerSec6, idle.gpuPool],
-    [true, 3, 16, 1, 0, 48, 28, "shares"]);
+  const idle = availabilityOf(capacityRecord(conf, 0, 12, null, { cards, usedMilli: [0, 0, 0], pricePerSec6: 28, device: "AMD Radeon Pro WX 9100" }));
+  assert.deepEqual([idle.gpu, idle.cards, idle.cardVramGb, idle.gpuShareFree, idle.usedGpuShare, idle.vramFreeGb, idle.askShieldedPricePerSec6, idle.gpuPool],
+    [false, 3, 16, 1, 0, 48, 28, "shares"], "gpu stays false: no card is inside an enclave");
+  // the pool the host list draws, as the Windows Shield host reports its card
+  assert.deepEqual(idle.shielded, { available: true, pooled: true, cardCount: 3, vramGb: 48, vramBudgetGb: 48, vramFreeGb: 48, vramReservedGb: 0, gpuShareFree: 1, device: "AMD Radeon Pro WX 9100" });
   // two cards full and one half booked: one app may still book half a card, never more
   const busy = availabilityOf(capacityRecord(conf, 3, 12, null, { cards, usedMilli: [1000, 1000, 500] }));
-  assert.deepEqual([busy.gpuShareFree, busy.usedGpuShare, busy.vramFreeGb, "askGpuPricePerSec6" in busy], [0.5, 0.833, 8, false]);
+  assert.deepEqual([busy.gpuShareFree, busy.usedGpuShare, busy.vramFreeGb, "askShieldedPricePerSec6" in busy], [0.5, 0.833, 8, false]);
+  assert.deepEqual([busy.shielded.vramFreeGb, busy.shielded.vramReservedGb, busy.shielded.gpuShareFree, busy.shielded.device], [8, 40, 0.167, "GPU"]);
+  assert.equal(availabilityOf(capacityRecord(conf, 0, 12, null, { cards, usedMilli: [0, 0, 0], device: "<script>" })).shielded.device, "GPU", "a name outside its characters is none");
   assert.equal(availabilityFromText(JSON.stringify(capacityRecord(conf, 0, 12, null, { cards, usedMilli: [0, 250, 0], pricePerSec6: 28 }))).gpuShareFree, 1, "through the file the agent reads");
   // anything malformed is no GPU at all, never a guess
   for (const bad of [null, {}, { cards: [] }, { cards: [16368], usedMilli: [] }, { cards: [16368], usedMilli: [1001] }, { cards: [100], usedMilli: [0] },
     { cards: ["16368"], usedMilli: [0] }, { cards: new Array(17).fill(16368), usedMilli: new Array(17).fill(0) }]) {
     const a = availabilityOf(capacityRecord(conf, 0, 12, null, bad));
-    assert.equal(a.gpu, false, JSON.stringify(bad)); assert.equal("cards" in a || "gpuShareFree" in a, false, JSON.stringify(bad));
+    assert.equal(a.gpu, false, JSON.stringify(bad)); assert.equal("cards" in a || "gpuShareFree" in a || "shielded" in a, false, JSON.stringify(bad));
     assert.equal(availabilityOf({ ...capacityRecord(conf, 0, 12), gpu: bad }).gpu, false, "a record's own bad cards: " + JSON.stringify(bad));
   }
 });

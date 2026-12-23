@@ -23,6 +23,7 @@
 //                                       each guest that bought a share is routed to the Shield worker of its card,
 //                                       which the owner's system runs (linux/host/owner-gpu-workers.sh). None by default.
 //   gpu-price-per-sec6=N                what one WHOLE card costs per second, micro-USDC (default 28: $0.10 an hour)
+//   gpu-name=NAME                       what the cards are, for the host list (letters, digits, spaces, ._()+-)
 // The operator key and the proof key are this host's own (made at boot when apps.conf first appears); neither holds funds. A host the
 // registry does not know registers itself through the relay's paymaster route (windows/node/sponsor.mjs, as the
 // Shield host on Windows does): once per TPM, for the key its attach named. It never sends a registration it would
@@ -94,8 +95,23 @@ export function parseAppsConf(text) {
   const slots = int("slots", 1, 1, 16), memoryMiB = int("memory-mib", 1024, 256, 65536), cpus = int("cpus", 2, 1, 64);
   const gpuCards = parseGpuCards(pick(/^gpu-cards=(\S{1,200})$/m, ""));
   return { cpuPricePerSec6: int("cpu-price-per-sec6", defaultCpuPricePerSec6({ slots, cpus, memoryMiB }), 1, 1000000), gpuCards,
-    gpuPricePerSec6: gpuCards.length ? int("gpu-price-per-sec6", DEFAULT_GPU_PRICE_PER_SEC6, 1, 1000000) : 0, gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots,
+    gpuPricePerSec6: gpuCards.length ? int("gpu-price-per-sec6", DEFAULT_GPU_PRICE_PER_SEC6, 1, 1000000) : 0,
+    gpuName: pick(/^gpu-name=([A-Za-z0-9 ._()+-]{1,64})$/m, null), gateways, directories: list("directories", /^https?:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?$/).slice(0, 8), checkers: list("checkers", /^0x[0-9a-f]{40}$/), rpc: list("rpc", /^https:\/\/[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._\/-]*)?$/), scope: pick(/^scope=(owner-only|market)$/m, "owner-only"), slots,
     maxBytes: int("max-image-mib", 2048, 16, 65536) * 1048576, memoryMiB, cpus };
+}
+
+// After a boot the first gateway is often this machine's own (get.enclave.host, served from the owner's system), which
+// comes up minutes after this service; the public ones answer 429 to a burst. A pass that claimed then would fetch
+// nothing, give the lease back and refuse that deployment for 15 minutes (the NucBox, 12-23: KVM Box down a quarter of
+// an hour after every restart). So the first pass waits until the first gateway answers at all (any HTTP status: it is
+// up), or `maxMs` pass. Nothing is claimed before then, so nothing is held for it.
+export async function gatewayAnswers(url, { fetchImpl = globalThis.fetch, everyMs = 10_000, maxMs = 900_000, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const t0 = now();
+  for (;;) {
+    try { await fetchImpl(url, { method: "HEAD", signal: AbortSignal.timeout(10_000) }); return true; } catch { /* not up yet */ }
+    if (now() - t0 >= maxMs) return false;
+    await sleep(everyMs);
+  }
 }
 
 async function main() {
@@ -178,7 +194,7 @@ async function main() {
   // what this host offers and runs, for the tunnel agent's /availability (host-capacity.mjs)
   tellCapacity = () => {
     try {
-      const gpu = conf.gpuCards.length ? { cards: conf.gpuCards, usedMilli: leases ? leases.gpuUsedMilli() : conf.gpuCards.map(() => 0), pricePerSec6: registryGpuPrice } : null;
+      const gpu = conf.gpuCards.length ? { cards: conf.gpuCards, usedMilli: leases ? leases.gpuUsedMilli() : conf.gpuCards.map(() => 0), pricePerSec6: registryGpuPrice, ...(conf.gpuName ? { device: conf.gpuName } : {}) } : null;
       fs.writeFileSync(`${RUN}/capacity.json.new`, JSON.stringify(capacityRecord(conf, leases ? leases.apps.size : 0, registryPrice, compute, gpu)), { mode: 0o600 });
       fs.renameSync(`${RUN}/capacity.json.new`, `${RUN}/capacity.json`);
     } catch (e) { log(`the capacity record was not written: ${String(e.message).slice(0, 160)}`); }
@@ -245,6 +261,10 @@ async function main() {
   tellCapacity();
   log(`serving ${owners.length} owner(s): ${owners.join(", ")}`);
   log(`taking leases as ${endpoint} (${enclaveId.slice(0, 10)}…), operator ${address}, scope ${conf.scope}, ${conf.slots} slot(s)${conf.gpuCards.length ? `, shares of ${conf.gpuCards.length} card(s) at ${conf.gpuPricePerSec6} a card` : ""}`);
+  if (conf.gateways[0]) {
+    const up = await gatewayAnswers(conf.gateways[0]);
+    log(up ? `${conf.gateways[0]} answers: taking leases` : `${conf.gateways[0]} did not answer in 15 minutes: taking leases anyway (the other gateways may serve)`);
+  }
   const every = (ms, what, fn) => { let on = false; const go = async () => { if (on) return; on = true; try { await fn(); } catch (e) { log(`${what} failed: ${String(e.shortMessage || e.message).slice(0, 200)}`); } finally { on = false; } }; go(); setInterval(go, ms); };
   every(30_000, "the ledger pass", () => leases.tick());
   every(30_000, "the renewal pass", () => leases.renewDue());

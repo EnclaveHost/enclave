@@ -9,11 +9,14 @@
 // unmeasured GFLOPS would read as a measurement, so a host whose measurement did not run states none.
 //
 // GPU SHARES (gpu below): the host's own graphics cards, sold as shares of a card the way every host sells them. An app
-// never receives a card: hostd runs a Shield worker on the card for each guest that booked a share, and the guest
-// reaches it over a vsock route of its own (masked offload, or plain when the app turns masking off). A deployment's
-// gpuMilli is thousandths of ONE card, so a share never spans cards; gpuShareFree is therefore the largest share any one
-// card has left, and vramFreeGb the VRAM left on all of them. The price is per whole card (askGpuPricePerSec6, the
-// registry's figure as for the CPU).
+// never receives a card: a Shield worker on its card serves it, and the guest reaches that worker over a vsock route of
+// its own (masked offload, or plain when the app turns masking off). A deployment's gpuMilli is thousandths of ONE card,
+// so a share never spans cards; gpuShareFree is therefore the largest share any one card has left, and vramFreeGb the
+// VRAM left on all of them. The price is per whole card (the registry's figure, as for the CPU).
+// Reported the way the Shield host on Windows reports its card: `gpu` stays false (on this fleet it means a card INSIDE
+// a measured enclave, and these sit with the owner's system), and the cards ride in `shielded`, one pooled block of
+// every card's VRAM, which is what the host list draws (site/js/core/pricing.js shieldedHostCapacity), priced by
+// askShieldedPricePerSec6.
 //
 // The lease service knows these and leaves them in /run/enclave/capacity.json; the tunnel agent, which answers the
 // relay, reads that file. It is this host's own word, like every availability figure, and the agent passes on only
@@ -31,7 +34,7 @@ export function capacityRecord({ slots, cpus, memoryMiB, scope }, guests, cpuPri
   const out = { slots, cpus, memoryMiB, guests: g, cpuPricePerSec6: Number.isSafeInteger(price) && price > 0 ? price : null, scope: scope === "market" ? "market" : "owner-only" };
   // compute: what the lease service measured at start, { gflops, perVcpu, copies }; anything else is no figure
   const c = computeOf(compute); if (c) out.compute = c;
-  // gpu: { cards: [vramMiB of each card offered], usedMilli: [thousandths of each card booked], pricePerSec6 }
+  // gpu: { cards: [vramMiB of each card offered], usedMilli: [thousandths of each card booked], pricePerSec6, device }
   const cards = gpuOf(gpu); if (cards) out.gpu = cards;
   return out;
 }
@@ -42,8 +45,8 @@ function gpuOf(g) {
   if (!g.cards.every((v) => whole(v, 256, 1 << 20))) return null;
   const used = Array.isArray(g.usedMilli) ? g.usedMilli : [];
   if (used.length !== g.cards.length || !used.every((m) => whole(m, 0, 1000))) return null;
-  const price = Number(g.pricePerSec6);
-  return { cards: [...g.cards], usedMilli: [...used], pricePerSec6: Number.isSafeInteger(price) && price > 0 && price <= 1e9 ? price : null };
+  const price = Number(g.pricePerSec6), device = typeof g.device === "string" && /^[A-Za-z0-9 ._()+-]{1,64}$/.test(g.device) ? g.device : null;
+  return { cards: [...g.cards], usedMilli: [...used], pricePerSec6: Number.isSafeInteger(price) && price > 0 && price <= 1e9 ? price : null, ...(device ? { device } : {}) };
 }
 
 // A measured compute figure, bounded: the GFLOPS of the whole offer, the rate of one copy, and how many copies ran.
@@ -68,10 +71,13 @@ export function availabilityOf(record) {
   const g = gpuOf(r.gpu);
   if (g) {
     const freeMilli = g.cards.map((_, i) => 1000 - g.usedMilli[i]), total = g.usedMilli.reduce((a, m) => a + m, 0);
-    Object.assign(out, { gpu: true, cards: g.cards.length, cardVramGb: round1(Math.min(...g.cards) / 1024),
-      gpuShareFree: Math.max(...freeMilli) / 1000, usedGpuShare: Math.round(total / g.cards.length) / 1000,
-      vramFreeGb: round1(g.cards.reduce((a, v, i) => a + v * freeMilli[i] / 1000, 0) / 1024), gpuPool: "shares" });
-    if (g.pricePerSec6) out.askGpuPricePerSec6 = g.pricePerSec6;
+    const vramGb = round1(g.cards.reduce((a, v) => a + v, 0) / 1024), vramFreeGb = round1(g.cards.reduce((a, v, i) => a + v * freeMilli[i] / 1000, 0) / 1024);
+    Object.assign(out, { cards: g.cards.length, cardVramGb: round1(Math.min(...g.cards) / 1024),
+      gpuShareFree: Math.max(...freeMilli) / 1000, usedGpuShare: Math.round(total / g.cards.length) / 1000, vramFreeGb, gpuPool: "shares",
+      // the pool as one block: its share free is the VRAM left of all of it (a card's own largest share is gpuShareFree)
+      shielded: { available: true, pooled: true, cardCount: g.cards.length, vramGb, vramBudgetGb: vramGb, vramFreeGb,
+        vramReservedGb: round1(vramGb - vramFreeGb), gpuShareFree: vramGb > 0 ? Math.round(vramFreeGb / vramGb * 1000) / 1000 : 0, device: g.device || "GPU" } });
+    if (g.pricePerSec6) out.askShieldedPricePerSec6 = g.pricePerSec6;
   }
   // the operator opened this host to other owners (a relay with the Linux host tenant lane on reads it; it only narrows)
   out.scope = r.scope === "market" ? "market" : "owner-only";
