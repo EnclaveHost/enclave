@@ -1,0 +1,7 @@
+include(CMakeFindDependencyMacro)
+find_dependency(rocblas)
+if (NOT TARGET roc::hipblas)
+  add_library(roc::hipblas INTERFACE IMPORTED)
+  target_link_libraries(roc::hipblas INTERFACE roc::rocblas)
+endif()
+set(hipblas_FOUND TRUE)
