@@ -64,6 +64,34 @@ func localRunConfig() (string, []byte, bool, error) {
 // A guest with no local Shield (no /rt/shield-local) answers 404 and the path stays the app's.
 const localShieldPath = "/.well-known/enclave-shield"
 const shieldBypassFile = "/run/enclave-shield/bypass"
+const shieldEnvFile = "/rt/shield-local-env"
+
+// offIsUnmasked: what off means in this image. True when it names a plain engine on the host (sessions open there,
+// unmasked), false when it does not (the guest computes everything itself and the host still sees nothing).
+func offIsUnmasked(envFile string) bool {
+	env, err := os.ReadFile(envFile)
+	return err == nil && bytes.Contains(env, []byte("\nENCLAVE_NN_PLAIN_ADDR="))
+}
+
+// shieldHeader tells the app whether Shield is off for this request AND off means that the host computes unmasked. Only the front knows, and only the front may say it:
+// what a client sent under that name is dropped. The app uses it to choose an engine outside the guest for a model
+// (eyesoff-ai, shield_off_engine), so a request that is not stamped "off" keeps the guest's own engine.
+const shieldHeader = "X-Enclave-Shield"
+
+func stampShield(h http.Header) {
+	h.Del(shieldHeader)
+	if _, err := os.Stat("/rt/shield-local"); err != nil {
+		return
+	}
+	h.Set(shieldHeader, shieldState(shieldBypassFile, shieldEnvFile))
+}
+
+func shieldState(bypass, env string) string {
+	if _, err := os.Stat(bypass); err == nil && offIsUnmasked(env) {
+		return "off"
+	}
+	return "on"
+}
 
 func serveLocalShield(w http.ResponseWriter, r *http.Request) bool {
 	if _, err := os.Stat("/rt/shield-local"); err != nil {
@@ -98,10 +126,8 @@ func serveLocalShield(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	_, err := os.Stat(shieldBypassFile)
-	// what off means in this image: "gpu" when it names a plain engine on the host (sessions open there, unmasked),
-	// "cpu" when it does not (the guest computes everything itself)
 	off := "cpu"
-	if env, e := os.ReadFile("/rt/shield-local-env"); e == nil && bytes.Contains(env, []byte("\nENCLAVE_NN_PLAIN_ADDR=")) {
+	if offIsUnmasked(shieldEnvFile) {
 		off = "gpu"
 	}
 	w.Header().Set("Content-Type", "application/json")

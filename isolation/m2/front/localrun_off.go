@@ -12,3 +12,7 @@ func localRunConfig() (string, []byte, bool, error) { return "", nil, false, nil
 const localShieldPath = "/.well-known/enclave-shield"
 
 func serveLocalShield(http.ResponseWriter, *http.Request) bool { return false }
+
+// stampShield: a release front has no Shield off switch, so no request of its app is ever stamped "off", and a client
+// cannot claim it.
+func stampShield(h http.Header) { h.Del("X-Enclave-Shield") }

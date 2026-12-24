@@ -1,10 +1,13 @@
 # Qwen4-35B-A3B on gfx900 cards (MI25, WX 9100): fast path for llama.cpp's HIP backend
 
 `llamacpp-qwen4-gfx900.patch` makes llama.cpp run Qwen4-35B-A3B on two 16 GB gfx900 cards, with the MTP head and copies of earlier text as
-drafts. It serves the model option `qwen4-35b-a3b-gfx900` of the eyesoff-ai run on the NucBox. It is NOT applied by
+drafts. In the eyesoff-ai run on the NucBox it answers for `qwen4-35b-a3b` while Shield is off (eyesoff-ai's `shield_off_engine`); with Shield on
+that model stays in the guest. It is NOT applied by
 `.github/workflows/llamacpp-toolchain.yml` and is in no released engine: replies are unmasked, the engine runs outside the enclave.
 
-- Base: upstream llama.cpp `62e9a6c`. The patch contains the V100 work it was built on (branch `engine/qwen4-v100-fast`).
+- Base: upstream llama.cpp `62e9a6c`. One source for both cards: the patch contains the V100 work it was built on (branch
+  `engine/qwen4-v100-fast`). With `GGML_CUDA=ON` for sm_70 it compiles and links; it has NOT been run on a V100 yet, the V100s still serve the
+  build from before.
 - Model: UD-Q4_K_XL GGUF, drafts from Qwen's 12-07 MTP head (`mtp-1207-q8.gguf`).
 - Kernels and methods from [ruby-gfx900](https://github.com/vega-bench/ruby-gfx900) v0.12 (MIT, Copyright (c) 2026 G0ldd1). The files that have
   code from it say so, the licence text is in `ggml/src/ggml-cuda/gcn-qwen4-kernels.h`.
@@ -49,7 +52,8 @@ The first one or two long prompts after a start take up to 4.7 s. Through eyesof
 
 `llamacpp-qwen4-gfx900/`: `build.sh` (ROCm 6.3.4 with rocBLAS; `hipblas.h` and `hip-cmake-shim/` stand in for hipBLAS), `engine.env` (switches),
 `gfx900-start.sh` and `in-live.sh` (the two units on the NucBox), `generate-adapter.py` (Ollama's `/api/generate` for eyesoff-ai's upstream
-backend), `adapter-test.py`, `repeat-check.py` (the repeated greedy replies).
+backend; one reply at a time, others are told it is busy and eyesoff-ai falls back), `adapter-test.py`, `shield-check.py` (Shield on: nothing
+reaches this engine), `repeat-check.py` (the repeated greedy replies).
 
 Give a ROCm process only the cards it may use through its cgroup (`DeviceAllow`): with a dead card in the machine, one that sees it hangs in the
 driver and cannot be killed.

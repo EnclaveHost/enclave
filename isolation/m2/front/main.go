@@ -480,6 +480,7 @@ func (f *front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	stampShield(r.Header)
 	f.app.ServeHTTP(w, r)
 }
 

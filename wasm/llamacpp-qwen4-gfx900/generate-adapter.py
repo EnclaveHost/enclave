@@ -6,9 +6,13 @@
 import http.client
 import json
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LISTEN, ENGINE = int(sys.argv[1]), int(sys.argv[2])
+# the engine serves one reply at a time: who does not get it within WAIT seconds is told so (503) and can go elsewhere
+WAIT = 2.0
+TURN = threading.Semaphore(1)
 OPTIONS = {"num_predict": "n_predict", "temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p",
            "stop": "stop", "seed": "seed", "repeat_penalty": "repeat_penalty", "repeat_last_n": "repeat_last_n"}
 
@@ -88,6 +92,14 @@ class Handler(BaseHTTPRequestHandler):
             req = json.dumps(completion(body)).encode()
         except (ValueError, KeyError) as e:
             return self.send(400, json.dumps({"error": str(e)}).encode())
+        if not TURN.acquire(timeout=WAIT):
+            return self.send(503, b'{"error":"the engine is busy with another reply"}')
+        try:
+            self.generate(body, req)
+        finally:
+            TURN.release()
+
+    def generate(self, body, req):
         model = body.get("model", "")
         c = http.client.HTTPConnection("127.0.0.1", ENGINE, timeout=600)
         try:
