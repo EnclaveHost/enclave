@@ -21,3 +21,5 @@ sudo -n systemd-run --unit=gfx900-engine --uid="$(id -un)" --gid="$(id -gn)" -p 
   --shard /drafts/mtp-1207-q8.gguf --spec-type draft-mtp --spec-draft-n-max 6 --spec-draft-lookup 23 --host 127.0.0.1 --port 18592
 sudo -n systemd-run --unit=gfx900-adapter --uid="$(id -un)" --gid="$(id -gn)" -p Restart=always -p RestartSec=5s \
   /usr/bin/python3 -I "$L/generate-adapter.py" 18591 18592
+# the first long prompts after a start wait for card memory (4.5 to 5.4 s for 5,100 tokens, then 4.2): two of them now, before anybody asks
+/usr/bin/python3 -I "$L/warm-start.py" 18592
