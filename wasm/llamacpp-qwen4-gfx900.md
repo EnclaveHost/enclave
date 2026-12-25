@@ -57,3 +57,12 @@ reaches this engine), `repeat-check.py` (the repeated greedy replies).
 
 Give a ROCm process only the cards it may use through its cgroup (`DeviceAllow`): with a dead card in the machine, one that sees it hangs in the
 driver and cannot be killed.
+
+## Copied sequences (2026-12-24)
+
+`llama_memory_recurrent::seq_cp` gives the copy its own cell and a source to read. It did not take over the source's pending
+tokens (`rs_pend`), so the copy replayed as many as the cell's last user had left. eyesoff saves prompts as copied sequences:
+once its slots were used again, a repeated prompt got short nonsense (15 of 60 replies here, 2 of 60 in the older V100 build,
+which has the same line). The copy now takes the source's pending tokens and rollback, and reads through a source nobody has
+decoded yet. After it, on a V100 through eyesoff: 0 of 60 nonsense, 12 of 12 new prompts gave the same text when repeated, 12 of
+12 second turns right, no nonsense with four chats at once. llama-server on the MI25 does not copy sequences this way.
